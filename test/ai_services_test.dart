@@ -76,6 +76,9 @@ void main() {
       final client = AiClientService(
         httpClient: MockClient((request) async {
           expect(request.url.path, '/v1/chat/completions');
+          final requestBody = jsonDecode(request.body) as Map<String, dynamic>;
+          expect(requestBody['max_tokens'], 32);
+          expect(requestBody['response_format'], {'type': 'json_object'});
           return http.Response(
             jsonEncode({
               'choices': [
@@ -105,7 +108,139 @@ void main() {
           isA<AiClientException>().having(
             (error) => error.message,
             'message',
-            'AI 响应格式错误：返回内容无法解析为 JSON',
+            allOf(
+              contains('AI 响应未完成或格式错误：返回内容没有形成完整 JSON'),
+              contains('原始响应：{"choices"'),
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('reports empty assistant content with response diagnostics', () async {
+      final client = AiClientService(
+        httpClient: MockClient((request) async {
+          return http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'finish_reason': 'length',
+                  'message': {'content': ''}
+                }
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+
+      await expectLater(
+        client.completeJsonWithConfig(
+          config: const AiClientConfig(
+            platform: 'DeepSeek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            apiKey: 'test-key',
+            model: 'deepseek-chat',
+          ),
+          systemPrompt: 'system',
+          userPrompt: 'user',
+          maxTokens: 4096,
+        ),
+        throwsA(
+          isA<AiClientException>().having(
+            (error) => error.message,
+            'message',
+            allOf(
+              contains('HTTP 200'),
+              contains('choices[0].message.content 为空'),
+              contains('finish_reason=length'),
+              contains('model=deepseek-chat'),
+              contains('maxTokens=4096'),
+              contains('原始响应'),
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('explains transport failures without inventing an HTTP status',
+        () async {
+      final client = AiClientService(
+        httpClient: MockClient((request) async {
+          throw http.ClientException('network error');
+        }),
+      );
+
+      await expectLater(
+        client.completeJsonWithConfig(
+          config: const AiClientConfig(
+            platform: 'DeepSeek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            apiKey: 'test-key',
+            model: 'deepseek-chat',
+          ),
+          systemPrompt: 'system',
+          userPrompt: 'user',
+          maxTokens: 4096,
+        ),
+        throwsA(
+          isA<AiClientException>().having(
+            (error) => error.message,
+            'message',
+            allOf(
+              contains('未收到 HTTP 响应'),
+              contains('没有 HTTP 状态码'),
+              contains('network error'),
+              contains('endpoint=https://api.deepseek.com/v1/chat/completions'),
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('reports malformed JSON with the model content and position',
+        () async {
+      final client = AiClientService(
+        httpClient: MockClient((request) async {
+          return http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'finish_reason': 'length',
+                  'message': {
+                    'content': '{"reflection":"bad" "emotion":"anxiety"}'
+                  }
+                }
+              ],
+            }),
+            200,
+          );
+        }),
+      );
+
+      await expectLater(
+        client.completeJsonWithConfig(
+          config: const AiClientConfig(
+            platform: 'DeepSeek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            apiKey: 'test-key',
+            model: 'deepseek-chat',
+          ),
+          systemPrompt: 'system',
+          userPrompt: 'user',
+          maxTokens: 4096,
+        ),
+        throwsA(
+          isA<AiClientException>().having(
+            (error) => error.message,
+            'message',
+            allOf(
+              contains('模型返回的 JSON 无法解析'),
+              contains('finish_reason=length'),
+              contains('模型内容'),
+              contains('HTTP 200'),
+              contains('原始响应'),
+            ),
           ),
         ),
       );
@@ -3015,7 +3150,7 @@ void main() {
       expect(prefs.getStringList('ai.analysis.jobs.index'), isEmpty);
     });
 
-    test('marks stale running jobs incomplete with a stage log', () async {
+    test('fails stale running jobs with a timeout stage log', () async {
       SharedPreferences.setMockInitialValues({});
       const repository = AiAnalysisQueueRepository();
       final old = DateTime.now().subtract(const Duration(minutes: 11));
@@ -3042,18 +3177,17 @@ void main() {
       final runnable = await repository.nextRunnableJob();
       final repaired = await repository.getJob(job.id);
 
-      expect(runnable?.id, job.id);
-      expect(repaired?.state, AiAnalysisJobState.incomplete);
+      expect(runnable, isNull);
+      expect(repaired?.state, AiAnalysisJobState.failed);
       expect(repaired?.currentStage, AiAnalysisStage.embedding);
       expect(repaired?.retryCount, 1);
-      expect(repaired?.lastError, '上次整理被中断，已等待继续');
-      expect(repaired?.stageLogs.last.message, '上次整理被系统中断');
+      expect(repaired?.lastError, '队列任务超时，需手动重试');
+      expect(repaired?.stageLogs.last.message, '队列任务超时');
       expect(repaired?.stageLogs.last.stage, AiAnalysisStage.embedding);
-      expect(repaired?.stageLogs.last.error, contains('超过 10 分钟未更新'));
+      expect(repaired?.stageLogs.last.error, contains('超过 100 秒未更新'));
     });
 
-    test('runner syncs interrupted queue jobs to diary analysis status',
-        () async {
+    test('runner preserves failed status for stale queue jobs', () async {
       SharedPreferences.setMockInitialValues({});
       const queueRepository = AiAnalysisQueueRepository();
       const insightRepository = InsightRepository();
@@ -3080,9 +3214,9 @@ void main() {
       final repairedJob = await queueRepository.getJob(job.id);
       final status = await insightRepository.getStatus(job.entryId);
 
-      expect(repairedJob?.state, AiAnalysisJobState.incomplete);
-      expect(status?.state, DiaryAnalysisState.incomplete);
-      expect(status?.message, '上次整理被系统中断，下次将继续');
+      expect(repairedJob?.state, AiAnalysisJobState.failed);
+      expect(status?.state, DiaryAnalysisState.failed);
+      expect(status?.message, '队列任务超时，需手动重试');
     });
 
     test('runner discards queued jobs for missing diary entries', () async {
@@ -3349,7 +3483,7 @@ void main() {
     });
 
     test(
-        'period dependency repair rebuilds completed diary jobs with missing artifacts',
+        'period dependency repair does not reset completed diary jobs with missing artifacts',
         () async {
       SharedPreferences.setMockInitialValues({});
       const diaryRepository = DiaryRepository();
@@ -3384,9 +3518,9 @@ void main() {
       final repaired = await queueRepository.enqueueMissingPeriodDependencies();
       final after = await queueRepository.getJob(entry.id);
 
-      expect(repaired, 1);
-      expect(after?.state, AiAnalysisJobState.pending);
-      expect(after?.currentStage, AiAnalysisStage.queued);
+      expect(repaired, 0);
+      expect(after?.state, AiAnalysisJobState.completed);
+      expect(after?.currentStage, AiAnalysisStage.completed);
     });
 
     test('period dependency reason exposes failed diary error', () async {
@@ -4177,7 +4311,7 @@ void main() {
       expect(embeddings, isNotEmpty);
     });
 
-    test('fails and pauses when the insight stage does not return', () async {
+    test('fails and pauses when a queue task does not return', () async {
       SharedPreferences.setMockInitialValues({});
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
@@ -4192,14 +4326,15 @@ void main() {
       await expectLater(
         AiAnalysisQueueRunner(
           analysisService: const _HangingDiaryAnalysisService(),
-          insightStageTimeout: const Duration(milliseconds: 10),
+          insightStageTimeout: const Duration(seconds: 1),
+          jobExecutionTimeout: const Duration(milliseconds: 10),
         ).processUntilIdle(),
         throwsA(isA<StateError>()),
       );
 
       final job = await queueRepository.getJob(entry.id);
       expect(job?.state, AiAnalysisJobState.failed);
-      expect(job?.lastError, contains('今日分析阶段超时'));
+      expect(job?.lastError, contains('队列任务超时'));
       expect(await queueRepository.isPaused(), isTrue);
     });
 

@@ -23,7 +23,7 @@ class AiAnalysisQueueRepository {
   static const _indexKey = 'ai.analysis.jobs.index';
   static const _pausedKey = 'ai.analysis.jobs.paused';
   static const _prefix = 'ai.analysis.jobs.';
-  static const _staleRunningAge = Duration(minutes: 2);
+  static const _staleRunningAge = Duration(seconds: 100);
 
   final DiaryRepository _diaryRepository;
   final EntrySummaryRepository _summaryRepository;
@@ -334,7 +334,10 @@ class AiAnalysisQueueRepository {
     if (existing.pipelineVersion != entry.updatedAt.microsecondsSinceEpoch) {
       return true;
     }
-    return existing.state == AiAnalysisJobState.completed;
+    // Pending, running, incomplete and failed jobs are already represented in
+    // the queue. A completed job is terminal; resetting it here can create an
+    // endless loop when a derived artifact is missing or stale.
+    return false;
   }
 
   Future<void> saveJob(AiAnalysisJob job) async {
@@ -427,6 +430,7 @@ class AiAnalysisQueueRepository {
   }
 
   Future<AiAnalysisQueueSnapshot> snapshot() async {
+    await markStaleRunningIncomplete();
     final jobs = await listJobs();
     final paused = await isPaused();
     final dependencyReasons = await _dependencyReasons(jobs);
@@ -443,6 +447,28 @@ class AiAnalysisQueueRepository {
       currentJob: currentJob,
       isPaused: paused,
       dependencyReasons: dependencyReasons,
+    );
+  }
+
+  /// Lightweight view for the live queue page. Dependency diagnostics can
+  /// scan every diary and summary, so they are reserved for the debug page.
+  Future<AiAnalysisQueueSnapshot> snapshotForDisplay() async {
+    await markStaleRunningIncomplete();
+    final jobs = await listJobs();
+    final paused = await isPaused();
+    final currentJob = paused
+        ? jobs
+            .where((job) => job.state == AiAnalysisJobState.running)
+            .firstOrNull
+        : jobs
+            .where(
+                (job) => job.state == AiAnalysisJobState.running || job.canRun)
+            .firstOrNull;
+    return AiAnalysisQueueSnapshot(
+      jobs: jobs,
+      currentJob: currentJob,
+      isPaused: paused,
+      dependencyReasons: const {},
     );
   }
 
@@ -503,16 +529,16 @@ class AiAnalysisQueueRepository {
       await saveJob(job.copyWith(
         state: AiAnalysisJobState.failed,
         updatedAt: now,
-        lastError: '上次整理异常中断，需手动重试',
+        lastError: '队列任务超时，需手动重试',
         stageLogs: _appendStageLog(
           job.stageLogs,
           AiAnalysisStageLog(
             stage: job.currentStage,
             startedAt: now,
-            message: '上次整理异常中断',
+            message: '队列任务超时',
             inputSummary: 'entryId=${job.entryId}',
-            outputSummary: 'state=running -> failed',
-            error: '超过 ${_staleRunningAge.inMinutes} 分钟未更新',
+            outputSummary: 'state=running -> failed timeout=true',
+            error: '超过 ${_staleRunningAge.inSeconds} 秒未更新',
             retryCount: job.retryCount,
           ),
         ),
@@ -586,6 +612,9 @@ class AiAnalysisQueueRepository {
           final summary = await _summaryRepository.getSummary(entry.id);
           if (summary == null ||
               !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)) {
+            if (diaryJobs[entry.id]?.state == AiAnalysisJobState.completed) {
+              continue;
+            }
             blockedEntries++;
             final diaryJob = diaryJobs[entry.id];
             if (diaryJob?.state == AiAnalysisJobState.failed) {

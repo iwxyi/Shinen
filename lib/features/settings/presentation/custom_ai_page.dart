@@ -338,7 +338,7 @@ class _CustomAiPageState extends State<CustomAiPage> {
         ),
         systemPrompt: 'Return a JSON object only.',
         userPrompt: 'Return {"ok": true}.',
-        maxTokens: 32,
+        maxTokens: 4096,
       );
       if (!mounted) return;
       final embeddingResult = await _testEmbeddingConfiguration();

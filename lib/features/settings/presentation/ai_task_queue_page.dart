@@ -3,12 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../../data/models/ai_analysis_job.dart';
-import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
-import '../../../data/repositories/ai_embedding_repository.dart';
-import '../../../data/repositories/diary_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
-import '../../../data/services/embedding_service.dart';
 
 class AiTaskQueuePage extends StatefulWidget {
   const AiTaskQueuePage({super.key});
@@ -20,56 +16,88 @@ class AiTaskQueuePage extends StatefulWidget {
 class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
   final _queueRepository = const AiAnalysisQueueRepository();
   final _queueRunner = const AiAnalysisQueueRunner();
-  final _embeddingRepository = const AiEmbeddingRepository();
-  final _embeddingService = const EmbeddingService();
-  final _diaryRepository = const DiaryRepository();
 
-  late Future<_AiTaskQueueData> _dataFuture = _loadData();
+  late Future<_AiTaskQueueData> _dataFuture;
   bool _isStartingQueue = false;
+  Timer? _queuePollTimer;
+  Timer? _refreshDebounce;
+  bool _isLoadingData = false;
+  bool _refreshPending = false;
 
   @override
   void initState() {
     super.initState();
-    AiAnalysisQueueBus.version.addListener(_refresh);
+    _isLoadingData = true;
+    _dataFuture = _loadData();
+    unawaited(_finishInitialLoad(_dataFuture));
+    _queuePollTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      _refresh();
+    });
+  }
+
+  Future<void> _finishInitialLoad(Future<_AiTaskQueueData> future) async {
+    try {
+      await future;
+    } catch (_) {
+      // FutureBuilder renders the load error; do not create a second
+      // unhandled asynchronous error in the web runtime.
+    } finally {
+      _isLoadingData = false;
+      if (mounted && _refreshPending) _refresh();
+    }
   }
 
   @override
   void dispose() {
-    AiAnalysisQueueBus.version.removeListener(_refresh);
+    _queuePollTimer?.cancel();
+    _refreshDebounce?.cancel();
     super.dispose();
   }
 
   Future<_AiTaskQueueData> _loadData() async {
-    final snapshot = await _queueRepository.snapshot();
-    final embeddingSignature = await _embeddingService.currentTargetSignature();
-    final outdatedEmbeddingEntryIds =
-        await _embeddingRepository.listOutdatedEntryIds(
-      modelId: embeddingSignature.modelId,
-      modelVersion: embeddingSignature.modelVersion,
-      dimensions: embeddingSignature.dimensions,
-    );
-    final entries = await _diaryRepository.listEntries();
     return _AiTaskQueueData(
-      snapshot: snapshot,
-      embeddingSignature: embeddingSignature,
-      outdatedEmbeddingCount: outdatedEmbeddingEntryIds.length,
-      rebuildableEmbeddingCount:
-          entries.where((entry) => entry.content.trim().isNotEmpty).length,
+      snapshot: await _queueRepository.snapshotForDisplay(),
     );
   }
 
   void _refresh() {
     if (!mounted) return;
-    setState(() {
-      _dataFuture = _loadData();
+    _refreshPending = true;
+    _refreshDebounce?.cancel();
+    _refreshDebounce = Timer(const Duration(milliseconds: 250), () {
+      unawaited(_refreshDataIfIdle());
     });
   }
 
   Future<void> _refreshAsync() async {
+    _refreshPending = false;
+    _refreshDebounce?.cancel();
+    await _refreshDataIfIdle(force: true);
+  }
+
+  Future<void> _refreshDataIfIdle({bool force = false}) async {
+    if (!mounted) return;
+    if (_isLoadingData) {
+      _refreshPending = true;
+      return;
+    }
+    if (!force && !_refreshPending) return;
+    _refreshPending = false;
+    _isLoadingData = true;
+    final future = _loadData();
     setState(() {
-      _dataFuture = _loadData();
+      _dataFuture = future;
     });
-    await _dataFuture;
+    try {
+      await future;
+    } catch (_) {
+      // FutureBuilder renders the error from the same future.
+    } finally {
+      _isLoadingData = false;
+      if (mounted && _refreshPending) {
+        _refresh();
+      }
+    }
   }
 
   Future<void> _continueQueue() async {
@@ -112,8 +140,8 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
       if (mounted) {
         setState(() {
           _isStartingQueue = false;
-          _dataFuture = _loadData();
         });
+        await _refreshAsync();
       }
     }
   }
@@ -165,9 +193,6 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
               children: [
                 _UnifiedQueueSection(
                   snapshot: data.snapshot,
-                  targetLabel: data.embeddingSignature.label,
-                  outdatedEmbeddingCount: data.outdatedEmbeddingCount,
-                  rebuildableEmbeddingCount: data.rebuildableEmbeddingCount,
                   onContinue: _continueQueue,
                   onRebuild: _enqueueEmbeddingRebuild,
                   onPauseChanged: _togglePaused,
@@ -183,25 +208,14 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
 }
 
 class _AiTaskQueueData {
-  const _AiTaskQueueData({
-    required this.snapshot,
-    required this.embeddingSignature,
-    required this.outdatedEmbeddingCount,
-    required this.rebuildableEmbeddingCount,
-  });
+  const _AiTaskQueueData({required this.snapshot});
 
   final AiAnalysisQueueSnapshot snapshot;
-  final EmbeddingModelSignature embeddingSignature;
-  final int outdatedEmbeddingCount;
-  final int rebuildableEmbeddingCount;
 }
 
 class _UnifiedQueueSection extends StatelessWidget {
   const _UnifiedQueueSection({
     required this.snapshot,
-    required this.targetLabel,
-    required this.outdatedEmbeddingCount,
-    required this.rebuildableEmbeddingCount,
     required this.onContinue,
     required this.onRebuild,
     required this.onPauseChanged,
@@ -209,9 +223,6 @@ class _UnifiedQueueSection extends StatelessWidget {
   });
 
   final AiAnalysisQueueSnapshot snapshot;
-  final String targetLabel;
-  final int outdatedEmbeddingCount;
-  final int rebuildableEmbeddingCount;
   final VoidCallback onContinue;
   final VoidCallback onRebuild;
   final Future<void> Function(bool paused) onPauseChanged;
@@ -277,7 +288,7 @@ class _UnifiedQueueSection extends StatelessWidget {
                     ? '后台整理已暂停'
                     : current == null
                         ? '等待继续'
-                        : current.stageLabel,
+                        : '${current.stageLabel}（已运行 ${_runningDurationLabel(current)}）',
               ),
             const SizedBox(height: 8),
             Wrap(
@@ -288,11 +299,8 @@ class _UnifiedQueueSection extends StatelessWidget {
                 _CountChip(label: '待恢复', count: incompleteCount),
                 _CountChip(label: '失败', count: failedCount),
                 _CountChip(label: '已完成', count: completedCount),
-                _CountChip(label: '向量待重建', count: outdatedEmbeddingCount),
               ],
             ),
-            const SizedBox(height: 8),
-            Text('向量目标：$targetLabel', style: theme.textTheme.bodySmall),
             if (snapshot.estimatedRemainingLabel.isNotEmpty) ...[
               const SizedBox(height: 8),
               Text('预计剩余 ${snapshot.estimatedRemainingLabel}',
@@ -337,7 +345,7 @@ class _UnifiedQueueSection extends StatelessWidget {
                   label: Text(isStarting ? '整理中' : '继续整理'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: rebuildableEmbeddingCount > 0 ? onRebuild : null,
+                  onPressed: onRebuild,
                   icon: const Icon(Icons.refresh),
                   label: const Text('全量重建向量'),
                 ),
@@ -347,6 +355,12 @@ class _UnifiedQueueSection extends StatelessWidget {
         ),
       ),
     );
+  }
+
+  String _runningDurationLabel(AiAnalysisJob job) {
+    final elapsed = DateTime.now().difference(job.updatedAt);
+    if (elapsed.inMinutes > 0) return '${elapsed.inMinutes} 分钟';
+    return '${elapsed.inSeconds.clamp(0, 59)} 秒';
   }
 }
 

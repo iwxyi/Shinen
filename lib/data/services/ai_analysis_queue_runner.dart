@@ -38,6 +38,7 @@ class AiAnalysisQueueRunner {
     PeriodSummaryService? periodSummaryService,
     AiUserProfileService? userProfileService,
     Duration? insightStageTimeout,
+    Duration? jobExecutionTimeout,
   })  : _queueRepository = queueRepository ?? const AiAnalysisQueueRepository(),
         _embeddingRepository =
             embeddingRepository ?? const AiEmbeddingRepository(),
@@ -59,12 +60,15 @@ class AiAnalysisQueueRunner {
         _userProfileService =
             userProfileService ?? const AiUserProfileService(),
         _insightStageTimeout =
-            insightStageTimeout ?? _defaultInsightStageTimeout;
+            insightStageTimeout ?? _defaultInsightStageTimeout,
+        _jobExecutionTimeout =
+            jobExecutionTimeout ?? _defaultJobExecutionTimeout;
 
   static Future<void>? _activeRun;
   static DateTime? _activeRunStartedAt;
   static const _orphanedRunAge = Duration(seconds: 15);
   static const _defaultInsightStageTimeout = Duration(minutes: 2);
+  static const _defaultJobExecutionTimeout = Duration(seconds: 90);
 
   static bool get isRunning => _activeRun != null;
 
@@ -101,6 +105,7 @@ class AiAnalysisQueueRunner {
   final PeriodSummaryService _periodSummaryService;
   final AiUserProfileService _userProfileService;
   final Duration _insightStageTimeout;
+  final Duration _jobExecutionTimeout;
 
   Future<void> enqueue(DiaryEntry entry, {bool start = true}) async {
     if (entry.content.trim().isEmpty) return;
@@ -257,7 +262,16 @@ class AiAnalysisQueueRunner {
       final job = await _queueRepository.nextRunnableJob();
       if (job == null) break;
       try {
-        await _runJob(job);
+        await _runJob(job).timeout(
+          _jobExecutionTimeout,
+          onTimeout: () async {
+            final message = '队列任务超时（${_jobExecutionTimeout.inSeconds} 秒）：'
+                '任务长时间未完成，已暂停队列。'
+                '请复制阶段日志和 aiRequest 诊断。';
+            await _failJob(job, message);
+            throw StateError(message);
+          },
+        );
       } on Object catch (error, stackTrace) {
         await _queueRepository.setPaused(true);
         AppErrorReporter.report(error, stackTrace, source: 'AI analysis queue');
@@ -298,6 +312,26 @@ class AiAnalysisQueueRunner {
     await _queueRepository.markStaleRunningIncomplete();
     final jobs = await _queueRepository.listJobs();
     for (final job in jobs) {
+      if (job.state == AiAnalysisJobState.failed &&
+          job.lastError == '队列任务超时，需手动重试') {
+        if (job.type == AiAnalysisJobType.monthSummary ||
+            job.type == AiAnalysisJobType.yearSummary) {
+          await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
+            id: job.targetId,
+            state: PeriodSummaryState.failed,
+            updatedAt: DateTime.now(),
+            message: job.lastError!,
+          ));
+        } else {
+          await _insightRepository.saveStatus(DiaryAnalysisStatus(
+            entryId: job.entryId,
+            state: DiaryAnalysisState.failed,
+            updatedAt: DateTime.now(),
+            message: job.lastError!,
+          ));
+        }
+        continue;
+      }
       if (job.state != AiAnalysisJobState.incomplete) continue;
       if (job.lastError != '上次整理被中断，已等待继续') continue;
       if (job.type == AiAnalysisJobType.embeddingRebuild) {
@@ -1074,6 +1108,7 @@ class AiAnalysisQueueRunner {
     String? outputSummary,
   }) async {
     final latest = await _queueRepository.getJob(job.id) ?? job;
+    if (latest.state == AiAnalysisJobState.failed) return;
     final logs = _appendStageLog(
       latest.stageLogs,
       AiAnalysisStageLog(

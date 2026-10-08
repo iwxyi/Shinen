@@ -61,10 +61,11 @@ class DiaryAnalysisService {
       systemPrompt: systemPrompt,
       userPrompt: userPrompt,
     );
-    final jsonText = await _client.completeJson(
+    final jsonText = await _completeInsightJson(
+      entry: entry,
+      context: context,
       systemPrompt: systemPrompt,
       userPrompt: userPrompt,
-      maxTokens: 1600,
     );
     await _savePromptTrace(
       id: entry.id,
@@ -97,6 +98,48 @@ class DiaryAnalysisService {
       await _memoryRepository.saveGeneratedMemory(memory);
     }
     return insight;
+  }
+
+  Future<String> _completeInsightJson({
+    required DiaryEntry entry,
+    required AiContextPackage context,
+    required String systemPrompt,
+    required String userPrompt,
+  }) async {
+    try {
+      return await _client.completeJson(
+        systemPrompt: systemPrompt,
+        userPrompt: userPrompt,
+        maxTokens: 8192,
+      );
+    } on AiClientException catch (error) {
+      if (!error.message.contains('finish_reason=length') &&
+          !error.message.contains('choices[0].message.content 为空')) {
+        rethrow;
+      }
+      return _client.completeJson(
+        systemPrompt: '你是拾年的日记助手。只分析当前日记，不引用未提供的历史。'
+            '必须在 message.content 中直接输出一个紧凑且有效的 JSON 对象。'
+            '不要只进行推理；不要输出 Markdown、代码围栏或任何 JSON 以外的内容。',
+        userPrompt: _truncatedInsightRetryPrompt(entry, context),
+        maxTokens: 8192,
+      );
+    }
+  }
+
+  String _truncatedInsightRetryPrompt(
+    DiaryEntry entry,
+    AiContextPackage context,
+  ) {
+    final sourceId = '${entry.id}#s1';
+    return '''上一轮输出因长度被截断。请用极简 JSON 重试：每个数组最多 1 项；没有明确证据就用空数组或空字符串；所有 evidence 只能使用 current_entry/$sourceId。
+
+日记日期：${_dateLabel(entry.date)}
+日记内容：${entry.content}
+本地摘要：${context.currentSummary?.brief ?? '无'}
+
+只输出下列键，不能增加键：
+{"reflection":"120字以内","related_memories":[],"facts":[{"text":"","evidence":[{"type":"current_entry","id":"$sourceId"}]}],"signals":[],"hypotheses":[],"suggestions":[],"emotion":"","keywords":[],"people":[],"stone_suggestion":{"title":"","description":""},"memory_update":{"summary":"","tags":[]},"profile_update_candidates":[],"relationship_updates":[],"contradictions":[]}''';
   }
 
   String _buildPrompt(AiContextPackage context, {AiFeedback? feedback}) {
@@ -174,7 +217,7 @@ $feedbackBlock
 16. memory_update.summary 不超过 80 字；
 17. 如果“用户反馈”指出了上次洞察不准确，本次必须避开该错误，并优先重新核对当前日记原文和证据；
 18. 如果今天日记出现轻生、自伤、想消失、无法保证安全、极端绝望、被伤害或可能伤害他人的信号，reflection 必须优先表达关怀和即时安全支持；suggestions/stone_suggestion 不要写成长任务，可以写“现在先联系一个可信任的人/当地紧急或危机支持资源”这类低压力安全下一步；不要把痛苦包装成成长；
-19. 不输出成长评分、完成率、打卡、任务催促或“你应该”。''';
+ 19. 不输出成长评分、完成率、打卡、任务催促或“你应该”。''';
   }
 
   String _feedbackBlock(AiFeedback? feedback) {

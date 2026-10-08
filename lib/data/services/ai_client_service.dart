@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -112,6 +113,7 @@ class AiClientService {
         : jsonEncode({
             'model': config.model,
             'temperature': 0,
+            'max_tokens': maxTokens,
             'response_format': {'type': 'json_object'},
             'messages': [
               {'role': 'system', 'content': systemPrompt},
@@ -124,23 +126,31 @@ class AiClientService {
     _responseReceivedAt = null;
     _requestEndpoint = uri.replace(query: null, fragment: null).toString();
     _requestOutcome = 'requesting';
+    final ownedClient = _httpClient == null ? http.Client() : null;
+    final client = _httpClient ?? ownedClient!;
     try {
-      final request = _httpClient == null
-          ? http.post(uri, headers: headers, body: body)
-          : _httpClient.post(uri, headers: headers, body: body);
-      response = await request.timeout(_requestTimeout);
+      response = await client
+          .post(uri, headers: headers, body: body)
+          .timeout(_requestTimeout);
     } on TimeoutException {
       _requestOutcome = 'timeout';
-      throw const AiClientException(
-        '无法连接 AI 接口：请求超时（75 秒），请检查网络或服务状态',
+      throw AiClientException(
+        '无法连接 AI 接口：请求超时（75 秒），未收到 HTTP 响应；'
+        'endpoint=${_requestEndpoint ?? 'unknown'}；请检查网络、代理或服务状态',
         kind: AiClientErrorKind.connection,
       );
     } on Object catch (error) {
       _requestOutcome = 'transportError: $error';
       throw AiClientException(
-        '无法连接 AI 接口：$error',
+        '无法连接 AI 接口：未收到 HTTP 响应，因此没有 HTTP 状态码；'
+        'runtime=${kIsWeb ? 'web' : 'native'}；'
+        'endpoint=${_requestEndpoint ?? 'unknown'}；'
+        '传输层原始错误=$error；'
+        '请检查网络、DNS、TLS、代理或浏览器跨域策略。',
         kind: AiClientErrorKind.connection,
       );
+    } finally {
+      ownedClient?.close();
     }
     _responseReceivedAt = DateTime.now();
     _requestOutcome = 'http ${response.statusCode}';
@@ -157,15 +167,36 @@ class AiClientService {
       data = jsonDecode(response.body) as Map<String, dynamic>;
     } on Object catch (error) {
       throw AiClientException(
-        'AI 响应格式错误：返回内容不是有效 JSON：$error',
+        'AI 响应格式错误（HTTP ${response.statusCode}）：返回内容不是有效 JSON：$error；'
+        '请求=${_requestSummary(config, systemPrompt, userPrompt, maxTokens)}；原始响应：'
+        '${_responseErrorDetail(response.body)}',
         kind: AiClientErrorKind.responseFormat,
       );
     }
-    final content = isAnthropic
-        ? _extractAnthropicContent(data)
-        : _extractOpenAiContent(data);
-    final jsonText = _extractJson(content);
-    return jsonText;
+    try {
+      final content = isAnthropic
+          ? _extractAnthropicContent(data)
+          : _extractOpenAiContent(data);
+      return _extractJson(
+        content,
+        completionDiagnostic: _completionDiagnostic(data, isAnthropic),
+      );
+    } on AiClientException catch (error) {
+      throw AiClientException(
+        '${error.message}（HTTP ${response.statusCode}）；'
+        '请求=${_requestSummary(config, systemPrompt, userPrompt, maxTokens)}；'
+        '原始响应：${_responseErrorDetail(response.body)}',
+        retryable: error.retryable,
+        kind: error.kind,
+      );
+    } on Object catch (error, stackTrace) {
+      throw AiClientException(
+        'AI 响应格式错误（HTTP ${response.statusCode}）：解析响应结构失败：$error；'
+        '请求=${_requestSummary(config, systemPrompt, userPrompt, maxTokens)}；'
+        '原始响应：${_responseErrorDetail(response.body)}；堆栈：$stackTrace',
+        kind: AiClientErrorKind.responseFormat,
+      );
+    }
   }
 
   bool? _safeGetBool(SharedPreferences prefs, String key) {
@@ -194,39 +225,112 @@ class AiClientService {
         : trimmed;
   }
 
+  String _requestSummary(
+    AiClientConfig config,
+    String systemPrompt,
+    String userPrompt,
+    int maxTokens,
+  ) {
+    return 'platform=${config.platform},model=${config.model},'
+        'systemChars=${systemPrompt.length},userChars=${userPrompt.length},'
+        'maxTokens=$maxTokens';
+  }
+
+  String _completionDiagnostic(
+    Map<String, dynamic> data,
+    bool isAnthropic,
+  ) {
+    if (isAnthropic) {
+      return 'stop_reason=${data['stop_reason']?.toString() ?? '未知'}';
+    }
+    final choices = data['choices'];
+    if (choices is! List<dynamic> || choices.isEmpty) return 'finish_reason=未知';
+    final first = choices.first;
+    if (first is! Map<String, dynamic>) return 'finish_reason=未知';
+    return 'finish_reason=${first['finish_reason']?.toString() ?? '未知'}';
+  }
+
   String _extractOpenAiContent(Map<String, dynamic> data) {
-    final choices = data['choices'] as List<dynamic>? ?? const [];
+    final choices = data['choices'];
+    if (choices == null) {
+      throw const AiClientException('AI 响应格式错误：响应缺少 choices 字段');
+    }
+    if (choices is! List<dynamic>) {
+      throw const AiClientException('AI 响应格式错误：choices 字段不是数组');
+    }
     if (choices.isEmpty) {
       throw const AiClientException('AI 响应格式错误：AI 未返回结果');
     }
-    final message = (choices.first as Map<String, dynamic>)['message']
-        as Map<String, dynamic>?;
-    final content = message?['content']?.toString();
+    final first = choices.first;
+    if (first is! Map<String, dynamic>) {
+      throw const AiClientException('AI 响应格式错误：choices[0] 不是对象');
+    }
+    final message = first['message'];
+    if (message is! Map<String, dynamic>) {
+      throw const AiClientException(
+        'AI 响应格式错误：choices[0].message 缺失或不是对象',
+      );
+    }
+    final content = message['content']?.toString().trim();
     if (content == null || content.isEmpty) {
-      throw const AiClientException('AI 响应格式错误：AI 返回内容为空');
+      final finishReason = first['finish_reason']?.toString() ?? '未知';
+      final reasoningContent = message['reasoning_content']?.toString().trim();
+      throw AiClientException(
+        'AI 响应格式错误：choices[0].message.content 为空；'
+        'finish_reason=$finishReason；'
+        'reasoning_content=${reasoningContent?.isNotEmpty == true ? '存在' : '不存在'}',
+      );
     }
     return content;
   }
 
   String _extractAnthropicContent(Map<String, dynamic> data) {
-    final content = data['content'] as List<dynamic>? ?? const [];
+    final content = data['content'];
+    if (content == null) {
+      throw const AiClientException('AI 响应格式错误：响应缺少 content 字段');
+    }
+    if (content is! List<dynamic>) {
+      throw const AiClientException('AI 响应格式错误：content 字段不是数组');
+    }
     if (content.isEmpty) {
       throw const AiClientException('AI 响应格式错误：AI 未返回结果');
     }
-    final first = content.first as Map<String, dynamic>;
-    final text = first['text']?.toString();
+    final first = content.first;
+    if (first is! Map<String, dynamic>) {
+      throw const AiClientException('AI 响应格式错误：content[0] 不是对象');
+    }
+    final text = first['text']?.toString().trim();
     if (text == null || text.isEmpty) {
-      throw const AiClientException('AI 响应格式错误：AI 返回内容为空');
+      throw const AiClientException('AI 响应格式错误：content[0].text 为空');
     }
     return text;
   }
 
-  String _extractJson(String content) {
+  String _extractJson(
+    String content, {
+    required String completionDiagnostic,
+  }) {
     final match = RegExp(r'\{[\s\S]*\}').firstMatch(content);
     if (match == null) {
-      throw const AiClientException('AI 响应格式错误：返回内容无法解析为 JSON');
+      throw AiClientException(
+        'AI 响应未完成或格式错误：返回内容没有形成完整 JSON；'
+        '$completionDiagnostic；模型内容：${_responseErrorDetail(content)}',
+      );
     }
-    return match.group(0)!;
+    final jsonText = match.group(0)!;
+    try {
+      final decoded = jsonDecode(jsonText);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('JSON 顶层不是对象');
+      }
+    } on Object catch (error) {
+      throw AiClientException(
+        'AI 响应未完成或格式错误：模型返回的 JSON 无法解析：$error；'
+        '$completionDiagnostic；'
+        '模型内容：${_responseErrorDetail(content)}',
+      );
+    }
+    return jsonText;
   }
 }
 

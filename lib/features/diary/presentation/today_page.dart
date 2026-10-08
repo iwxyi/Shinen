@@ -1181,7 +1181,7 @@ class _AiQueueCard extends StatelessWidget {
                     ? (hasVisibleWork ? '记忆整理等待继续' : '暂无待整理记忆')
                     : '正在整理记忆';
     final stage = hasFailedDependency
-        ? dependencyReason
+        ? '等待失败的日记重试'
         : job?.stageLabel ??
             failedJob?.stageLabel ??
             dependencyReason ??
