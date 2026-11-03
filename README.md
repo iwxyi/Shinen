@@ -105,16 +105,21 @@
 
 | 工具 | 建议版本 |
 | --- | --- |
-| Flutter | 3.x stable |
+| Flutter | 3.47.x stable（Dart 3.13.x） |
 | Dart | 随 Flutter stable |
 | Android Studio / Xcode | 用于移动端构建 |
 
 ### 启动
 
+将 Flutter SDK 的 `bin` 目录放在 `PATH` 最前面，确保 `flutter` 和 `dart` 来自同一套 SDK。
+
 ```bash
 flutter pub get
-flutter run
+flutter run -d macos   # macOS 桌面版
+flutter run -d windows # Windows 桌面版（在 Windows 上执行）
 ```
+
+首次在 macOS 构建需要 Xcode 和 CocoaPods。`macos/` 与 `windows/` 是各平台工程，均属于项目代码。
 
 ### 测试
 
