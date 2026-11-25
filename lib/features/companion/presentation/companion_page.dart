@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 
+import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/companion_answer.dart';
@@ -282,8 +283,19 @@ class _CompanionPageState extends State<CompanionPage> {
 
   @override
   Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: AppConstants.diaryPageMaxWidth,
+        ),
+        child: _buildConversation(context),
+      ),
+    );
+  }
+
+  Widget _buildConversation(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('树洞')),
+      appBar: AppBar(titleSpacing: 20, title: const Text('树洞')),
       body: Column(
         children: [
           Expanded(
@@ -296,7 +308,7 @@ class _CompanionPageState extends State<CompanionPage> {
                   child: ListView.builder(
                     key: _listKey,
                     controller: _scrollController,
-                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
                     itemCount: _messages.length,
                     itemBuilder: (context, index) {
                       return KeyedSubtree(
@@ -460,17 +472,6 @@ class _MessageBubble extends StatelessWidget {
               border: Border.all(
                 color: borderColor,
               ),
-              boxShadow: [
-                if (shinen.cardStyle == ShinenCardStyle.clean ||
-                    shinen.cardStyle == ShinenCardStyle.glass)
-                  BoxShadow(
-                    color:
-                        colors.shadow.withValues(alpha: isDark ? 0.12 : 0.04),
-                    blurRadius:
-                        shinen.cardStyle == ShinenCardStyle.glass ? 22 : 14,
-                    offset: const Offset(0, 8),
-                  ),
-              ],
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -605,7 +606,6 @@ class _ThinkingPanelState extends State<_ThinkingPanel>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final colors = theme.colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -640,22 +640,6 @@ class _ThinkingPanelState extends State<_ThinkingPanel>
             ),
           ],
         ),
-        const SizedBox(height: 8),
-        TweenAnimationBuilder<double>(
-          tween: Tween(begin: 0.08, end: _progressForSteps(widget.steps)),
-          duration: const Duration(milliseconds: 420),
-          curve: Curves.easeOutCubic,
-          builder: (context, value, _) => ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              minHeight: 3,
-              value: value,
-              backgroundColor:
-                  colors.surfaceContainerHighest.withValues(alpha: 0.42),
-              color: colors.primary.withValues(alpha: 0.68),
-            ),
-          ),
-        ),
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 260),
           switchInCurve: Curves.easeOutCubic,
@@ -676,26 +660,6 @@ class _ThinkingPanelState extends State<_ThinkingPanel>
         ],
       ],
     );
-  }
-
-  double _progressForSteps(List<CompanionResearchStep> steps) {
-    if (steps.isEmpty) return 0.08;
-    final title = steps.last.title;
-    if (title.contains('理解问题')) return 0.14;
-    if (title.contains('检索基础资料')) return 0.28;
-    if (title.contains('规划研究路径')) return 0.4;
-    if (title.startsWith('研究第')) {
-      final round = int.tryParse(
-            RegExp(r'研究第\s*(\d+)').firstMatch(title)?.group(1) ?? '',
-          ) ??
-          1;
-      return (0.48 + round * 0.08).clamp(0.48, 0.74).toDouble();
-    }
-    if (title.startsWith('整理')) return 0.78;
-    if (title.contains('AI 判断下一步')) return 0.84;
-    if (title.contains('评估证据覆盖')) return 0.88;
-    if (title.contains('生成回答')) return 0.94;
-    return (0.12 + steps.length * 0.08).clamp(0.12, 0.9).toDouble();
   }
 }
 
@@ -889,11 +853,11 @@ class _ComposerBar extends StatelessWidget {
     return AnimatedContainer(
       duration: const Duration(milliseconds: 260),
       curve: Curves.easeOutCubic,
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 14),
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
       decoration: BoxDecoration(
         color: theme.scaffoldBackgroundColor.withValues(alpha: 0.96),
         border: Border(
-          top: BorderSide(color: colors.outlineVariant.withValues(alpha: 0.55)),
+          top: BorderSide(color: colors.outlineVariant),
         ),
       ),
       child: Row(
@@ -910,11 +874,6 @@ class _ComposerBar extends StatelessWidget {
                 hintText: '写下想问的事，或想整理的感受……',
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                prefixIcon: Icon(
-                  Icons.auto_awesome_outlined,
-                  size: 19,
-                  color: colors.primary.withValues(alpha: 0.78),
-                ),
               ),
               onSubmitted: (_) => onSend(),
             ),

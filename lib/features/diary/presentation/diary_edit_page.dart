@@ -767,16 +767,6 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
             ],
           ),
         ),
-        const PopupMenuItem(
-          value: _EditorMenuAction.saveNow,
-          child: Row(
-            children: [
-              Icon(Icons.save_outlined),
-              SizedBox(width: 8),
-              Text('保存'),
-            ],
-          ),
-        ),
         const PopupMenuDivider(),
         PopupMenuItem(
           value: _EditorMenuAction.toggleAutoSave,
@@ -837,8 +827,6 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
     switch (action) {
       case _EditorMenuAction.togglePreview:
         setState(() => _isPreview = !_isPreview);
-      case _EditorMenuAction.saveNow:
-        await _saveEntry();
       case _EditorMenuAction.toggleAutoSave:
         await _setAutoSave(!_autoSave);
       case _EditorMenuAction.toggleAiFixMode:
@@ -1155,7 +1143,7 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
         lastDate: DateTime.now().add(const Duration(days: 3650)),
         selectedDayHighlightColor: Theme.of(context).colorScheme.primary,
       ),
-      dialogSize: const Size(360, 420),
+      dialogSize: const Size(392, 420),
       value: [_selectedDate],
     );
     final date = values?.firstOrNull;
@@ -1288,6 +1276,11 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
           ),
           title: Text(_isEditing ? '写日记' : '日记'),
           actions: [
+            if (_isEditing && !_autoSave)
+              TextButton(
+                onPressed: _isBootstrapping ? null : _saveEntry,
+                child: const Text('保存'),
+              ),
             if (_isEditing)
               IconButton(
                 tooltip: '更多',
@@ -1309,106 +1302,111 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
                 onPressed: _enterEditMode,
                 child: const Icon(Icons.edit_outlined),
               ),
-        body: Column(
-          children: [
-            _DiaryMetaBar(
-              isEditing: _isEditing,
-              dateLabel: _dateLabel,
-              location: _selectedLocation,
-              weather: _weather,
-              temperature: _temperature,
-              isLoadingLocation: _isLoadingLocation,
-              onOpenDate: _isEditing ? _openDatePicker : null,
-              onOpenLocation: _isEditing ? _openLocationMenu : null,
-              onOpenWeather: _isEditing ? _openWeatherMenu : null,
-            ),
-            Expanded(
-              child: _isEditing
-                  ? (_isPreview
-                      ? _MarkdownPreview(
+        body: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: Column(
+              children: [
+                _DiaryMetaBar(
+                  isEditing: _isEditing,
+                  dateLabel: _dateLabel,
+                  location: _selectedLocation,
+                  weather: _weather,
+                  temperature: _temperature,
+                  isLoadingLocation: _isLoadingLocation,
+                  onOpenDate: _isEditing ? _openDatePicker : null,
+                  onOpenLocation: _isEditing ? _openLocationMenu : null,
+                  onOpenWeather: _isEditing ? _openWeatherMenu : null,
+                ),
+                Expanded(
+                  child: _isEditing
+                      ? (_isPreview
+                          ? _MarkdownPreview(
+                              text: _controller.text,
+                              attachments: _attachments,
+                              mediaRepository: _mediaRepository,
+                            )
+                          : Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 760),
+                                child: TextField(
+                                  controller: _controller,
+                                  focusNode: _focusNode,
+                                  expands: true,
+                                  maxLines: null,
+                                  minLines: null,
+                                  keyboardType: TextInputType.multiline,
+                                  textAlignVertical: TextAlignVertical.top,
+                                  style: const TextStyle(
+                                    fontSize: 17,
+                                    height: 1.72,
+                                    letterSpacing: 0,
+                                  ),
+                                  decoration: InputDecoration(
+                                    contentPadding:
+                                        const EdgeInsets.fromLTRB(22, 22, 22, 28),
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    filled: false,
+                                    hintText: _placeholder,
+                                  ),
+                                ),
+                              ),
+                            ))
+                      : _DiaryReadView(
                           text: _controller.text,
                           attachments: _attachments,
                           mediaRepository: _mediaRepository,
-                        )
-                      : Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 760),
-                            child: TextField(
-                              controller: _controller,
-                              focusNode: _focusNode,
-                              expands: true,
-                              maxLines: null,
-                              minLines: null,
-                              keyboardType: TextInputType.multiline,
-                              textAlignVertical: TextAlignVertical.top,
-                              style: const TextStyle(
-                                fontSize: 17,
-                                height: 1.72,
-                                letterSpacing: 0,
-                              ),
-                              decoration: InputDecoration(
-                                contentPadding:
-                                    const EdgeInsets.fromLTRB(22, 22, 22, 28),
-                                border: InputBorder.none,
-                                enabledBorder: InputBorder.none,
-                                focusedBorder: InputBorder.none,
-                                filled: false,
-                                hintText: _placeholder,
-                              ),
-                            ),
-                          ),
-                        ))
-                  : _DiaryReadView(
-                      text: _controller.text,
-                      attachments: _attachments,
-                      mediaRepository: _mediaRepository,
-                      isAnalyzing: _isAnalyzingDiary,
-                      insightFuture: _insightFuture,
-                      error: _analysisError,
-                      onRefresh: () => _refreshInsight(),
-                      onRegenerationQueued: () =>
-                          _reloadInsightStatus(_entryId),
-                    ),
-            ),
-            if (_isEditing && _attachments.isNotEmpty)
-              _ImageStrip(
-                attachments: _attachments,
-                mediaRepository: _mediaRepository,
-                onInsert: _insertImageMarkdown,
-                onRemove: (attachment) {
-                  setState(() {
-                    _attachments.remove(attachment);
-                    _hasUnsavedChanges = true;
-                  });
-                  if (_autoSave) {
-                    _scheduleAutoSave();
-                  }
-                },
-              ),
-            if (_isEditing)
-              SafeArea(
-                top: false,
-                child: _EditorAccessoryBar(
-                  headingLevel: _headingLevel,
-                  onHeading: _toggleHeading,
-                  onHeadingLongPress: _chooseHeadingLevel,
-                  onBold: () => _toggleMarkdown('**'),
-                  onItalic: () => _toggleMarkdown('*'),
-                  onQuote: _toggleQuote,
-                  onList: _insertList,
-                  onListLongPress: _chooseListStyle,
-                  onDivider: _insertDivider,
-                  onImage: _pickImages,
-                  onUndo: _undo,
-                  onRedo: _redo,
-                  onAiFix: _runAiFix,
-                  onAiFixLongPress: _openAiFixMenu,
-                  canUndo: _canUndo,
-                  canRedo: _canRedo,
-                  canAiFix: _canAiFix,
+                          isAnalyzing: _isAnalyzingDiary,
+                          insightFuture: _insightFuture,
+                          error: _analysisError,
+                          onRefresh: () => _refreshInsight(),
+                          onRegenerationQueued: () =>
+                              _reloadInsightStatus(_entryId),
+                        ),
                 ),
-              ),
-          ],
+                if (_isEditing && _attachments.isNotEmpty)
+                  _ImageStrip(
+                    attachments: _attachments,
+                    mediaRepository: _mediaRepository,
+                    onInsert: _insertImageMarkdown,
+                    onRemove: (attachment) {
+                      setState(() {
+                        _attachments.remove(attachment);
+                        _hasUnsavedChanges = true;
+                      });
+                      if (_autoSave) {
+                        _scheduleAutoSave();
+                      }
+                    },
+                  ),
+                if (_isEditing)
+                  SafeArea(
+                    top: false,
+                    child: _EditorAccessoryBar(
+                      headingLevel: _headingLevel,
+                      onHeading: _toggleHeading,
+                      onHeadingLongPress: _chooseHeadingLevel,
+                      onBold: () => _toggleMarkdown('**'),
+                      onItalic: () => _toggleMarkdown('*'),
+                      onQuote: _toggleQuote,
+                      onList: _insertList,
+                      onListLongPress: _chooseListStyle,
+                      onDivider: _insertDivider,
+                      onImage: _pickImages,
+                      onUndo: _undo,
+                      onRedo: _redo,
+                      onAiFix: _runAiFix,
+                      onAiFixLongPress: _openAiFixMenu,
+                      canUndo: _canUndo,
+                      canRedo: _canRedo,
+                      canAiFix: _canAiFix,
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1479,7 +1477,7 @@ class _DiaryMetaBar extends StatelessWidget {
         height: 48,
         child: ListView(
           scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 7),
           children: [
             _MetaPill(
               icon: Icons.calendar_today_outlined,
@@ -1860,7 +1858,6 @@ class _ToolButton extends StatelessWidget {
 
 enum _EditorMenuAction {
   togglePreview,
-  saveNow,
   toggleAutoSave,
   toggleAiFixMode,
   customAiFix,
@@ -2704,7 +2701,7 @@ class _MarkdownPreview extends StatelessWidget {
   Widget build(BuildContext context) {
     final lines = text.isEmpty ? ['还没有内容。'] : text.split('\n');
     return ListView(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.fromLTRB(22, 22, 22, 28),
       children: [
         for (final line in lines)
           _PreviewLine(

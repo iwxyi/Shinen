@@ -529,12 +529,24 @@ class _TodayPageState extends State<TodayPage> {
 
   @override
   Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: AppConstants.diaryPageMaxWidth,
+        ),
+        child: _buildToday(),
+      ),
+    );
+  }
+
+  Widget _buildToday() {
     return FutureBuilder<List<DiaryEntry>>(
       future: _entriesFuture,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return Scaffold(
             appBar: AppBar(
+              titleSpacing: 20,
               title: _TodayTitle(
                 date: DateTime.now(),
                 locationWeatherFuture: _locationWeatherFuture,
@@ -554,6 +566,8 @@ class _TodayPageState extends State<TodayPage> {
 
         return Scaffold(
           appBar: AppBar(
+            titleSpacing: 20,
+            actionsPadding: const EdgeInsets.only(right: 12),
             title: _TodayTitle(
               date: DateTime.now(),
               locationWeatherFuture: _locationWeatherFuture,
@@ -575,9 +589,23 @@ class _TodayPageState extends State<TodayPage> {
             key: const PageStorageKey('today-feed'),
             padding: const EdgeInsets.all(20),
             children: [
-              _buildQueueCard(),
-              if (entries.isEmpty)
-                _NewDiaryCard(onTap: () => _openEditor())
+              if (entries.isEmpty &&
+                  snapshot.connectionState == ConnectionState.done)
+                _HomeCard(
+                  onTap: () => _openEditor(),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.edit_outlined),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          '写日记',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
               else
                 for (final entry in entries) ...[
                   _DiaryPreviewCard(
@@ -591,6 +619,7 @@ class _TodayPageState extends State<TodayPage> {
                 _buildAnalysisCard(latestEntry),
               ],
               const SizedBox(height: 6),
+              _buildQueueCard(),
               _buildProgressCard(),
               _buildPendingSummaryCard(),
               _buildEchoCard(),
@@ -1087,29 +1116,6 @@ class _TodayTitle extends StatelessWidget {
   }
 }
 
-class _NewDiaryCard extends StatelessWidget {
-  const _NewDiaryCard({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return _HomeCard(
-      onTap: onTap,
-      child: const Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('留下今天',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-          SizedBox(height: 10),
-          Text('写几句话就好，不用完整，也不用漂亮。'),
-          SizedBox(height: 40),
-        ],
-      ),
-    );
-  }
-}
-
 class _DiaryPreviewCard extends StatelessWidget {
   const _DiaryPreviewCard({required this.entry, required this.onTap});
 
@@ -1118,21 +1124,35 @@ class _DiaryPreviewCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final title = entry.title;
     return _HomeCard(
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (entry.title != null) ...[
-            Text(entry.title!,
-                style:
-                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 10),
+          if (title != null) ...[
+            Text(
+              title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 8),
           ],
           Text(
             entry.bodyPreview,
             maxLines: AppConstants.diaryPreviewMaxLines,
             overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: title == null
+                  ? theme.colorScheme.onSurface
+                  : theme.colorScheme.onSurfaceVariant,
+              height: 1.5,
+            ),
           ),
         ],
       ),

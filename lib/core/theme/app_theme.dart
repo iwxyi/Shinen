@@ -6,13 +6,13 @@ class AppTheme {
   static const decadePaper = ThemePalette(
     name: '十年纸页',
     description: '暖纸、墨字与青绿，适合长期默认使用。',
-    seed: Color(0xFF4F7D73),
+    seed: Color(0xFF416B62),
     accent: Color(0xFFC9824A),
     darkAccent: Color(0xFFD7A06C),
     lightBackground: Color(0xFFFAF7F0),
     lightSurface: Color(0xFFFFFDF8),
     lightText: Color(0xFF2F302D),
-    lightTextMuted: Color(0xFF7E8179),
+    lightTextMuted: Color(0xFF686D64),
     lightBorder: Color(0xFFE7DED2),
     darkBackground: Color(0xFF171A18),
     darkSurface: Color(0xFF222622),
@@ -36,7 +36,7 @@ class AppTheme {
     lightBackground: Color(0xFFF6FAF8),
     lightSurface: Color(0xFFFFFFFF),
     lightText: Color(0xFF263033),
-    lightTextMuted: Color(0xFF748184),
+    lightTextMuted: Color(0xFF646F72),
     lightBorder: Color(0xFFDDE8E6),
     darkBackground: Color(0xFF101A1D),
     darkSurface: Color(0xFF1A262A),
@@ -60,7 +60,7 @@ class AppTheme {
     lightBackground: Color(0xFFFBF4E7),
     lightSurface: Color(0xFFFFF9EF),
     lightText: Color(0xFF342E28),
-    lightTextMuted: Color(0xFF81756A),
+    lightTextMuted: Color(0xFF74685E),
     lightBorder: Color(0xFFE9DCC8),
     darkBackground: Color(0xFF1C1713),
     darkSurface: Color(0xFF2A211A),
@@ -84,7 +84,7 @@ class AppTheme {
     lightBackground: Color(0xFFF6F7F9),
     lightSurface: Color(0xFFFFFFFF),
     lightText: Color(0xFF2A2D33),
-    lightTextMuted: Color(0xFF737985),
+    lightTextMuted: Color(0xFF666D79),
     lightBorder: Color(0xFFDEE2E8),
     darkBackground: Color(0xFF11151D),
     darkSurface: Color(0xFF1B2230),
@@ -108,7 +108,7 @@ class AppTheme {
     lightBackground: Color(0xFFF4F8FA),
     lightSurface: Color(0xFFFFFFFF),
     lightText: Color(0xFF243039),
-    lightTextMuted: Color(0xFF71808A),
+    lightTextMuted: Color(0xFF606E78),
     lightBorder: Color(0xFFDCE7EC),
     darkBackground: Color(0xFF0F1A21),
     darkSurface: Color(0xFF172631),
@@ -132,7 +132,7 @@ class AppTheme {
     lightBackground: Color(0xFFFAF8EE),
     lightSurface: Color(0xFFFFFCF4),
     lightText: Color(0xFF303225),
-    lightTextMuted: Color(0xFF7E806C),
+    lightTextMuted: Color(0xFF6C6E5C),
     lightBorder: Color(0xFFE8E1C8),
     darkBackground: Color(0xFF17190F),
     darkSurface: Color(0xFF232616),
@@ -156,7 +156,7 @@ class AppTheme {
     lightBackground: Color(0xFFFCF6F4),
     lightSurface: Color(0xFFFFFFFF),
     lightText: Color(0xFF342B2E),
-    lightTextMuted: Color(0xFF83777A),
+    lightTextMuted: Color(0xFF75696C),
     lightBorder: Color(0xFFEBDCDC),
     darkBackground: Color(0xFF1C1316),
     darkSurface: Color(0xFF2A1D21),
@@ -180,7 +180,7 @@ class AppTheme {
     lightBackground: Color(0xFFF7F8F3),
     lightSurface: Color(0xFFFFFFFF),
     lightText: Color(0xFF2B3036),
-    lightTextMuted: Color(0xFF737C82),
+    lightTextMuted: Color(0xFF646D73),
     lightBorder: Color(0xFFE0E4E0),
     darkBackground: Color(0xFF12161A),
     darkSurface: Color(0xFF1E242A),
@@ -266,6 +266,7 @@ class AppTheme {
       surface: surface,
       outline: border,
       onSurface: text,
+      onSurfaceVariant: muted,
     );
 
     return ThemeData(
@@ -295,7 +296,7 @@ class AppTheme {
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: primary,
-          foregroundColor: Colors.white,
+          foregroundColor: scheme.onPrimary,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(
               palette.shapeScale == ShinenShapeScale.large
@@ -562,15 +563,14 @@ class AppTheme {
             borderRadius: BorderRadius.circular(18),
           ),
       },
-      labelTextStyle: WidgetStatePropertyAll(
-        TextStyle(
+      labelTextStyle: WidgetStateProperty.resolveWith((states) {
+        final selected = states.contains(WidgetState.selected);
+        return TextStyle(
           fontSize: 12,
-          color: muted,
-          fontWeight: palette.navStyle == ShinenNavStyle.pill
-              ? FontWeight.w600
-              : FontWeight.w500,
-        ),
-      ),
+          color: selected ? primary : muted,
+          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+        );
+      }),
       iconTheme: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return IconThemeData(color: selected ? primary : muted);

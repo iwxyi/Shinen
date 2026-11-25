@@ -12,6 +12,7 @@ class AppConstants {
   static const embeddingDimension = 384;
   static const embeddingModelName = 'all-MiniLM-L6-v2';
   static const diaryPreviewMaxLines = 3;
+  static const diaryPageMaxWidth = 840.0;
 
   static String displayNameFor(String localeLanguageCode) {
     return localeLanguageCode == 'en' ? appNameEn : appName;

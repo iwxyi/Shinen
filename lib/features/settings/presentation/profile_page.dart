@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_route_observer.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../data/models/app_auth_session.dart';
@@ -145,8 +146,21 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
 
   @override
   Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: AppConstants.diaryPageMaxWidth,
+        ),
+        child: _buildProfile(context),
+      ),
+    );
+  }
+
+  Widget _buildProfile(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 20,
+        actionsPadding: const EdgeInsets.only(right: 12),
         title: const Text('我'),
         actions: [
           IconButton(
@@ -196,6 +210,7 @@ class _ProfileContent extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListView(
       key: const PageStorageKey('profile-content'),
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(20),
       children: [
         _ProfileHeader(
@@ -206,7 +221,7 @@ class _ProfileContent extends StatelessWidget {
         ),
         const SizedBox(height: 16),
         const _ProfileAiToolsCard(),
-        const SizedBox(height: 16),
+        const SizedBox(height: 24),
         if (loadingInitial)
           const Center(
             child: Padding(
@@ -267,7 +282,7 @@ class _ProfileHeader extends StatelessWidget {
           padding: const EdgeInsets.all(18),
           child: Row(
             children: [
-              const CircleAvatar(radius: 28, child: Text('我')),
+              const CircleAvatar(radius: 24, child: Icon(Icons.person_outline)),
               const SizedBox(width: 16),
               Expanded(
                 child: Column(
@@ -314,24 +329,21 @@ class _ProfileAiToolsCard extends StatelessWidget {
           ListTile(
             leading: const Icon(Icons.auto_awesome_motion_outlined),
             title: const Text('AI 整理进度'),
-            subtitle: const Text('后台进度'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
           ),
-          const Divider(height: 1),
+          const Divider(height: 1, indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.psychology_alt_outlined),
             title: const Text('AI 记忆'),
-            subtitle: const Text('查看与修正'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () =>
                 Navigator.of(context).pushNamed(AppRoutes.memoryManagement),
           ),
-          const Divider(height: 1),
+          const Divider(height: 1, indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.event_note_outlined),
             title: const Text('纪念日'),
-            subtitle: const Text('日期关联'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () =>
                 Navigator.of(context).pushNamed(AppRoutes.calendarMemory),
@@ -389,21 +401,18 @@ class _UserProfileCard extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             if (state != null) ...[
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  Chip(label: Text(state.label)),
-                  Chip(
-                    label: Text(
-                      '覆盖 ${state.sourceEntryCount}/${state.totalEntryCount} 篇',
-                    ),
-                  ),
+              Text(
+                [
+                  state.label,
+                  '覆盖 ${state.sourceEntryCount}/${state.totalEntryCount} 篇',
                   if (state.changedEntryCount > 0)
-                    Chip(label: Text('变化 ${state.changedEntryCount} 篇')),
-                ],
+                    '变化 ${state.changedEntryCount} 篇',
+                ].join(' · '),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
             ],
             if (profile == null)
               Text(

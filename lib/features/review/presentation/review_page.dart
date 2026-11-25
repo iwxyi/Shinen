@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -171,26 +172,22 @@ class _ReviewPageState extends State<ReviewPage> {
 
   @override
   Widget build(BuildContext context) {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(
+          maxWidth: AppConstants.diaryPageMaxWidth,
+        ),
+        child: _buildReview(),
+      ),
+    );
+  }
+
+  Widget _buildReview() {
     return Scaffold(
       appBar: AppBar(
-        title: _isSelectionMode
-            ? Text(_appBarTitle)
-            : Stack(
-                alignment: Alignment.center,
-                children: [
-                  const Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text('时光'),
-                  ),
-                  _ReviewViewSwitcher(
-                    selectedIndex: _selectedIndex,
-                    onChanged: (index) {
-                      setState(() => _selectedIndex = index);
-                      _saveViewPreference(index);
-                    },
-                  ),
-                ],
-              ),
+        titleSpacing: 20,
+        title: Text(_appBarTitle),
+        actionsPadding: const EdgeInsets.only(right: 12),
         actions: [
           if (_isSelectionMode) ...[
             IconButton(
@@ -204,6 +201,14 @@ class _ReviewPageState extends State<ReviewPage> {
               icon: const Icon(Icons.close),
             ),
           ] else ...[
+            _ReviewViewSwitcher(
+              selectedIndex: _selectedIndex,
+              onChanged: (index) {
+                setState(() => _selectedIndex = index);
+                _saveViewPreference(index);
+              },
+            ),
+            const SizedBox(width: 8),
             IconButton(
               tooltip: '搜索',
               onPressed: () =>
@@ -231,9 +236,18 @@ class _ReviewPageState extends State<ReviewPage> {
       return _ReviewLoadingPlaceholder(selectedIndex: _selectedIndex);
     }
     if (_entries.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.all(20),
-        child: _EmptyReviewCard(),
+      final theme = Theme.of(context);
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Text(
+            '还没有保存过日记。',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
       );
     }
     if (_selectedIndex == 2) {
@@ -295,11 +309,22 @@ class _ReviewViewSwitcher extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return SegmentedButton<int>(
       showSelectedIcon: false,
       style: ButtonStyle(
-        visualDensity: VisualDensity.compact,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        minimumSize: const WidgetStatePropertyAll(Size(44, 36)),
+        side: WidgetStatePropertyAll(BorderSide(color: colors.outline)),
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? colors.onPrimaryContainer
+              : colors.onSurfaceVariant,
+        ),
+        backgroundColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected)
+              ? colors.primaryContainer
+              : Colors.transparent,
+        ),
         padding: WidgetStateProperty.all(
           const EdgeInsets.symmetric(horizontal: 10),
         ),
@@ -311,21 +336,6 @@ class _ReviewViewSwitcher extends StatelessWidget {
       ],
       selected: {selectedIndex},
       onSelectionChanged: (value) => onChanged(value.first),
-    );
-  }
-}
-
-class _EmptyReviewCard extends StatelessWidget {
-  const _EmptyReviewCard();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Card(
-      elevation: 0,
-      child: Padding(
-        padding: EdgeInsets.all(18),
-        child: Text('还没有保存过日记。'),
-      ),
     );
   }
 }
@@ -2890,8 +2900,13 @@ class _TimelineDayGroup extends StatelessWidget {
     final weekday = weekdays[date.weekday - 1];
 
     final colorScheme = Theme.of(context).colorScheme;
-    final railColor = colorScheme.primary;
-    final lineColor = railColor.withValues(alpha: 0.28);
+    final theme = Theme.of(context);
+    final shinen = theme.shinenColors;
+    final railColor = shinen.cardStyle == ShinenCardStyle.glass &&
+            theme.brightness == Brightness.dark
+        ? shinen.accent
+        : colorScheme.primary;
+    final lineColor = railColor.withValues(alpha: 0.32);
 
     return Stack(
       children: [
@@ -2984,7 +2999,10 @@ class _TimelineDateBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final shinen = theme.shinenColors;
+    final isPaper = shinen.cardStyle == ShinenCardStyle.paper;
     return AnimatedContainer(
       duration: const Duration(milliseconds: 180),
       curve: Curves.easeOutCubic,
@@ -2993,10 +3011,14 @@ class _TimelineDateBadge extends StatelessWidget {
       padding: const EdgeInsets.symmetric(vertical: 5),
       decoration: BoxDecoration(
         color: selected
-            ? colorScheme.primary.withValues(alpha: 0.08)
-            : colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: railColor.withValues(alpha: 0.28)),
+            ? railColor.withValues(alpha: 0.12)
+            : isPaper
+                ? Colors.transparent
+                : colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(shinen.controlRadius),
+        border: selected || !isPaper
+            ? Border.all(color: railColor.withValues(alpha: 0.32))
+            : null,
       ),
       child: FittedBox(
         fit: BoxFit.scaleDown,
@@ -3006,11 +3028,11 @@ class _TimelineDateBadge extends StatelessWidget {
           children: [
             Text(
               '$day',
-              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+              style: theme.textTheme.titleLarge?.copyWith(
                     fontSize: 19,
                     height: 1.05,
-                    color:
-                        selected ? colorScheme.primary : colorScheme.onSurface,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: selected ? railColor : colorScheme.onSurface,
                   ),
             ),
             Text(
@@ -3055,14 +3077,16 @@ class _TimelineEntry extends StatelessWidget {
     final shinen = theme.shinenColors;
     final radius = shinen.cardRadius;
     final isDark = theme.brightness == Brightness.dark;
+    final isPaper = shinen.cardStyle == ShinenCardStyle.paper;
+    final isGlass = shinen.cardStyle == ShinenCardStyle.glass;
 
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: selected
-            ? colorScheme.primary.withValues(alpha: isDark ? 0.1 : 0.055)
-            : shinen.cardColor(colorScheme.surface, isDark),
+    return Material(
+      color: selected
+          ? colorScheme.primary.withValues(alpha: isDark ? 0.1 : 0.055)
+          : shinen.cardColor(colorScheme.surface, isDark),
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(radius),
-        border: Border.all(
+        side: BorderSide(
           color: selected
               ? colorScheme.primary.withValues(alpha: isDark ? 0.46 : 0.34)
               : shinen
@@ -3078,7 +3102,10 @@ class _TimelineEntry extends StatelessWidget {
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),
           curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.fromLTRB(14, 13, 13, 13),
+          padding: EdgeInsets.symmetric(
+            horizontal: isGlass ? 20 : 16,
+            vertical: 16,
+          ),
           color: Colors.transparent,
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -3092,13 +3119,18 @@ class _TimelineEntry extends StatelessWidget {
                       entry.title ?? entry.bodyPreview,
                       maxLines: entry.title == null ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w400,
-                            height: 1.25,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                            fontSize: isPaper ? 17 : 16,
+                            fontWeight: entry.title == null
+                                ? FontWeight.w400
+                                : isPaper
+                                    ? FontWeight.w700
+                                    : FontWeight.w600,
+                            height: isGlass ? 1.5 : 1.4,
                           ),
                     ),
                     if (entry.title != null || meta.isNotEmpty) ...[
-                      const SizedBox(height: 7),
+                      const SizedBox(height: 8),
                       if (meta.isNotEmpty) ...[
                         Text(
                           meta,
@@ -3106,21 +3138,21 @@ class _TimelineEntry extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                           style:
                               Theme.of(context).textTheme.labelSmall?.copyWith(
-                                    color: colorScheme.onSurfaceVariant
-                                        .withValues(alpha: 0.78),
+                                    color: colorScheme.onSurfaceVariant,
                                   ),
                         ),
-                        const SizedBox(height: 4),
+                        if (entry.title != null) const SizedBox(height: 4),
                       ],
-                      Text(
-                        entry.bodyPreview,
-                        maxLines: AppConstants.diaryPreviewMaxLines,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                              height: 1.42,
-                            ),
-                      ),
+                      if (entry.title != null)
+                        Text(
+                          entry.bodyPreview,
+                          maxLines: AppConstants.diaryPreviewMaxLines,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colorScheme.onSurfaceVariant,
+                            height: isGlass ? 1.6 : 1.5,
+                          ),
+                        ),
                     ],
                   ],
                 ),

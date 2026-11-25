@@ -237,6 +237,17 @@ void main() {
     expect(find.text('时光'), findsOneWidget);
   });
 
+  testWidgets('review empty state keeps view controls and search',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(const MaterialApp(home: ReviewPage()));
+    await tester.pumpAndSettle();
+
+    expect(find.text('还没有保存过日记。'), findsOneWidget);
+    expect(find.byTooltip('搜索'), findsOneWidget);
+    expect(find.byType(SegmentedButton<int>), findsOneWidget);
+  });
+
   testWidgets('review page hides transient locating metadata', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final date = DateTime.now();
@@ -2509,7 +2520,10 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text('保存'));
+    await tester.tap(find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.text('保存'),
+    ));
     await tester.pump(const Duration(milliseconds: 300));
 
     final entries = await const DiaryRepository().listEntries();
