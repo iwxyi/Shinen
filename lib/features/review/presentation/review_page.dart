@@ -186,7 +186,18 @@ class _ReviewPageState extends State<ReviewPage> {
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 20,
-        title: Text(_appBarTitle),
+        centerTitle: !_isSelectionMode,
+        leadingWidth: _isSelectionMode ? null : 60,
+        leading: _isSelectionMode ? null : Center(child: Text(_appBarTitle)),
+        title: _isSelectionMode
+            ? Text(_appBarTitle)
+            : _ReviewViewSwitcher(
+                selectedIndex: _selectedIndex,
+                onChanged: (index) {
+                  setState(() => _selectedIndex = index);
+                  _saveViewPreference(index);
+                },
+              ),
         actionsPadding: const EdgeInsets.only(right: 12),
         actions: [
           if (_isSelectionMode) ...[
@@ -201,14 +212,6 @@ class _ReviewPageState extends State<ReviewPage> {
               icon: const Icon(Icons.close),
             ),
           ] else ...[
-            _ReviewViewSwitcher(
-              selectedIndex: _selectedIndex,
-              onChanged: (index) {
-                setState(() => _selectedIndex = index);
-                _saveViewPreference(index);
-              },
-            ),
-            const SizedBox(width: 8),
             IconButton(
               tooltip: '搜索',
               onPressed: () =>
@@ -1727,79 +1730,80 @@ class _MonthCalendar extends StatelessWidget {
         .toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
-    return Column(
-      children: [
-        Card(
-          elevation: 0,
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
+    final calendar = Card(
+      elevation: 0,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+        child: Column(
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    IconButton(
-                      onPressed: () => onChangeMonth(DateTime(
-                          selectedMonth.year, selectedMonth.month - 1)),
-                      icon: const Icon(Icons.chevron_left),
-                    ),
-                    Text('${selectedMonth.year}年${selectedMonth.month}月',
-                        style: Theme.of(context).textTheme.titleMedium),
-                    IconButton(
-                      onPressed: () => onChangeMonth(DateTime(
-                          selectedMonth.year, selectedMonth.month + 1)),
-                      icon: const Icon(Icons.chevron_right),
-                    ),
-                  ],
+                IconButton(
+                  onPressed: () => onChangeMonth(
+                      DateTime(selectedMonth.year, selectedMonth.month - 1)),
+                  icon: const Icon(Icons.chevron_left),
                 ),
-                const SizedBox(height: 12),
-                const Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceAround,
-                  children: [
-                    Text('一'),
-                    Text('二'),
-                    Text('三'),
-                    Text('四'),
-                    Text('五'),
-                    Text('六'),
-                    Text('日')
-                  ],
-                ),
-                const SizedBox(height: 8),
-                GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  itemCount: leading + daysInMonth,
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 7),
-                  itemBuilder: (context, index) {
-                    if (index < leading) return const SizedBox.shrink();
-                    final day = index - leading + 1;
-                    final count = counts[day] ?? 0;
-                    final isSelected = selectedDay.year == selectedMonth.year &&
-                        selectedDay.month == selectedMonth.month &&
-                        selectedDay.day == day;
-                    return _MonthDayCell(
-                      day: day,
-                      count: count,
-                      selected: isSelected,
-                      onTap: () => onSelectDay(DateTime(
-                          selectedMonth.year, selectedMonth.month, day)),
-                    );
-                  },
+                Text('${selectedMonth.year}年${selectedMonth.month}月',
+                    style: Theme.of(context).textTheme.titleMedium),
+                IconButton(
+                  onPressed: () => onChangeMonth(
+                      DateTime(selectedMonth.year, selectedMonth.month + 1)),
+                  icon: const Icon(Icons.chevron_right),
                 ),
               ],
             ),
-          ),
+            const SizedBox(height: 4),
+            const Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                Text('一'),
+                Text('二'),
+                Text('三'),
+                Text('四'),
+                Text('五'),
+                Text('六'),
+                Text('日')
+              ],
+            ),
+            const SizedBox(height: 4),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: leading + daysInMonth,
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 7,
+                mainAxisExtent: 44,
+              ),
+              itemBuilder: (context, index) {
+                if (index < leading) return const SizedBox.shrink();
+                final day = index - leading + 1;
+                final count = counts[day] ?? 0;
+                final isSelected = selectedDay.year == selectedMonth.year &&
+                    selectedDay.month == selectedMonth.month &&
+                    selectedDay.day == day;
+                return _MonthDayCell(
+                  day: day,
+                  count: count,
+                  selected: isSelected,
+                  onTap: () => onSelectDay(
+                      DateTime(selectedMonth.year, selectedMonth.month, day)),
+                );
+              },
+            ),
+          ],
         ),
-        const SizedBox(height: 16),
-        _PeriodSummaryCard(
-          summaryKey: PeriodSummaryRepository.monthId(selectedMonth),
-          type: PeriodSummaryType.month,
-          period: selectedMonth,
-          entries: entries,
-        ),
-        const SizedBox(height: 16),
+      ),
+    );
+    final summary = _PeriodSummaryCard(
+      summaryKey: PeriodSummaryRepository.monthId(selectedMonth),
+      type: PeriodSummaryType.month,
+      period: selectedMonth,
+      entries: entries,
+    );
+    final diaryList = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
         if (dayEntries.isEmpty)
           const Card(
               elevation: 0,
@@ -1820,6 +1824,35 @@ class _MonthCalendar extends StatelessWidget {
             ],
           ),
       ],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 680) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              calendar,
+              const SizedBox(height: 12),
+              diaryList,
+              const SizedBox(height: 12),
+              summary,
+            ],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [calendar, const SizedBox(height: 12), summary],
+              ),
+            ),
+            const SizedBox(width: 20),
+            Expanded(child: diaryList),
+          ],
+        );
+      },
     );
   }
 }
@@ -1922,55 +1955,54 @@ class _MonthDayCell extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final dotCount = count.clamp(0, 3);
 
-    return InkWell(
-      borderRadius: BorderRadius.circular(20),
-      onTap: onTap,
-      child: Center(
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: selected
-                ? colorScheme.primary.withValues(alpha: 0.15)
-                : Colors.transparent,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Text(
-                '$day',
-                maxLines: 1,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      height: 1,
-                    ),
-              ),
-              if (dotCount > 0) ...[
-                const SizedBox(height: 3),
-                SizedBox(
-                  height: 4,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      for (var i = 0; i < dotCount; i++) ...[
-                        Container(
-                          width: 4,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: colorScheme.primary,
-                          ),
-                        ),
-                        if (i != dotCount - 1) const SizedBox(width: 2),
-                      ],
-                    ],
-                  ),
+    return Center(
+      child: SizedBox(
+        width: 40,
+        height: 40,
+        child: Material(
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          color: selected
+              ? colorScheme.primary.withValues(alpha: 0.15)
+              : Colors.transparent,
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onTap,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  '$day',
+                  maxLines: 1,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        height: 1,
+                      ),
                 ),
+                if (dotCount > 0) ...[
+                  const SizedBox(height: 3),
+                  SizedBox(
+                    height: 4,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        for (var i = 0; i < dotCount; i++) ...[
+                          Container(
+                            width: 4,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: colorScheme.primary,
+                            ),
+                          ),
+                          if (i != dotCount - 1) const SizedBox(width: 2),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -2182,18 +2214,12 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                       children: [
                         const Icon(Icons.insights_outlined, size: 20),
                         const SizedBox(width: 8),
-                        Text(title,
-                            style: Theme.of(context).textTheme.titleMedium),
-                        const Spacer(),
+                        Expanded(
+                          child: Text(title,
+                              style: Theme.of(context).textTheme.titleMedium),
+                        ),
                         Text('${summary.entryCount}篇',
                             style: Theme.of(context).textTheme.bodySmall),
-                        if (data?.isActive ?? false) ...[
-                          const SizedBox(width: 8),
-                          Text(
-                            data?.status?.message ?? '队列中',
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
                         const SizedBox(width: 4),
                         IconButton(
                           tooltip: '重新生成$title',
@@ -2222,6 +2248,11 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                         ),
                       ],
                     ),
+                    if (data?.isActive ?? false)
+                      Text(
+                        data?.status?.message ?? '队列中',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                     if (!_collapsed) ...[
                       const SizedBox(height: 12),
                       Text(summary.brief),
@@ -3029,11 +3060,11 @@ class _TimelineDateBadge extends StatelessWidget {
             Text(
               '$day',
               style: theme.textTheme.titleLarge?.copyWith(
-                    fontSize: 19,
-                    height: 1.05,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: selected ? railColor : colorScheme.onSurface,
-                  ),
+                fontSize: 19,
+                height: 1.05,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: selected ? railColor : colorScheme.onSurface,
+              ),
             ),
             Text(
               weekday,
@@ -3120,14 +3151,14 @@ class _TimelineEntry extends StatelessWidget {
                       maxLines: entry.title == null ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleMedium?.copyWith(
-                            fontSize: isPaper ? 17 : 16,
-                            fontWeight: entry.title == null
-                                ? FontWeight.w400
-                                : isPaper
-                                    ? FontWeight.w700
-                                    : FontWeight.w600,
-                            height: isGlass ? 1.5 : 1.4,
-                          ),
+                        fontSize: isPaper ? 17 : 16,
+                        fontWeight: entry.title == null
+                            ? FontWeight.w400
+                            : isPaper
+                                ? FontWeight.w700
+                                : FontWeight.w600,
+                        height: isGlass ? 1.5 : 1.4,
+                      ),
                     ),
                     if (entry.title != null || meta.isNotEmpty) ...[
                       const SizedBox(height: 8),

@@ -454,65 +454,78 @@ class _MessageBubble extends StatelessWidget {
         : shinen.cardBorderSide(colors.outlineVariant).color;
     return Align(
       alignment: message.isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 560),
+      child: Padding(
+        padding: message.isUser
+            ? const EdgeInsets.only(left: 24)
+            : const EdgeInsets.only(right: 24),
+        child: IntrinsicWidth(
+          child: _buildBubble(context, radius, bubbleColor, borderColor),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBubble(
+    BuildContext context,
+    double radius,
+    Color bubbleColor,
+    Color borderColor,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+        decoration: BoxDecoration(
+          color: bubbleColor,
+          borderRadius: BorderRadius.only(
+            topLeft: Radius.circular(radius),
+            topRight: Radius.circular(radius),
+            bottomLeft: Radius.circular(message.isUser ? radius : 6),
+            bottomRight: Radius.circular(message.isUser ? 6 : radius),
+          ),
+          border: Border.all(
+            color: borderColor,
+          ),
+        ),
         child: Padding(
-          padding: const EdgeInsets.only(bottom: 10),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeOutCubic,
-            decoration: BoxDecoration(
-              color: bubbleColor,
-              borderRadius: BorderRadius.only(
-                topLeft: Radius.circular(radius),
-                topRight: Radius.circular(radius),
-                bottomLeft: Radius.circular(message.isUser ? radius : 6),
-                bottomRight: Radius.circular(message.isUser ? 6 : radius),
-              ),
-              border: Border.all(
-                color: borderColor,
-              ),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              child: Material(
-                type: MaterialType.transparency,
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 360),
-                  reverseDuration: const Duration(milliseconds: 240),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  transitionBuilder: (child, animation) {
-                    final curved = CurvedAnimation(
-                      parent: animation,
-                      curve: Curves.easeOutCubic,
-                    );
-                    return FadeTransition(
-                      opacity: curved,
-                      child: SizeTransition(
-                        sizeFactor: curved,
-                        alignment: Alignment.topCenter,
-                        child: child,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Material(
+            type: MaterialType.transparency,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 360),
+              reverseDuration: const Duration(milliseconds: 240),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, animation) {
+                final curved = CurvedAnimation(
+                  parent: animation,
+                  curve: Curves.easeOutCubic,
+                );
+                return FadeTransition(
+                  opacity: curved,
+                  child: SizeTransition(
+                    sizeFactor: curved,
+                    alignment: Alignment.topCenter,
+                    child: child,
+                  ),
+                );
+              },
+              child: message.isPending
+                  ? _ThinkingPanel(
+                      key: const ValueKey('thinking'),
+                      status: message.text,
+                      hints: message.thinkingHints,
+                      developerMode: developerMode,
+                      steps: message.researchSteps,
+                    )
+                  : _MessageContent(
+                      key: ValueKey(
+                        '${message.text}${message.followUp}${message.sources.length}${message.researchSteps.length}',
                       ),
-                    );
-                  },
-                  child: message.isPending
-                      ? _ThinkingPanel(
-                          key: const ValueKey('thinking'),
-                          status: message.text,
-                          hints: message.thinkingHints,
-                          developerMode: developerMode,
-                          steps: message.researchSteps,
-                        )
-                      : _MessageContent(
-                          key: ValueKey(
-                            '${message.text}${message.followUp}${message.sources.length}${message.researchSteps.length}',
-                          ),
-                          message: message,
-                          developerMode: developerMode,
-                        ),
-                ),
-              ),
+                      message: message,
+                      developerMode: developerMode,
+                    ),
             ),
           ),
         ),

@@ -12,6 +12,7 @@ import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
+import '../../../data/services/ai_client_service.dart';
 import '../../../data/services/ai_user_profile_service.dart';
 
 class ProfilePage extends StatefulWidget {
@@ -107,6 +108,16 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     if (_rebuildingProfile) return;
     setState(() => _rebuildingProfile = true);
     try {
+      final profileState = await _userProfileService.currentState();
+      if (!mounted) return;
+      if (profileState.totalEntryCount == 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('暂无日记，无法生成用户画像')),
+        );
+        return;
+      }
+      await const AiClientService().loadConfig();
+      if (!mounted) return;
       await _queueRepository.enqueueUserProfile();
       unawaited(_queueRunner.processNext());
       if (!mounted) return;

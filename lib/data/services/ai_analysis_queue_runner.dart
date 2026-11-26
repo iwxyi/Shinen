@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
+
 import '../models/ai_embedding.dart';
 import '../../core/errors/app_error_reporter.dart';
 import '../models/ai_analysis_job.dart';
@@ -258,6 +260,8 @@ class AiAnalysisQueueRunner {
   Future<void> _drainQueue({required int? maxJobs}) async {
     await _syncInterruptedStatuses();
     for (var index = 0; maxJobs == null || index < maxJobs; index++) {
+      // Give the browser a chance to paint and handle input between jobs.
+      if (kIsWeb) await Future<void>.delayed(Duration.zero);
       await _queueRepository.enqueueMissingPeriodDependencies();
       final job = await _queueRepository.nextRunnableJob();
       if (job == null) break;
@@ -398,6 +402,13 @@ class AiAnalysisQueueRunner {
     if (entry.updatedAt.microsecondsSinceEpoch != job.pipelineVersion) {
       final refreshedJob = await _queueRepository.enqueueEntry(entry);
       await _runJob(refreshedJob);
+      return;
+    }
+    try {
+      await const AiClientService().loadConfig();
+    } on AiClientException catch (error) {
+      await _failJob(job, error.message);
+      await _queueRepository.setPaused(true);
       return;
     }
     await _insightRepository.deleteForEntry(entry.id);

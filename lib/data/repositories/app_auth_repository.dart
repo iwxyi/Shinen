@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -98,7 +99,11 @@ class AppAuthRepository {
     try {
       secureRaw = await _secureStore
           .read(_secureSessionKey)
-          .timeout(const Duration(milliseconds: 600));
+          .timeout(
+            kIsWeb
+                ? const Duration(seconds: 5)
+                : const Duration(milliseconds: 600),
+          );
     } on Object {
       secureRaw = null;
     }

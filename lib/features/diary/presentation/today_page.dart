@@ -138,9 +138,22 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   Future<void> _retryQueue() async {
-    await queueRepository.retryFailedJobs();
-    await queueRepository.setPaused(false);
-    await _runQueuedAnalysis();
+    if (_isContinuingQueue) return;
+    setState(() => _isContinuingQueue = true);
+    try {
+      await const AiClientService().loadConfig();
+      if (!mounted) return;
+      await queueRepository.retryFailedJobs();
+      await queueRepository.setPaused(false);
+      unawaited(_runQueuedAnalysis());
+    } on Object catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('无法重试整理：$error')),
+      );
+    } finally {
+      if (mounted) setState(() => _isContinuingQueue = false);
+    }
   }
 
   Future<void> _continueQueue() async {
@@ -151,6 +164,8 @@ class _TodayPageState extends State<TodayPage> {
       _queueSnapshotFuture = queueRepository.snapshot();
     });
     try {
+      await const AiClientService().loadConfig();
+      if (!mounted) return;
       await queueRepository.setPaused(false);
       final repaired = await queueRepository.enqueueMissingPeriodDependencies();
       if (!mounted) return;
@@ -429,17 +444,20 @@ class _TodayPageState extends State<TodayPage> {
     }
   }
 
-  Widget _buildQueueCard() {
+  Widget _buildQueueCard(DiaryEntry? entry) {
     return FutureBuilder<AiAnalysisQueueSnapshot>(
       future: _queueSnapshotFuture,
       builder: (context, snapshot) {
         final queue = snapshot.data;
         if (queue == null || !queue.hasVisibleWork) {
-          return const SizedBox.shrink();
+          return entry == null
+              ? const SizedBox.shrink()
+              : _buildAnalysisCard(entry);
         }
-        return Padding(
-          padding: const EdgeInsets.only(bottom: 16),
-          child: FutureBuilder<bool>(
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FutureBuilder<bool>(
             future: _developerModeFuture,
             builder: (context, developerSnapshot) => _AiQueueCard(
               snapshot: queue,
@@ -450,7 +468,10 @@ class _TodayPageState extends State<TodayPage> {
               onRetry: _retryQueue,
               onPauseChanged: _toggleQueuePaused,
             ),
-          ),
+            ),
+            const SizedBox(height: 16),
+            if (entry != null) _buildAnalysisCard(entry, resultOnly: true),
+          ],
         );
       },
     );
@@ -507,10 +528,17 @@ class _TodayPageState extends State<TodayPage> {
     );
   }
 
-  Widget _buildAnalysisCard(DiaryEntry entry) {
+  Widget _buildAnalysisCard(DiaryEntry entry, {bool resultOnly = false}) {
     return FutureBuilder<_AnalysisData>(
       future: _loadAnalysisData(entry),
       builder: (context, snapshot) {
+        if (resultOnly) {
+          final insight = snapshot.data?.insight;
+          return insight == null ||
+                  snapshot.data?.status?.state == DiaryAnalysisState.analyzing
+              ? const SizedBox.shrink()
+              : _AnalysisResultCard(insight: insight);
+        }
         return _TodayAnalysisCard(
           entry: entry,
           data: snapshot.data,
@@ -614,12 +642,9 @@ class _TodayPageState extends State<TodayPage> {
                   ),
                   const SizedBox(height: 10),
                 ],
-              if (latestEntry != null) ...[
-                const SizedBox(height: 16),
-                _buildAnalysisCard(latestEntry),
-              ],
-              const SizedBox(height: 6),
-              _buildQueueCard(),
+              const SizedBox(height: 12),
+              _buildQueueCard(latestEntry),
+              const SizedBox(height: 12),
               _buildProgressCard(),
               _buildPendingSummaryCard(),
               _buildEchoCard(),
@@ -1501,10 +1526,12 @@ class _TodayAnalysisCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final status = data?.status;
     final insight = data?.insight;
-    if (status?.state == DiaryAnalysisState.queued ||
-        status?.state == DiaryAnalysisState.analyzing ||
-        status?.state == DiaryAnalysisState.incomplete) {
+    if (status?.state == DiaryAnalysisState.analyzing) {
       return _AnalysisLoadingCard(message: status?.message);
+    }
+    if (status?.state == DiaryAnalysisState.queued ||
+        status?.state == DiaryAnalysisState.incomplete) {
+      return const _AnalysisEmptyCard(message: '等待整理');
     }
     if (status?.state == DiaryAnalysisState.failed) {
       return _AnalysisErrorCard(message: status?.message ?? '分析失败');
@@ -1515,18 +1542,20 @@ class _TodayAnalysisCard extends StatelessWidget {
 }
 
 class _AnalysisEmptyCard extends StatelessWidget {
-  const _AnalysisEmptyCard();
+  const _AnalysisEmptyCard({this.message = '等待分析'});
+
+  final String message;
 
   @override
   Widget build(BuildContext context) {
-    return const _HomeCard(
+    return _HomeCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('今日日记分析',
+          const Text('今日日记分析',
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-          SizedBox(height: 10),
-          Text('等待分析'),
+          const SizedBox(height: 10),
+          Text(message),
         ],
       ),
     );
