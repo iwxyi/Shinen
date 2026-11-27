@@ -1,7 +1,12 @@
+import 'dart:convert';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/app_auth_session.dart';
 import '../models/app_user_profile.dart';
 import '../repositories/app_auth_repository.dart';
 import 'app_backend_client.dart';
+import 'app_auth_service.dart';
 
 class AppAccountSnapshot {
   const AppAccountSnapshot({
@@ -26,8 +31,72 @@ class AppAccountService {
 
   final AppBackendClient _client;
 
+  String _profileKey(AppAuthSession session, String baseUrl) =>
+      'account.profile.$baseUrl.${session.appId}.${session.userId}';
+
+  Future<AppUserProfile?> cachedProfile(AppAuthSession session) async {
+    final prefs = await SharedPreferences.getInstance();
+    final baseUrl = await const AppAuthRepository().loadBaseUrl();
+    try {
+      final raw = prefs.getString(_profileKey(session, baseUrl));
+      if (raw == null) return null;
+      final data = jsonDecode(raw);
+      return data is Map<String, dynamic> ? AppUserProfile.fromJson(data) : null;
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<AppUserProfile?> refreshProfile(AppAuthSession session) async {
+    final baseUrl = await const AppAuthRepository().loadBaseUrl();
+    final data = await _client.get('/api/user/profile', authenticated: true);
+    return _cacheProfile(session, baseUrl, data);
+  }
+
+  Future<AppUserProfile?> _cacheProfile(
+    AppAuthSession session,
+    String baseUrl,
+    Map<String, dynamic> data,
+  ) async {
+    final profile = AppUserProfile.fromJson(data);
+    if (profile == null || profile.id != session.userId) return null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_profileKey(session, baseUrl), jsonEncode(data));
+    return profile;
+  }
+
+  Future<int> loadAiPoints(AppAuthSession session) async {
+    final data = await _client.get(
+      '/api/ai/points',
+      authenticated: true,
+      query: {'appId': session.appId},
+    );
+    final balance = data['balancePoints'];
+    if (balance is! int) throw const FormatException('无效的 AI 点数余额');
+    return balance;
+  }
+
+  Future<({List<Map<String, dynamic>> items, bool hasMore})> loadAiTransactions(
+    AppAuthSession session,
+    int page,
+  ) async {
+    final data = await _client.get(
+      '/api/ai/points/transactions',
+      authenticated: true,
+      query: {'appId': session.appId, 'page': page, 'size': 20},
+    );
+    final content = data['content'];
+    if (content is! List || data['last'] is! bool) {
+      throw const FormatException('无效的 AI 点数明细');
+    }
+    return (
+      items: content.cast<Map<String, dynamic>>().toList(),
+      hasMore: data['last'] == false,
+    );
+  }
+
   Future<AppAccountSnapshot> loadSnapshot() async {
-    final session = await const AppAuthRepository().loadSession();
+    final session = await const AppAuthService().restoreSession();
     if (session == null || !session.isValid) {
       return const AppAccountSnapshot(
         session: null,
@@ -35,11 +104,11 @@ class AppAccountService {
         memberStatus: null,
       );
     }
-    AppUserProfile? profile;
+    var profile = await cachedProfile(session);
     AppMemberStatus? memberStatus;
     var remoteError = '';
     try {
-      profile = await _loadProfile();
+      profile = await refreshProfile(session) ?? profile;
     } on Object catch (error) {
       remoteError = error.toString();
     }
@@ -87,6 +156,9 @@ class AppAccountService {
     if (value.length > 24) {
       throw const AppBackendException('昵称最多 24 个字');
     }
+    const repository = AppAuthRepository();
+    final session = await repository.requireSession();
+    final baseUrl = await repository.loadBaseUrl();
     final data = await _client.put(
       '/api/user/profile',
       authenticated: true,
@@ -94,15 +166,7 @@ class AppAccountService {
         'nickname': value,
       },
     );
-    return AppUserProfile.fromJson(data);
-  }
-
-  Future<AppUserProfile?> _loadProfile() async {
-    final data = await _client.get(
-      '/api/user/profile',
-      authenticated: true,
-    );
-    return AppUserProfile.fromJson(data);
+    return _cacheProfile(session, baseUrl, data);
   }
 
   Future<AppMemberStatus?> _loadMemberStatus(AppAuthSession session) async {

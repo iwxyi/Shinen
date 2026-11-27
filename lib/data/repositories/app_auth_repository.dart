@@ -19,7 +19,7 @@ class AppAuthRepository {
   static const _baseUrlKey = 'app.backend.baseUrl';
   static const defaultBaseUrl = 'http://localhost:8888';
 
-  Future<AppAuthSession?> loadSession() async {
+  Future<AppAuthSession?> loadSession({bool allowExpired = false}) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = await _readSessionJson(prefs);
     if (raw == null) return null;
@@ -30,11 +30,11 @@ class AppAuthRepository {
         return null;
       }
       final session = AppAuthSession.fromJson(decoded);
-      if (session == null || session.isExpired) {
+      if (session == null || (session.isExpired && session.refreshToken.isEmpty)) {
         await _deleteSessionJson(prefs);
         return null;
       }
-      return session;
+      return session.isExpired && !allowExpired ? null : session;
     } on Object {
       await _deleteSessionJson(prefs);
       return null;

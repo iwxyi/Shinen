@@ -6,12 +6,14 @@ class AppAuthSession {
     required this.userId,
     required this.mobile,
     required this.appId,
+    this.refreshToken = '',
   });
 
   final String token;
   final int userId;
   final String mobile;
   final String appId;
+  final String refreshToken;
 
   bool get isValid =>
       token.isNotEmpty && userId > 0 && appId.isNotEmpty && !isExpired;
@@ -31,10 +33,12 @@ class AppAuthSession {
         'userId': userId,
         'mobile': mobile,
         'appId': appId,
+        if (refreshToken.isNotEmpty) 'refreshToken': refreshToken,
       };
 
   static AppAuthSession? fromJson(Map<String, dynamic> json) {
-    final token = _stringValue(json['token']);
+    final accessToken = _stringValue(json['accessToken']);
+    final token = accessToken.isEmpty ? _stringValue(json['token']) : accessToken;
     final userId = _intValue(json['userId']);
     final appId = _stringValue(json['appId']);
     if (token.isEmpty || userId <= 0 || appId.isEmpty) return null;
@@ -43,6 +47,7 @@ class AppAuthSession {
       userId: userId,
       mobile: _stringValue(json['mobile']),
       appId: appId,
+      refreshToken: _stringValue(json['refreshToken']),
     );
   }
 

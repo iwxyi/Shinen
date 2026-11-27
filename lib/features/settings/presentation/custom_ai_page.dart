@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../../data/repositories/ai_embedding_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../../data/services/ai_client_service.dart';
+import '../../../data/services/ai_backend_preference.dart';
 import '../../../data/services/embedding_service.dart';
 import 'ai_task_queue_page.dart';
 
@@ -46,7 +47,7 @@ class _CustomAiPrivacyNotice extends StatelessWidget {
 }
 
 class _CustomAiPageState extends State<CustomAiPage> {
-  static const _useOfficialKey = 'ai.useOfficial';
+  static const _useOfficialKey = AiBackendPreference.key;
   static const _platformKey = 'ai.platform';
   static const _baseUrlKey = 'ai.baseUrl';
   static const _apiKeyKey = 'ai.apiKey';
@@ -132,7 +133,8 @@ class _CustomAiPageState extends State<CustomAiPage> {
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
-      _useOfficialAi = _safeGetBool(prefs, _useOfficialKey) ?? true;
+      _useOfficialAi =
+          AiBackendPreference.read(prefs) == AiBackendPreference.official;
       _selectedPlatform =
           _safeGetString(prefs, _platformKey) ?? _selectedPlatform;
       _baseUrlController.text =

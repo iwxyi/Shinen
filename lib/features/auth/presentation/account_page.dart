@@ -6,6 +6,7 @@ import '../../../data/models/app_auth_session.dart';
 import '../../../data/models/app_user_profile.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/services/app_account_service.dart';
+import '../../../data/services/official_ai_service.dart';
 
 class AccountPage extends StatefulWidget {
   const AccountPage({super.key});
@@ -18,6 +19,19 @@ class _AccountPageState extends State<AccountPage> {
   final _service = const AppAccountService();
   final _authRepository = const AppAuthRepository();
   Future<AppAccountSnapshot>? _loadingFuture;
+  Future<int>? _pointsFuture;
+  Future<
+      (
+        List<OfficialAiModel>,
+        ({
+          OfficialAiModel? model,
+          bool followsDefault,
+          bool selectionUnavailable
+        })
+      )>? _modelsFuture;
+  final _officialAi = const OfficialAiService();
+  bool _savingModel = false;
+  String? _pointsToken;
   AppAccountSnapshot _snapshot = const AppAccountSnapshot(
     session: null,
     profile: null,
@@ -35,9 +49,9 @@ class _AccountPageState extends State<AccountPage> {
   }
 
   void _refreshNow() {
-    _loadLocalSession();
     final future = _service.loadSnapshot();
     _loadingFuture = future;
+    _loadLocalSession(future);
     if (_snapshot.session == null) {
       setState(() => _loadingInitial = true);
     }
@@ -58,13 +72,17 @@ class _AccountPageState extends State<AccountPage> {
     });
   }
 
-  Future<void> _loadLocalSession() async {
+  Future<void> _loadLocalSession(Future<AppAccountSnapshot> request) async {
     final session = await _authRepository.loadSession();
     if (!mounted || session == null || !session.isValid) return;
+    final cached = await _service.cachedProfile(session);
+    if (!mounted ||
+        _loadingFuture != request ||
+        !_loadingInitial && _snapshot.profile != null) return;
     setState(() {
       _snapshot = AppAccountSnapshot(
         session: session,
-        profile: _snapshot.profile,
+        profile: cached,
         memberStatus: _snapshot.memberStatus,
         remoteError: _snapshot.remoteError,
       );
@@ -73,8 +91,179 @@ class _AccountPageState extends State<AccountPage> {
   }
 
   Future<void> _refresh() async {
+    setState(() {
+      _pointsToken = null;
+      if (_snapshot.session != null) {
+        _pointsToken = _snapshot.session!.token;
+        _pointsFuture = _service.loadAiPoints(_snapshot.session!);
+        _modelsFuture = _loadModels(refresh: true);
+      }
+    });
     _refreshNow();
     await _loadingFuture;
+  }
+
+  Future<
+      (
+        List<OfficialAiModel>,
+        ({
+          OfficialAiModel? model,
+          bool followsDefault,
+          bool selectionUnavailable
+        })
+      )> _loadModels({bool refresh = false}) async {
+    final models = await _officialAi.loadModels(refresh: refresh);
+    return (
+      models,
+      await _officialAi.resolveSelection(models, refresh: refresh)
+    );
+  }
+
+  Future<void> _chooseModel(List<OfficialAiModel> models,
+      OfficialAiModel? current, bool followsDefault) async {
+    var query = '';
+    final collapsed = <String>{};
+    var positioned = false;
+    final selection = await showDialog<(OfficialAiModel?,)>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) {
+          final theme = Theme.of(context);
+          final groups = <String, List<OfficialAiModel>>{};
+          for (final model in models) {
+            if ('${model.label} ${model.group}'.toLowerCase().contains(query)) {
+              (groups[model.group] ??= []).add(model);
+            }
+          }
+          final names = groups.keys.toList()..sort();
+          final rows = <Object>[
+            for (final name in names) ...[
+              name,
+              if (query.isNotEmpty || !collapsed.contains(name))
+                ...groups[name]!,
+            ],
+          ];
+          return Dialog(
+            child: SizedBox(
+              width: 520,
+              height: 560,
+              child: Column(
+                children: [
+                  ListTile(
+                    title: const Text('使用的模型'),
+                    trailing: IconButton(
+                      tooltip: '关闭',
+                      onPressed: () => Navigator.pop(context),
+                      icon: const Icon(Icons.close),
+                    ),
+                  ),
+                  ListTile(
+                    dense: true,
+                    title: const Text('跟随后台默认'),
+                    trailing: followsDefault
+                        ? const Icon(Icons.check, size: 18)
+                        : null,
+                    onTap: () => Navigator.pop(context, (null,)),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: TextField(
+                      decoration: const InputDecoration(
+                        hintText: '搜索模型或厂商',
+                        prefixIcon: Icon(Icons.search),
+                        isDense: true,
+                      ),
+                      onChanged: (value) =>
+                          update(() => query = value.trim().toLowerCase()),
+                    ),
+                  ),
+                  Expanded(
+                    child: rows.isEmpty
+                        ? const Center(child: Text('没有匹配的模型'))
+                        : LayoutBuilder(
+                            builder: (context, constraints) => ListView(
+                              padding: EdgeInsets.symmetric(
+                                vertical: current == null
+                                    ? 0
+                                    : ((constraints.maxHeight - 44) / 2)
+                                        .clamp(0.0, double.infinity),
+                              ),
+                              children: rows.map((row) {
+                                if (row is String) {
+                                  final expanded = query.isNotEmpty ||
+                                      !collapsed.contains(row);
+                                  return Material(
+                                    color: theme.colorScheme.surfaceContainer,
+                                    child: ListTile(
+                                      dense: true,
+                                      leading: Icon(expanded
+                                          ? Icons.expand_more
+                                          : Icons.chevron_right),
+                                      title: Text(row,
+                                          style: theme.textTheme.titleSmall),
+                                      onTap: query.isNotEmpty
+                                          ? null
+                                          : () => update(() {
+                                                if (!collapsed.remove(row)) {
+                                                  collapsed.add(row);
+                                                }
+                                              }),
+                                    ),
+                                  );
+                                }
+                                final option = row as OfficialAiModel;
+                                final selected = option.key == current?.key;
+                                return Builder(builder: (rowContext) {
+                                  if (selected && !positioned) {
+                                    positioned = true;
+                                    WidgetsBinding.instance
+                                        .addPostFrameCallback((_) {
+                                      if (rowContext.mounted) {
+                                        Scrollable.ensureVisible(rowContext,
+                                            alignment: 0.5);
+                                      }
+                                    });
+                                  }
+                                  return ListTile(
+                                    contentPadding:
+                                        const EdgeInsetsDirectional.only(
+                                            start: 52, end: 16),
+                                    dense: true,
+                                    visualDensity: VisualDensity.compact,
+                                    selected: selected,
+                                    title: Text(option.label),
+                                    trailing: selected
+                                        ? const Icon(Icons.check, size: 18)
+                                        : null,
+                                    onTap: () =>
+                                        Navigator.pop(context, (option,)),
+                                  );
+                                });
+                              }).toList(),
+                            ),
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (selection == null || !mounted) return;
+    setState(() => _savingModel = true);
+    try {
+      await _officialAi.saveModel(selection.$1);
+      if (!mounted) return;
+      setState(() => _modelsFuture = _loadModels());
+    } on Object catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('保存模型失败：$error')),
+      );
+    } finally {
+      if (mounted) setState(() => _savingModel = false);
+    }
   }
 
   Future<void> _logout() async {
@@ -178,6 +367,11 @@ class _AccountPageState extends State<AccountPage> {
     final session = _snapshot.session;
     final profile = _snapshot.profile;
     final memberStatus = _snapshot.memberStatus;
+    if (session != null && _pointsToken != session.token) {
+      _pointsToken = session.token;
+      _pointsFuture = _service.loadAiPoints(session);
+      _modelsFuture = _loadModels();
+    }
     return Scaffold(
       appBar: AppBar(title: const Text('账号')),
       body: RefreshIndicator(
@@ -191,8 +385,6 @@ class _AccountPageState extends State<AccountPage> {
               onCopyUserId:
                   profile == null ? null : () => _copy(profile.id.toString()),
               onLogin: session == null ? _openLogin : null,
-              onLogout: session == null ? null : _logout,
-              loggingOut: _loggingOut,
             ),
             const SizedBox(height: 16),
             _AccountInfoCard(
@@ -203,9 +395,90 @@ class _AccountPageState extends State<AccountPage> {
               onEditNickname:
                   session == null || _savingProfile ? null : _editNickname,
             ),
+            if (session != null) ...[
+              const SizedBox(height: 16),
+              Card(
+                child: Column(
+                  children: [
+                    FutureBuilder<int>(
+                      future: _pointsFuture,
+                      builder: (context, snapshot) => ListTile(
+                        leading: const Icon(Icons.auto_awesome_outlined),
+                        title: const Text('AI 点数'),
+                        subtitle: Text(
+                            snapshot.connectionState != ConnectionState.done
+                                ? '正在读取余额'
+                                : snapshot.hasError
+                                    ? '暂时无法读取余额'
+                                    : '可用余额 ${snapshot.data} 点'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.of(context).push<void>(
+                          MaterialPageRoute<void>(
+                            builder: (_) => _AiPointsHistory(session: session),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    FutureBuilder<
+                        (
+                          List<OfficialAiModel>,
+                          ({
+                            OfficialAiModel? model,
+                            bool followsDefault,
+                            bool selectionUnavailable
+                          })
+                        )>(
+                      key: ValueKey(session.token),
+                      future: _modelsFuture,
+                      builder: (context, snapshot) {
+                        final data = snapshot.data;
+                        final selection = data?.$2;
+                        final label = selection?.model?.label;
+                        final status = selection?.selectionUnavailable == true
+                            ? (label == null
+                                ? '原模型已不可用，请重新选择'
+                                : '原模型已不可用，使用默认模型 $label')
+                            : label != null
+                                ? (selection!.followsDefault
+                                    ? '后台默认 · $label'
+                                    : label)
+                                : data?.$1.isEmpty == true
+                                    ? '暂无可用的官方 AI 模型'
+                                    : '暂无可用的默认模型，请选择';
+                        final loading =
+                            snapshot.connectionState != ConnectionState.done;
+                        return ListTile(
+                          leading: const Icon(Icons.smart_toy_outlined),
+                          title: const Text('使用的模型'),
+                          subtitle: Text(loading
+                              ? '正在读取官方 AI 模型'
+                              : snapshot.hasError
+                                  ? '无法读取模型，点击重试'
+                                  : status),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: loading || _savingModel
+                              ? null
+                              : snapshot.hasError
+                                  ? () => setState(() => _modelsFuture =
+                                      _loadModels(refresh: true))
+                                  : data != null && data.$1.isNotEmpty
+                                      ? () => _chooseModel(
+                                          data.$1,
+                                          data.$2.model,
+                                          data.$2.followsDefault &&
+                                              !data.$2.selectionUnavailable)
+                                      : null,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (_snapshot.remoteError.isNotEmpty) ...[
               const SizedBox(height: 16),
-              _RemoteErrorCard(message: _snapshot.remoteError),
+              const _RemoteErrorCard(),
             ],
             const SizedBox(height: 16),
             _AccountActionCard(
@@ -213,13 +486,122 @@ class _AccountPageState extends State<AccountPage> {
               settingPassword: _settingPassword,
               onSetPassword: _setPassword,
             ),
-            const SizedBox(height: 16),
-            const _DataBoundaryCard(),
             if (_loadingInitial) ...[
               const SizedBox(height: 20),
               const Center(child: CircularProgressIndicator()),
             ],
+            if (session != null) ...[
+              const SizedBox(height: 24),
+              Center(
+                child: TextButton(
+                  onPressed: _loggingOut ? null : _logout,
+                  child: Text(_loggingOut ? '正在退出…' : '退出登录'),
+                ),
+              ),
+            ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AiPointsHistory extends StatefulWidget {
+  const _AiPointsHistory({required this.session});
+
+  final AppAuthSession session;
+
+  @override
+  State<_AiPointsHistory> createState() => _AiPointsHistoryState();
+}
+
+class _AiPointsHistoryState extends State<_AiPointsHistory> {
+  final _items = <Map<String, dynamic>>[];
+  int _page = 0;
+  bool _hasMore = true;
+  bool _loading = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadNext();
+  }
+
+  Future<void> _loadNext() async {
+    if (_loading || !_hasMore) return;
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    try {
+      final result = await const AppAccountService()
+          .loadAiTransactions(widget.session, _page);
+      if (!mounted) return;
+      setState(() {
+        _items.addAll(result.items);
+        _hasMore = result.hasMore;
+        _page++;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _failed = true;
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final localizations = MaterialLocalizations.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('AI 点数明细')),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640),
+          child: ListView.builder(
+            padding: const EdgeInsets.all(20),
+            itemCount: _items.length + 1,
+            itemBuilder: (context, index) {
+              if (index == _items.length) {
+                if (_loading) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (_hasMore) {
+                  return Center(
+                    child: TextButton(
+                      onPressed: _loadNext,
+                      child: Text(_failed ? '加载失败，重试' : '加载更多'),
+                    ),
+                  );
+                }
+                return _items.isEmpty
+                    ? const Center(child: Text('暂无点数变动'))
+                    : const SizedBox.shrink();
+              }
+              final item = _items[index];
+              final feature = item['featureName']?.toString().trim() ?? '';
+              final delta = item['deltaPoints'];
+              final date =
+                  DateTime.tryParse(item['createdAt']?.toString() ?? '')
+                      ?.toLocal();
+              return ListTile(
+                title: Text(feature.isNotEmpty
+                    ? feature
+                    : item['type'] == 'GRANT'
+                        ? '点数入账'
+                        : 'AI 使用'),
+                subtitle: date == null
+                    ? null
+                    : Text(localizations.formatMediumDate(date)),
+                trailing: delta is int
+                    ? Text('${delta > 0 ? '+' : ''}$delta 点')
+                    : null,
+              );
+            },
+          ),
         ),
       ),
     );
@@ -232,22 +614,18 @@ class _AccountHeaderCard extends StatelessWidget {
     required this.profile,
     required this.onCopyUserId,
     required this.onLogin,
-    required this.onLogout,
-    required this.loggingOut,
   });
 
   final AppAuthSession? session;
   final AppUserProfile? profile;
   final VoidCallback? onCopyUserId;
   final VoidCallback? onLogin;
-  final VoidCallback? onLogout;
-  final bool loggingOut;
 
   @override
   Widget build(BuildContext context) {
     final loggedIn = session?.isValid ?? false;
-    final title = profile?.displayName ?? session?.mobile ?? '未登录用户';
-    final subtitle = loggedIn ? '拾年账号' : '登录后可查看账号与会员状态';
+    final mobile = loggedIn ? _maskMobile(session!.mobile) : '未登录用户';
+    final nickname = loggedIn ? (profile?.nickname.trim() ?? '') : '';
     return Card(
       elevation: 0,
       child: Padding(
@@ -261,18 +639,16 @@ class _AccountHeaderCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    title,
+                    nickname.isEmpty ? mobile : nickname,
                     style: const TextStyle(
                       fontSize: 20,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  const SizedBox(height: 4),
-                  Text(subtitle),
-                  if (loggedIn) ...[
-                    const SizedBox(height: 8),
+                  if (nickname.isNotEmpty) ...[
+                    const SizedBox(height: 4),
                     Text(
-                      '手机号 ${_maskMobile(session!.mobile)}',
+                      mobile,
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   ],
@@ -284,41 +660,16 @@ class _AccountHeaderCard extends StatelessWidget {
                 onPressed: onLogin,
                 child: const Text('登录'),
               )
-            else
+            else if (onCopyUserId != null)
               PopupMenuButton<String>(
                 tooltip: '更多',
-                onSelected: (value) {
-                  switch (value) {
-                    case 'copy':
-                      onCopyUserId?.call();
-                      break;
-                    case 'logout':
-                      onLogout?.call();
-                      break;
-                  }
-                },
-                itemBuilder: (context) => [
-                  if (onCopyUserId != null)
-                    const PopupMenuItem(
-                      value: 'copy',
-                      child: Text('复制用户ID'),
-                    ),
-                  if (onLogout != null)
-                    const PopupMenuItem(
-                      value: 'logout',
-                      child: Text('退出登录'),
-                    ),
+                onSelected: (_) => onCopyUserId?.call(),
+                itemBuilder: (context) => const [
+                  PopupMenuItem(
+                    value: 'copy',
+                    child: Text('复制用户ID'),
+                  ),
                 ],
-                child: loggingOut
-                    ? const SizedBox(
-                        width: 24,
-                        height: 24,
-                        child: Padding(
-                          padding: EdgeInsets.all(2),
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      )
-                    : const Icon(Icons.more_vert),
               ),
           ],
         ),
@@ -470,9 +821,7 @@ class _SetPasswordDialogState extends State<_SetPasswordDialog> {
 }
 
 class _RemoteErrorCard extends StatelessWidget {
-  const _RemoteErrorCard({required this.message});
-
-  final String message;
+  const _RemoteErrorCard();
 
   @override
   Widget build(BuildContext context) {
@@ -481,7 +830,7 @@ class _RemoteErrorCard extends StatelessWidget {
       child: ListTile(
         leading: const Icon(Icons.cloud_off_outlined),
         title: const Text('远端信息未更新'),
-        subtitle: Text(message),
+        subtitle: const Text('暂时无法获取完整的账号信息，请稍后下拉刷新。'),
       ),
     );
   }
@@ -506,7 +855,8 @@ class _AccountInfoCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final member = memberStatus;
     final items = <Widget>[
-      _InfoRow(label: '账号状态', value: profile?.status ?? '未获取'),
+      if (const {'DISABLE', 'DISABLED'}.contains(profile?.status.toUpperCase()))
+        const _InfoRow(label: '账号状态', value: '已停用'),
       _InfoRow(
         label: '昵称',
         value: profile?.nickname.trim().isNotEmpty == true
@@ -524,24 +874,19 @@ class _AccountInfoCard extends StatelessWidget {
                 icon: const Icon(Icons.edit_outlined),
               ),
       ),
-      _InfoRow(label: '账号ID', value: profile?.id.toString() ?? '未登录'),
       _InfoRow(label: '登录手机号', value: session?.mobile ?? '未登录'),
       _InfoRow(
-        label: '最后登录',
-        value: _formatDate(profile?.lastLoginAt) ?? '未记录',
-      ),
-      _InfoRow(
-        label: '会员状态',
+        label: '会员',
         value: member == null
-            ? '未获取'
+            ? (session == null ? '登录后查看' : '暂不可用')
             : member.active
-                ? '有效'
-                : (member.status.isNotEmpty ? member.status : '未开通'),
+                ? '会员有效'
+                : member.expireAt?.isBefore(DateTime.now()) == true
+                    ? '会员已到期'
+                    : '未开通会员',
       ),
-      _InfoRow(
-        label: '会员到期',
-        value: _formatDate(member?.expireAt) ?? '未记录',
-      ),
+      if (member?.active == true && member?.expireAt != null)
+        _InfoRow(label: '到期时间', value: _formatDate(member!.expireAt)!),
     ];
     return Card(
       elevation: 0,
@@ -632,46 +977,6 @@ class _AccountActionCard extends StatelessWidget {
                 : const Icon(Icons.chevron_right),
             enabled: loggedIn && !settingPassword,
             onTap: loggedIn && !settingPassword ? onSetPassword : null,
-          ),
-          const Divider(height: 1),
-          const ListTile(
-            leading: Icon(Icons.sync_outlined),
-            title: Text('WebDAV 备份'),
-            subtitle: Text('日记只通过 WebDAV 备份'),
-            trailing: Icon(Icons.chevron_right),
-            enabled: false,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DataBoundaryCard extends StatelessWidget {
-  const _DataBoundaryCard();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Card(
-      elevation: 0,
-      child: Column(
-        children: [
-          ListTile(
-            leading: Icon(Icons.account_circle_outlined),
-            title: Text('拾年账号'),
-            subtitle: Text('登录、会员、额度'),
-          ),
-          Divider(height: 1),
-          ListTile(
-            leading: Icon(Icons.cloud_upload_outlined),
-            title: Text('WebDAV'),
-            subtitle: Text('日记、附件、AI 总结备份'),
-          ),
-          Divider(height: 1),
-          ListTile(
-            leading: Icon(Icons.security_outlined),
-            title: Text('本机安全存储'),
-            subtitle: Text('API Key、密码、登录凭证'),
           ),
         ],
       ),

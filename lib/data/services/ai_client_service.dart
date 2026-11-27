@@ -5,6 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ai_backend_preference.dart';
+import 'official_ai_service.dart';
+
 class AiClientService {
   const AiClientService({http.Client? httpClient}) : _httpClient = httpClient;
 
@@ -27,7 +30,6 @@ class AiClientService {
         'outcome=${_requestOutcome ?? 'waiting'}';
   }
 
-  static const _useOfficialKey = 'ai.useOfficial';
   static const _platformKey = 'ai.platform';
   static const _baseUrlKey = 'ai.baseUrl';
   static const _apiKeyKey = 'ai.apiKey';
@@ -36,15 +38,25 @@ class AiClientService {
 
   Future<AiClientConfig> loadConfig() async {
     final prefs = await SharedPreferences.getInstance();
-    final useOfficial = _safeGetBool(prefs, _useOfficialKey) ?? true;
+    final useOfficial =
+        AiBackendPreference.read(prefs) == AiBackendPreference.official;
     final platform = _safeGetString(prefs, _platformKey) ?? 'OpenAI';
     final baseUrl = (_safeGetString(prefs, _baseUrlKey) ?? '').trim();
     final apiKey = (_safeGetString(prefs, _apiKeyKey) ?? '').trim();
     final model = (_safeGetString(prefs, _modelKey) ?? '').trim();
 
     if (useOfficial) {
+      const service = OfficialAiService();
+      try {
+        final selected = await service.resolveModel(await service.loadModels());
+        if (selected != null) {
+          return AiClientConfig.official(selected);
+        }
+      } on Exception catch (error) {
+        throw AiClientException('无法读取官方 AI 模型：$error', retryable: false);
+      }
       throw const AiClientException(
-        'AI 配置错误：当前未开启自定义 AI',
+        '没有可用的官方默认模型，请在账号页选择模型',
         retryable: false,
         kind: AiClientErrorKind.configuration,
       );
@@ -80,6 +92,40 @@ class AiClientService {
   }
 
   Future<String> completeJsonWithConfig({
+    required AiClientConfig config,
+    required String systemPrompt,
+    required String userPrompt,
+    required int maxTokens,
+  }) async {
+    final officialModel = config.officialModel;
+    if (officialModel != null) {
+      return _completeOfficialJson(officialModel, systemPrompt, userPrompt);
+    }
+    return _completeCustomJson(
+      config: config,
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      maxTokens: maxTokens,
+    );
+  }
+
+  Future<String> _completeOfficialJson(
+    OfficialAiModel model,
+    String systemPrompt,
+    String userPrompt,
+  ) async {
+    try {
+      final content = await const OfficialAiService().chat(
+        model,
+        '$systemPrompt\n\n$userPrompt\n\n请仅返回一个有效的 JSON 对象。',
+      );
+      return _extractJson(content, completionDiagnostic: '官方 AI');
+    } on Exception catch (error) {
+      throw AiClientException('官方 AI 请求失败：$error', retryable: false);
+    }
+  }
+
+  Future<String> _completeCustomJson({
     required AiClientConfig config,
     required String systemPrompt,
     required String userPrompt,
@@ -196,15 +242,6 @@ class AiClientService {
         '原始响应：${_responseErrorDetail(response.body)}；堆栈：$stackTrace',
         kind: AiClientErrorKind.responseFormat,
       );
-    }
-  }
-
-  bool? _safeGetBool(SharedPreferences prefs, String key) {
-    try {
-      final value = prefs.get(key);
-      return value is bool ? value : null;
-    } on Object {
-      return null;
     }
   }
 
@@ -340,12 +377,20 @@ class AiClientConfig {
     required this.baseUrl,
     required this.apiKey,
     required this.model,
-  });
+  }) : officialModel = null;
+
+  AiClientConfig.official(OfficialAiModel selected)
+      : platform = '官方 AI',
+        baseUrl = '',
+        apiKey = '',
+        model = selected.id,
+        officialModel = selected;
 
   final String platform;
   final String baseUrl;
   final String apiKey;
   final String model;
+  final OfficialAiModel? officialModel;
 }
 
 enum AiClientErrorKind {

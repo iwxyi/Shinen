@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/ai_embedding.dart';
+import 'ai_backend_preference.dart';
 import 'ai_client_service.dart';
 
 class EmbeddingService {
@@ -14,7 +15,6 @@ class EmbeddingService {
   static const modelId = 'local-hashing-embedding';
   static const modelVersion = 'v1';
   static const dimensions = 128;
-  static const _useOfficialKey = 'ai.useOfficial';
   static const _platformKey = 'ai.platform';
   static const _baseUrlKey = 'ai.baseUrl';
   static const _apiKeyKey = 'ai.apiKey';
@@ -28,10 +28,20 @@ class EmbeddingService {
 
   Future<EmbeddingModelSignature> currentTargetSignature() async {
     final prefs = await SharedPreferences.getInstance();
-    final useOfficial = _safeGetBool(prefs, _useOfficialKey) ?? true;
-    if (useOfficial) return localSignature;
+    final config = await _loadRemoteConfig(prefs);
+    if (config == null) return localSignature;
+    return EmbeddingModelSignature(
+        modelId: config.model, modelVersion: 'remote');
+  }
+
+  Future<({String baseUrl, String apiKey, String model})?> _loadRemoteConfig(
+    SharedPreferences prefs,
+  ) async {
+    if (AiBackendPreference.read(prefs) == AiBackendPreference.official) {
+      return null;
+    }
     final remoteAvailable = _safeGetBool(prefs, _embeddingRemoteAvailableKey);
-    if (remoteAvailable == false) return localSignature;
+    if (remoteAvailable == false) return null;
     final useChatConfig =
         _safeGetBool(prefs, _embeddingUseChatConfigKey) ?? true;
     final platform = useChatConfig
@@ -52,15 +62,12 @@ class EmbeddingService {
             .trim();
     if (_platformDoesNotSupportEmbeddings(platform, baseUrl)) {
       await prefs.setBool(_embeddingRemoteAvailableKey, false);
-      return localSignature;
+      return null;
     }
     if (baseUrl.isEmpty || apiKey.isEmpty || model.isEmpty) {
-      return localSignature;
+      return null;
     }
-    return EmbeddingModelSignature(
-      modelId: model,
-      modelVersion: 'remote',
-    );
+    return (baseUrl: baseUrl, apiKey: apiKey, model: model);
   }
 
   static const localSignature = EmbeddingModelSignature(
@@ -70,26 +77,20 @@ class EmbeddingService {
   );
 
   Future<AiEmbeddingResult> embedForAi(String text) async {
-    final signature = await currentTargetSignature();
-    if (signature.modelId == modelId &&
-        signature.modelVersion == modelVersion &&
-        signature.dimensions == dimensions) {
-      return embed(text);
-    }
+    final prefs = await SharedPreferences.getInstance();
+    final config = await _loadRemoteConfig(prefs);
+    if (config == null) return embed(text);
     try {
-      final result = await _embedRemote(text);
-      final prefs = await SharedPreferences.getInstance();
+      final result = await _embedRemote(text, config);
       await prefs.setBool(_embeddingRemoteAvailableKey, true);
       return result;
     } on AiClientException catch (error) {
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_embeddingRemoteAvailableKey, false);
       throw AiClientException(
         '向量生成失败：${error.message}',
         retryable: error.retryable,
       );
     } on Object catch (error) {
-      final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(_embeddingRemoteAvailableKey, false);
       throw AiClientException('向量生成失败：$error');
     }
@@ -116,36 +117,11 @@ class EmbeddingService {
     );
   }
 
-  Future<AiEmbeddingResult> _embedRemote(String text) async {
-    final prefs = await SharedPreferences.getInstance();
-    final useOfficial = _safeGetBool(prefs, _useOfficialKey) ?? true;
-    if (useOfficial) {
-      throw const AiClientException('当前未开启自定义 AI', retryable: false);
-    }
-    final useChatConfig =
-        _safeGetBool(prefs, _embeddingUseChatConfigKey) ?? true;
-    final platform = useChatConfig
-        ? _safeGetString(prefs, _platformKey) ?? 'OpenAI'
-        : _safeGetString(prefs, _embeddingPlatformKey) ?? 'OpenAI';
-    final baseUrlValue = useChatConfig
-        ? _safeGetString(prefs, _baseUrlKey)
-        : _safeGetString(prefs, _embeddingBaseUrlKey) ??
-            _safeGetString(prefs, _baseUrlKey);
-    final apiKeyValue = useChatConfig
-        ? _safeGetString(prefs, _apiKeyKey)
-        : _safeGetString(prefs, _embeddingApiKeyKey) ??
-            _safeGetString(prefs, _apiKeyKey);
-    final baseUrl = (baseUrlValue ?? '').trim();
-    final apiKey = (apiKeyValue ?? '').trim();
-    final model =
-        (_safeGetString(prefs, _embeddingModelKey) ?? _defaultEmbeddingModel)
-            .trim();
-    if (_platformDoesNotSupportEmbeddings(platform, baseUrl)) {
-      throw const AiClientException('当前平台不支持 OpenAI embeddings');
-    }
-    if (baseUrl.isEmpty || apiKey.isEmpty || model.isEmpty) {
-      throw const AiClientException('请先完成自定义 AI 向量配置', retryable: false);
-    }
+  Future<AiEmbeddingResult> _embedRemote(
+    String text,
+    ({String baseUrl, String apiKey, String model}) config,
+  ) async {
+    final (:baseUrl, :apiKey, :model) = config;
     final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
     final uri =
         Uri.parse('${baseUrl.replaceAll(RegExp(r'/+$'), '')}/embeddings');

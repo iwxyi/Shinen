@@ -33,12 +33,16 @@ class AppBackendClient {
     String path, {
     Map<String, Object?> body = const {},
     bool authenticated = false,
+    Map<String, String> extraHeaders = const {},
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     return _request(
       'POST',
       path,
       body: body,
       authenticated: authenticated,
+      extraHeaders: extraHeaders,
+      timeout: timeout,
     );
   }
 
@@ -61,6 +65,8 @@ class AppBackendClient {
     Map<String, Object?> query = const {},
     Map<String, Object?> body = const {},
     bool authenticated = false,
+    Map<String, String> extraHeaders = const {},
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final client = _client ?? http.Client();
     final shouldCloseClient = _client == null;
@@ -70,17 +76,20 @@ class AppBackendClient {
         queryParameters: _queryParameters(query),
       );
       final session = authenticated ? await _repository.requireSession() : null;
-      final headers = _headers(session);
+      final headers = {...extraHeaders, ..._headers(session)};
       final response = await _send(
         client,
         method,
         uri,
         headers: headers,
         body: body,
-      ).timeout(const Duration(seconds: 15));
+      ).timeout(timeout);
       final decoded = _decodeResponse(response.body);
-      if (response.statusCode == 401) {
-        await _repository.clearSession();
+      if (response.statusCode == 401 && session != null) {
+        if (session.refreshToken.isEmpty) {
+          final current = await _repository.loadSession();
+          if (current?.token == session.token) await _repository.clearSession();
+        }
         throw const AppBackendException('登录已过期，请重新登录');
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {

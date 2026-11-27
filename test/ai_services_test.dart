@@ -5155,7 +5155,7 @@ void main() {
       final session =
           await const AiResearchSessionRepository().getLastSession();
       expect(session?.state, AiResearchSessionState.failed);
-      expect(session?.error, contains('当前未开启自定义 AI'));
+      expect(session?.error, contains('请先登录以使用官方 AI'));
     });
 
     test('filters companion answer sources to retrieved context ids', () async {

@@ -16,6 +16,39 @@ class AppAuthService {
   final AppAuthRepository _repository;
   final http.Client? _client;
 
+  static Future<AppAuthSession?>? _restoring;
+
+  Future<AppAuthSession?> restoreSession() => _restoring ??=
+      _restoreSession().whenComplete(() => _restoring = null);
+
+  Future<AppAuthSession?> _restoreSession() async {
+    final saved = await _repository.loadSession(allowExpired: true);
+    if (saved == null || !saved.isExpired) return saved;
+    try {
+      final data = await _post('/api/auth/refresh', {
+        'refreshToken': saved.refreshToken,
+      });
+      final current = await _repository.loadSession(allowExpired: true);
+      if (current?.token != saved.token ||
+          current?.refreshToken != saved.refreshToken) {
+        return current?.isValid == true ? current : null;
+      }
+      final restored = AppAuthSession.fromJson({
+        'userId': saved.userId,
+        'mobile': saved.mobile,
+        'appId': saved.appId,
+        'refreshToken': saved.refreshToken,
+        ...data,
+      });
+      if (restored == null || !restored.isValid) return null;
+      await _repository.saveSession(restored);
+      return restored;
+    } on AppAuthException {
+      // Keep the saved credentials so startup can retry after an outage.
+      return null;
+    }
+  }
+
   Future<SendCodeResult> sendCode(String mobile) async {
     final normalizedMobile = mobile.trim();
     if (normalizedMobile.isEmpty) {
