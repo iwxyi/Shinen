@@ -65,14 +65,16 @@ class AppAccountService {
     return profile;
   }
 
-  Future<int> loadAiPoints(AppAuthSession session) async {
+  Future<num> loadAiPoints(AppAuthSession session) async {
     final data = await _client.get(
       '/api/ai/points',
       authenticated: true,
       query: {'appId': session.appId},
     );
     final balance = data['balancePoints'];
-    if (balance is! int) throw const FormatException('无效的 AI 点数余额');
+    if (balance is! num || !balance.isFinite) {
+      throw const FormatException('无效的 AI 点数余额');
+    }
     return balance;
   }
 

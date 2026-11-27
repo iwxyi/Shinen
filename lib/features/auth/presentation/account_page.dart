@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
 
 import '../../../core/routing/app_routes.dart';
 import '../../../data/models/app_auth_session.dart';
@@ -7,6 +8,9 @@ import '../../../data/models/app_user_profile.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/services/app_account_service.dart';
 import '../../../data/services/official_ai_service.dart';
+
+final _aiPointsFormat = NumberFormat.decimalPattern('zh_CN')
+  ..maximumSignificantDigits = 2;
 
 class AccountPage extends StatefulWidget {
   const AccountPage({super.key});
@@ -19,7 +23,7 @@ class _AccountPageState extends State<AccountPage> {
   final _service = const AppAccountService();
   final _authRepository = const AppAuthRepository();
   Future<AppAccountSnapshot>? _loadingFuture;
-  Future<int>? _pointsFuture;
+  Future<num>? _pointsFuture;
   Future<
       (
         List<OfficialAiModel>,
@@ -400,7 +404,7 @@ class _AccountPageState extends State<AccountPage> {
               Card(
                 child: Column(
                   children: [
-                    FutureBuilder<int>(
+                    FutureBuilder<num>(
                       future: _pointsFuture,
                       builder: (context, snapshot) => ListTile(
                         leading: const Icon(Icons.auto_awesome_outlined),
@@ -410,7 +414,7 @@ class _AccountPageState extends State<AccountPage> {
                                 ? '正在读取余额'
                                 : snapshot.hasError
                                     ? '暂时无法读取余额'
-                                    : '可用余额 ${snapshot.data} 点'),
+                                    : '可用余额 ${_aiPointsFormat.format(snapshot.data!)} 点'),
                         trailing: const Icon(Icons.chevron_right),
                         onTap: () => Navigator.of(context).push<void>(
                           MaterialPageRoute<void>(
@@ -596,8 +600,8 @@ class _AiPointsHistoryState extends State<_AiPointsHistory> {
                 subtitle: date == null
                     ? null
                     : Text(localizations.formatMediumDate(date)),
-                trailing: delta is int
-                    ? Text('${delta > 0 ? '+' : ''}$delta 点')
+                trailing: delta is num && delta.isFinite
+                    ? Text('${delta > 0 ? '+' : ''}${_aiPointsFormat.format(delta)} 点')
                     : null,
               );
             },
