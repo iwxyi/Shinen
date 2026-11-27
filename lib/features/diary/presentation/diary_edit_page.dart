@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:calendar_date_picker2/calendar_date_picker2.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -26,13 +28,21 @@ import '../../ai_insight/presentation/ai_feedback_bar.dart';
 import 'map_picker_page.dart';
 
 class DiaryEditPage extends StatefulWidget {
-  const DiaryEditPage({super.key});
+  const DiaryEditPage(
+      {super.key, this.entryId, this.onEditingChanged, this.onNavigate});
+
+  final String? entryId;
+  final ValueChanged<bool>? onEditingChanged;
+  final ValueChanged<int>? onNavigate;
 
   @override
   State<DiaryEditPage> createState() => _DiaryEditPageState();
 }
 
-class _DiaryEditPageState extends State<DiaryEditPage> {
+class _DiaryEditPageState extends State<DiaryEditPage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
   static const _recentLocationsKey = 'diary.recentLocations';
 
   final _controller = TextEditingController();
@@ -84,7 +94,8 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
   late final String _placeholder = _weightedPlaceholder();
 
   bool get _isExistingEntry =>
-      ModalRoute.of(context)?.settings.arguments != null;
+      widget.entryId != null ||
+      ModalRoute.of(context)?.settings.arguments is String;
 
   @override
   void initState() {
@@ -98,7 +109,8 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
     super.didChangeDependencies();
     if (_routeLoaded) return;
     _routeLoaded = true;
-    final routeId = ModalRoute.of(context)?.settings.arguments as String?;
+    final arguments = ModalRoute.of(context)?.settings.arguments;
+    final routeId = widget.entryId ?? (arguments is String ? arguments : null);
     final urlId = Uri.base.queryParameters['id'];
     final id = routeId ?? urlId;
     if (id == null) {
@@ -645,6 +657,7 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
 
   void _enterEditMode() {
     setState(() => _isEditing = true);
+    widget.onEditingChanged?.call(true);
     _restoreFocus();
   }
 
@@ -1261,152 +1274,351 @@ class _DiaryEditPageState extends State<DiaryEditPage> {
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) return;
-        await _closeEditor();
+    super.build(context);
+    return Focus(
+      autofocus: widget.entryId == null,
+      onKeyEvent: (_, event) {
+        if (!_isEditing ||
+            event is! KeyDownEvent ||
+            _isBootstrapping ||
+            (_controller.value.composing.isValid &&
+                !_controller.value.composing.isCollapsed)) {
+          return KeyEventResult.ignored;
+        }
+        final keyboard = HardwareKeyboard.instance;
+        final key = event.logicalKey;
+        if (keyboard.isControlPressed || keyboard.isMetaPressed) {
+          if (key == LogicalKeyboardKey.keyS) {
+            unawaited(_saveWithFeedback());
+          } else if (key == LogicalKeyboardKey.keyZ) {
+            keyboard.isShiftPressed ? _redo() : _undo();
+          } else if (key == LogicalKeyboardKey.keyY) {
+            _redo();
+          } else {
+            return KeyEventResult.ignored;
+          }
+          return KeyEventResult.handled;
+        }
+        if (keyboard.isAltPressed &&
+            widget.onNavigate != null &&
+            (key == LogicalKeyboardKey.pageUp ||
+                key == LogicalKeyboardKey.pageDown)) {
+          unawaited(
+              _navigateFromEditor(key == LogicalKeyboardKey.pageUp ? -1 : 1));
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
       },
-      child: Scaffold(
-        appBar: AppBar(
-          leading: IconButton(
-            tooltip: '返回',
-            onPressed: _closeEditor,
-            icon: const Icon(Icons.arrow_back),
-          ),
-          title: Text(_isEditing ? '写日记' : '日记'),
-          actions: [
-            if (_isEditing && !_autoSave)
-              TextButton(
-                onPressed: _isBootstrapping ? null : _saveEntry,
-                child: const Text('保存'),
-              ),
-            if (_isEditing)
-              IconButton(
-                tooltip: '更多',
-                onPressed: _openEditorMenu,
-                icon: const Icon(Icons.more_vert),
-              ),
-            if (!_isEditing && _isExistingEntry && !_isBootstrapping)
-              IconButton(
-                tooltip: '更多',
-                onPressed: _openReadMenu,
-                icon: const Icon(Icons.more_vert),
-              ),
-          ],
-        ),
-        resizeToAvoidBottomInset: true,
-        floatingActionButton: _isEditing
-            ? null
-            : FloatingActionButton(
-                onPressed: _enterEditMode,
-                child: const Icon(Icons.edit_outlined),
-              ),
-        body: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 760),
-            child: Column(
-              children: [
-                _DiaryMetaBar(
-                  isEditing: _isEditing,
-                  dateLabel: _dateLabel,
-                  location: _selectedLocation,
-                  weather: _weather,
-                  temperature: _temperature,
-                  isLoadingLocation: _isLoadingLocation,
-                  onOpenDate: _isEditing ? _openDatePicker : null,
-                  onOpenLocation: _isEditing ? _openLocationMenu : null,
-                  onOpenWeather: _isEditing ? _openWeatherMenu : null,
+      child: PopScope(
+        canPop: widget.entryId != null && !_isEditing,
+        onPopInvokedWithResult: (didPop, _) async {
+          if (didPop) return;
+          await _closeEditor();
+        },
+        child: Scaffold(
+          appBar: AppBar(
+            leading: IconButton(
+              tooltip: '返回',
+              onPressed: _closeEditor,
+              icon: const Icon(Icons.arrow_back),
+            ),
+            title: Text(_isEditing ? '写日记' : '日记'),
+            actions: [
+              if (!_isEditing && widget.onNavigate != null) ...[
+                IconButton(
+                  tooltip: '上一篇',
+                  onPressed: () => widget.onNavigate!(-1),
+                  icon: const Icon(Icons.chevron_left),
                 ),
-                Expanded(
-                  child: _isEditing
-                      ? (_isPreview
-                          ? _MarkdownPreview(
-                              text: _controller.text,
-                              attachments: _attachments,
-                              mediaRepository: _mediaRepository,
-                            )
-                          : Center(
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(maxWidth: 760),
-                                child: TextField(
-                                  controller: _controller,
-                                  focusNode: _focusNode,
-                                  expands: true,
-                                  maxLines: null,
-                                  minLines: null,
-                                  keyboardType: TextInputType.multiline,
-                                  textAlignVertical: TextAlignVertical.top,
-                                  style: const TextStyle(
-                                    fontSize: 17,
-                                    height: 1.72,
-                                    letterSpacing: 0,
-                                  ),
-                                  decoration: InputDecoration(
-                                    contentPadding:
-                                        const EdgeInsets.fromLTRB(22, 22, 22, 28),
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                    filled: false,
-                                    hintText: _placeholder,
+                IconButton(
+                  tooltip: '下一篇',
+                  onPressed: () => widget.onNavigate!(1),
+                  icon: const Icon(Icons.chevron_right),
+                ),
+              ],
+              if (_isEditing && !_autoSave)
+                TextButton(
+                  onPressed: _isBootstrapping ? null : _saveEntry,
+                  child: const Text('保存'),
+                ),
+              if (_isEditing)
+                IconButton(
+                  tooltip: '更多',
+                  onPressed: _openEditorMenu,
+                  icon: const Icon(Icons.more_vert),
+                ),
+              if (!_isEditing && _isExistingEntry && !_isBootstrapping)
+                IconButton(
+                  tooltip: '更多',
+                  onPressed: _openReadMenu,
+                  icon: const Icon(Icons.more_vert),
+                ),
+            ],
+          ),
+          resizeToAvoidBottomInset: true,
+          floatingActionButton: _isEditing
+              ? null
+              : FloatingActionButton(
+                  heroTag: null,
+                  onPressed: _enterEditMode,
+                  child: const Icon(Icons.edit_outlined),
+                ),
+          body: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 760),
+              child: Column(
+                children: [
+                  _DiaryMetaBar(
+                    isEditing: _isEditing,
+                    dateLabel: _dateLabel,
+                    location: _selectedLocation,
+                    weather: _weather,
+                    temperature: _temperature,
+                    isLoadingLocation: _isLoadingLocation,
+                    onOpenDate: _isEditing ? _openDatePicker : null,
+                    onOpenLocation: _isEditing ? _openLocationMenu : null,
+                    onOpenWeather: _isEditing ? _openWeatherMenu : null,
+                  ),
+                  Expanded(
+                    child: _isEditing
+                        ? (_isPreview
+                            ? _MarkdownPreview(
+                                text: _controller.text,
+                                attachments: _attachments,
+                                mediaRepository: _mediaRepository,
+                              )
+                            : Center(
+                                child: ConstrainedBox(
+                                  constraints:
+                                      const BoxConstraints(maxWidth: 760),
+                                  child: TextField(
+                                    controller: _controller,
+                                    focusNode: _focusNode,
+                                    expands: true,
+                                    maxLines: null,
+                                    minLines: null,
+                                    keyboardType: TextInputType.multiline,
+                                    textAlignVertical: TextAlignVertical.top,
+                                    style: const TextStyle(
+                                      fontSize: 17,
+                                      height: 1.72,
+                                      letterSpacing: 0,
+                                    ),
+                                    decoration: InputDecoration(
+                                      contentPadding: const EdgeInsets.fromLTRB(
+                                          22, 22, 22, 28),
+                                      border: InputBorder.none,
+                                      enabledBorder: InputBorder.none,
+                                      focusedBorder: InputBorder.none,
+                                      filled: false,
+                                      hintText: _placeholder,
+                                    ),
                                   ),
                                 ),
-                              ),
-                            ))
-                      : _DiaryReadView(
-                          text: _controller.text,
-                          attachments: _attachments,
-                          mediaRepository: _mediaRepository,
-                          isAnalyzing: _isAnalyzingDiary,
-                          insightFuture: _insightFuture,
-                          error: _analysisError,
-                          onRefresh: () => _refreshInsight(),
-                          onRegenerationQueued: () =>
-                              _reloadInsightStatus(_entryId),
-                        ),
-                ),
-                if (_isEditing && _attachments.isNotEmpty)
-                  _ImageStrip(
-                    attachments: _attachments,
-                    mediaRepository: _mediaRepository,
-                    onInsert: _insertImageMarkdown,
-                    onRemove: (attachment) {
-                      setState(() {
-                        _attachments.remove(attachment);
-                        _hasUnsavedChanges = true;
-                      });
-                      if (_autoSave) {
-                        _scheduleAutoSave();
-                      }
-                    },
+                              ))
+                        : _DiaryReadView(
+                            text: _controller.text,
+                            attachments: _attachments,
+                            mediaRepository: _mediaRepository,
+                            isAnalyzing: _isAnalyzingDiary,
+                            insightFuture: _insightFuture,
+                            error: _analysisError,
+                            onRefresh: () => _refreshInsight(),
+                            onRegenerationQueued: () =>
+                                _reloadInsightStatus(_entryId),
+                          ),
                   ),
-                if (_isEditing)
-                  SafeArea(
-                    top: false,
-                    child: _EditorAccessoryBar(
-                      headingLevel: _headingLevel,
-                      onHeading: _toggleHeading,
-                      onHeadingLongPress: _chooseHeadingLevel,
-                      onBold: () => _toggleMarkdown('**'),
-                      onItalic: () => _toggleMarkdown('*'),
-                      onQuote: _toggleQuote,
-                      onList: _insertList,
-                      onListLongPress: _chooseListStyle,
-                      onDivider: _insertDivider,
-                      onImage: _pickImages,
-                      onUndo: _undo,
-                      onRedo: _redo,
-                      onAiFix: _runAiFix,
-                      onAiFixLongPress: _openAiFixMenu,
-                      canUndo: _canUndo,
-                      canRedo: _canRedo,
-                      canAiFix: _canAiFix,
+                  if (_isEditing && _attachments.isNotEmpty)
+                    _ImageStrip(
+                      attachments: _attachments,
+                      mediaRepository: _mediaRepository,
+                      onInsert: _insertImageMarkdown,
+                      onRemove: (attachment) {
+                        setState(() {
+                          _attachments.remove(attachment);
+                          _hasUnsavedChanges = true;
+                        });
+                        if (_autoSave) {
+                          _scheduleAutoSave();
+                        }
+                      },
                     ),
-                  ),
-              ],
+                  if (_isEditing)
+                    SafeArea(
+                      top: false,
+                      child: _EditorAccessoryBar(
+                        headingLevel: _headingLevel,
+                        onHeading: _toggleHeading,
+                        onHeadingLongPress: _chooseHeadingLevel,
+                        onBold: () => _toggleMarkdown('**'),
+                        onItalic: () => _toggleMarkdown('*'),
+                        onQuote: _toggleQuote,
+                        onList: _insertList,
+                        onListLongPress: _chooseListStyle,
+                        onDivider: _insertDivider,
+                        onImage: _pickImages,
+                        onUndo: _undo,
+                        onRedo: _redo,
+                        onAiFix: _runAiFix,
+                        onAiFixLongPress: _openAiFixMenu,
+                        canUndo: _canUndo,
+                        canRedo: _canRedo,
+                        canAiFix: _canAiFix,
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveWithFeedback() async {
+    try {
+      final entry = await _saveEntry();
+      if (mounted && entry != null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已保存')));
+      }
+    } on Exception catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败：$error')));
+      }
+    }
+  }
+
+  Future<void> _navigateFromEditor(int direction) async {
+    if (_isClosing) return;
+    _isClosing = true;
+    try {
+      if (_hasUnsavedChanges) {
+        if (!_autoSave && await _confirmLeave() != _LeaveAction.save) return;
+        if (!mounted) return;
+        _cancelPendingAutoSave();
+        await _autoSaveTail;
+        if (await _saveEntry() == null) return;
+      }
+      if (!mounted) return;
+      setState(() => _isEditing = false);
+      _focusNode.unfocus();
+      widget.onEditingChanged?.call(false);
+      widget.onNavigate?.call(direction);
+    } on Exception catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败：$error')));
+      }
+    } finally {
+      _isClosing = false;
+    }
+  }
+}
+
+class DiaryReadingSequence {
+  const DiaryReadingSequence(this.id, this.ids);
+
+  final String id;
+  final List<String> ids;
+}
+
+class DiaryReader extends StatefulWidget {
+  const DiaryReader({super.key, required this.sequence});
+
+  final DiaryReadingSequence sequence;
+
+  @override
+  State<DiaryReader> createState() => _DiaryReaderState();
+}
+
+class _DiaryReaderState extends State<DiaryReader> {
+  late final List<String> _ids =
+      widget.sequence.ids.contains(widget.sequence.id)
+          ? widget.sequence.ids
+          : [widget.sequence.id];
+  late int _page = _ids.indexOf(widget.sequence.id) + 1;
+  late final _controller = PageController(initialPage: _page);
+  bool _editing = false;
+  bool _leaving = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _move(int direction) {
+    if (!_controller.hasClients || _leaving) return;
+    final next = _page + direction;
+    if (next < 0 || next > _ids.length) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.jumpToPage(next);
+      if (next == 0) _close();
+      return;
+    }
+    _controller.animateToPage(next,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic);
+  }
+
+  void _close() {
+    if (_leaving) return;
+    _leaving = true;
+    Navigator.of(context).pop(true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (_, event) {
+        if (_editing || event is! KeyDownEvent) return KeyEventResult.ignored;
+        switch (event.logicalKey) {
+          case LogicalKeyboardKey.escape:
+            _close();
+          case LogicalKeyboardKey.arrowLeft:
+            _move(-1);
+          case LogicalKeyboardKey.arrowRight:
+            _move(1);
+          default:
+            return KeyEventResult.ignored;
+        }
+        return KeyEventResult.handled;
+      },
+      child: NotificationListener<ScrollEndNotification>(
+        onNotification: (notification) {
+          if (notification.depth == 0 && _controller.page == 0 && !_leaving) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _controller.hasClients && _controller.page == 0) {
+                _close();
+              }
+            });
+          }
+          return false;
+        },
+        child: PageView.builder(
+          controller: _controller,
+          physics: _editing ? const NeverScrollableScrollPhysics() : null,
+          scrollBehavior: ScrollConfiguration.of(context).copyWith(
+            dragDevices: {
+              ...ScrollConfiguration.of(context).dragDevices,
+              PointerDeviceKind.mouse
+            },
+          ),
+          itemCount: _ids.length + 1,
+          onPageChanged: (page) => _page = page,
+          itemBuilder: (context, index) {
+            if (index == 0) return const SizedBox.expand();
+            final id = _ids[index - 1];
+            return DiaryEditPage(
+              key: ValueKey(id),
+              entryId: id,
+              onEditingChanged: (editing) => setState(() => _editing = editing),
+              onNavigate: _move,
+            );
+          },
         ),
       ),
     );

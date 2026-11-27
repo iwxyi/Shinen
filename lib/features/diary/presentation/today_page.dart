@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
+import 'diary_edit_page.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_analysis_status.dart';
@@ -95,8 +96,14 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   Future<void> _openEditor([String? entryId]) async {
-    final result = await Navigator.of(context)
-        .pushNamed(AppRoutes.diaryEditPath(entryId), arguments: entryId);
+    final entries = entryId == null ? const <DiaryEntry>[] : await _entriesFuture;
+    if (!mounted) return;
+    final result = await Navigator.of(context).pushNamed(
+      AppRoutes.diaryEditPath(entryId),
+      arguments: entryId == null
+          ? null
+          : DiaryReadingSequence(entryId, entries.map((entry) => entry.id).toList()),
+    );
     if (!mounted) return;
     setState(() {
       _entriesFuture = repository.getEntriesForDate(DateTime.now());

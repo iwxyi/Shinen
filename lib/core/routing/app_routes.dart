@@ -51,6 +51,14 @@ class AppRoutes {
   static Route<dynamic>? onGenerateRoute(RouteSettings settings) {
     final name = settings.name ?? '';
     if (name == diaryEdit || name.startsWith('$diaryEdit?')) {
+      final arguments = settings.arguments;
+      if (arguments is DiaryReadingSequence) {
+        return PageRouteBuilder(
+          settings: settings,
+          opaque: false,
+          pageBuilder: (_, __, ___) => DiaryReader(sequence: arguments),
+        );
+      }
       return MaterialPageRoute(
         settings: settings,
         builder: (_) => const DiaryEditPage(),

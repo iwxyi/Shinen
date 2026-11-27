@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
+import '../../diary/presentation/diary_edit_page.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
@@ -128,7 +129,12 @@ class _ReviewPageState extends State<ReviewPage> {
       return;
     }
     Navigator.of(context)
-        .pushNamed(AppRoutes.diaryEditPath(id), arguments: id)
+        .pushNamed(AppRoutes.diaryEditPath(id),
+            arguments: DiaryReadingSequence(id, [
+              for (final entry in _entries)
+                if (_selectedIndex != 0 || entry.date.year == _selectedYear || entry.id == id)
+                  entry.id,
+            ]))
         .then((_) {
       if (mounted) {
         _loadEntries();
