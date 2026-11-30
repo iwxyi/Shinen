@@ -7,55 +7,19 @@ import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/local_data_cleanup.dart';
 
-class SettingsPage extends StatelessWidget {
-  const SettingsPage({super.key});
+class _CleanupPage extends StatefulWidget {
+  const _CleanupPage();
+
+  @override
+  State<_CleanupPage> createState() => _CleanupPageState();
+}
+
+class _CleanupPageState extends State<_CleanupPage> {
+  final _selection = <LocalDataKind>{};
+  late var _counts = loadLocalDataCounts();
 
   Future<void> _confirmCleanup(BuildContext context) async {
-    final selection = <LocalDataKind>{};
-    final selected = await showDialog<Set<LocalDataKind>>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('清空数据'),
-          scrollable: true,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final kind in LocalDataKind.values)
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    kind.label,
-                    style: kind == LocalDataKind.diaries
-                        ? TextStyle(color: Theme.of(context).colorScheme.error)
-                        : null,
-                  ),
-                  value: selection.contains(kind),
-                  onChanged: (checked) => update(() {
-                    if (checked == true) {
-                      selection.add(kind);
-                    } else {
-                      selection.remove(kind);
-                    }
-                  }),
-                ),
-            ],
-          ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('取消')),
-            FilledButton(
-              onPressed: selection.isEmpty
-                  ? null
-                  : () => Navigator.pop(context, Set.of(selection)),
-              child: const Text('下一步'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (!context.mounted || selected == null) return;
+    final selected = Set.of(_selection);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -103,10 +67,104 @@ class SettingsPage extends StatelessWidget {
       if (progress.isActive) navigator.removeRoute(progress);
     }
     if (context.mounted) {
+      setState(() {
+        _selection.clear();
+        _counts = loadLocalDataCounts();
+      });
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(message)));
     }
   }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('清空数据')),
+      body: FutureBuilder<Map<LocalDataKind, String>>(
+        future: _counts,
+        builder: (context, snapshot) => ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            for (final kind in LocalDataKind.values)
+              ListTile(
+                leading: Checkbox(
+                  semanticLabel: kind.label,
+                  value: _selection.contains(kind),
+                  onChanged: (checked) => setState(() {
+                    if (checked == true) {
+                      _selection.add(kind);
+                    } else {
+                      _selection.remove(kind);
+                    }
+                  }),
+                ),
+                title: Text(
+                  kind.label,
+                  style: kind == LocalDataKind.diaries
+                      ? TextStyle(color: Theme.of(context).colorScheme.error)
+                      : null,
+                ),
+                subtitle: Text(snapshot.data?[kind] ??
+                    (snapshot.hasError ? '数量读取失败' : '正在统计…')),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _showPreview(kind),
+                onLongPress: () => _showPreview(kind),
+              ),
+          ],
+        ),
+      ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: FilledButton(
+            onPressed:
+                _selection.isEmpty ? null : () => _confirmCleanup(context),
+            child: const Text('下一步'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showPreview(LocalDataKind kind) {
+    final preview = loadLocalDataPreview(kind);
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(kind.label),
+        content: SizedBox(
+          width: 420,
+          height: 280,
+          child: FutureBuilder<List<String>>(
+            future: preview,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) return const Center(child: Text('明细读取失败'));
+              final items = snapshot.data;
+              if (items == null)
+                return const Center(child: CircularProgressIndicator());
+              if (items.isEmpty) return const Center(child: Text('暂无数据'));
+              return ListView.builder(
+                itemCount: items.length,
+                itemBuilder: (context, index) => ListTile(
+                  dense: true,
+                  title: Text(items[index],
+                      maxLines: 2, overflow: TextOverflow.ellipsis),
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context), child: const Text('关闭')),
+        ],
+      ),
+    );
+  }
+}
+
+class SettingsPage extends StatelessWidget {
+  const SettingsPage({super.key});
 
   @override
   Widget build(BuildContext context) {
@@ -181,7 +239,10 @@ class SettingsPage extends StatelessWidget {
                   leading: const Icon(Icons.delete_sweep_outlined),
                   title: const Text('清空数据'),
                   trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _confirmCleanup(context),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                        builder: (_) => const _CleanupPage()),
+                  ),
                 ),
               ],
             ),

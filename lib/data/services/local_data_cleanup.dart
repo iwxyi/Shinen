@@ -1,6 +1,11 @@
+import 'dart:convert';
+
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/ai_embedding.dart';
+import '../models/diary_entry.dart';
 import '../repositories/ai_analysis_queue_bus.dart';
+import '../repositories/ai_embedding_repository.dart';
 import '../repositories/ai_analysis_queue_repository.dart';
 import '../repositories/ai_prompt_trace_repository.dart';
 import '../repositories/ai_research_session_repository.dart';
@@ -8,22 +13,221 @@ import '../repositories/ai_retrieval_trace_repository.dart';
 import '../repositories/diary_change_bus.dart';
 import '../repositories/diary_repository.dart';
 import '../repositories/memory_repository.dart';
+import '../repositories/period_summary_repository.dart';
 import 'ai_analysis_queue_runner.dart';
 import 'ai_user_profile_service.dart';
 
 enum LocalDataKind {
-  diaries('所有日记（含回收站、草稿及附件）'),
+  diaries('所有日记（含草稿及附件）'),
+  trash('日记回收站'),
   daily('每日总结和分析'),
+  embeddings('日记向量'),
   monthly('每月总结'),
   yearly('年度总结'),
   profile('用户画像'),
   companion('树洞研究记录'),
   diagnostics('AI 调试记录'),
-  settings('程序设置（主题、编辑偏好和自定义 AI 配置）');
+  settings('程序设置'),
+  accountCache('账号资料缓存');
 
   const LocalDataKind(this.label);
 
   final String label;
+}
+
+const _diaryVectorTypes = [
+  AiEmbeddingSourceType.entry,
+  AiEmbeddingSourceType.summary,
+  AiEmbeddingSourceType.segment,
+];
+
+const _settingsKeys = {
+  'diary.headingLevel',
+  'diary.listStyle',
+  'diary.autoSave',
+  'diary.recentLocations',
+  'ai.useOfficial',
+  'ai.platform',
+  'ai.baseUrl',
+  'ai.apiKey',
+  'ai.model',
+  'ai.embeddingUseChatConfig',
+  'ai.embeddingPlatform',
+  'ai.embeddingBaseUrl',
+  'ai.embeddingApiKey',
+  'ai.embeddingModel',
+  'ai.embeddingRemoteAvailable',
+  'ai.customPrivacyAccepted',
+};
+
+bool _isSetting(String key) =>
+    _settingsKeys.contains(key) ||
+    const ['theme.', 'settings.', 'review.', 'diary.aiFix.']
+        .any(key.startsWith);
+
+bool _isAccountCache(String key) => key.startsWith('account.profile.');
+
+Future<Map<LocalDataKind, String>> loadLocalDataCounts() async {
+  final prefs = await SharedPreferences.getInstance();
+  final keys = prefs.getKeys();
+  int count(String prefix, {Set<String> exclude = const {}}) => keys
+      .where((key) => key.startsWith(prefix) && !exclude.contains(key))
+      .length;
+  Set<String> diaryIdsFor(List<String> prefixes) => {
+        for (final prefix in prefixes)
+          for (final key in keys)
+            if (key.startsWith(prefix) && key != '${prefix}index')
+              key.substring(prefix.length),
+      };
+  final trashIds = diaryIdsFor(['diary.trash.']);
+  final diaryIds = diaryIdsFor(['diary.entries.', 'diary.recovery.'])
+    ..removeAll(trashIds);
+  final summaries = await const PeriodSummaryRepository().listSummaries();
+  int countPeriods(String prefix) => summaries
+      .map((summary) => summary.id)
+      .where((id) => id.startsWith(prefix))
+      .toSet()
+      .length;
+  final vectors = await Future.wait(
+    _diaryVectorTypes.map(const AiEmbeddingRepository().listByType),
+  );
+  final profile = (await const MemoryRepository().listMemories())
+      .any((memory) => memory.id == AiUserProfileService.profileMemoryId);
+  final dailyIds = <String>{
+    for (final key in keys)
+      if (key.startsWith('ai.entrySummaries.'))
+        key.substring('ai.entrySummaries.'.length)
+      else if (key.startsWith('diary.insights.status.'))
+        key.substring('diary.insights.status.'.length)
+      else if (key.startsWith('diary.insights.') &&
+          key != 'diary.insights.index' &&
+          key != 'diary.insights.latest')
+        key.substring('diary.insights.'.length),
+  };
+  return {
+    LocalDataKind.diaries: '${diaryIds.length} 篇',
+    LocalDataKind.trash: '${trashIds.length} 篇',
+    LocalDataKind.daily: '${dailyIds.length} 篇日记',
+    LocalDataKind.embeddings:
+        '${vectors.fold<int>(0, (sum, items) => sum + items.length)} 条',
+    LocalDataKind.monthly: '${countPeriods('month:')} 份',
+    LocalDataKind.yearly: '${countPeriods('year:')} 份',
+    LocalDataKind.profile: '${profile ? 1 : 0} 份',
+    LocalDataKind.companion: '${count('ai.researchSessions.', exclude: {
+          'ai.researchSessions.index',
+          'ai.researchSessions.last'
+        })} 条',
+    LocalDataKind.diagnostics:
+        '${count('ai.promptTraces.') + count('ai.retrievalTraces.')} 条',
+    LocalDataKind.settings: '${keys.where(_isSetting).length} 项',
+    LocalDataKind.accountCache: '${keys.where(_isAccountCache).length} 份',
+  };
+}
+
+Future<List<String>> loadLocalDataPreview(LocalDataKind kind) async {
+  final prefs = await SharedPreferences.getInstance();
+  final keys = prefs.getKeys().toList()..sort();
+  const diaries = DiaryRepository();
+  if (kind == LocalDataKind.settings) {
+    return keys.where(_isSetting).take(100).toList();
+  }
+  if (kind == LocalDataKind.accountCache) {
+    return [
+      for (final key in keys.where(_isAccountCache).take(100))
+        '账号 ${key.split('.').last} 的资料缓存',
+    ];
+  }
+  if (kind == LocalDataKind.trash) {
+    return (await diaries.listTrashEntries())
+        .take(100)
+        .map((item) => _diaryPreview(item.entry))
+        .toList();
+  }
+  if (kind == LocalDataKind.embeddings) {
+    const repository = AiEmbeddingRepository();
+    final items = <String>[];
+    for (final type in _diaryVectorTypes) {
+      final label = switch (type) {
+        AiEmbeddingSourceType.entry => '正文',
+        AiEmbeddingSourceType.summary => '摘要',
+        _ => '分段',
+      };
+      for (final vector in await repository.listByType(type)) {
+        items.add('$label · ${vector.sourceId}');
+        if (items.length == 100) return items;
+      }
+    }
+    return items;
+  }
+  if (kind == LocalDataKind.monthly || kind == LocalDataKind.yearly) {
+    final prefix = kind == LocalDataKind.monthly ? 'month:' : 'year:';
+    final summaries = await const PeriodSummaryRepository().listSummaries();
+    return summaries
+        .map((summary) => summary.id)
+        .where((id) => id.startsWith(prefix))
+        .toSet()
+        .take(100)
+        .map((id) => id.substring(prefix.length))
+        .toList();
+  }
+  if (kind == LocalDataKind.profile) {
+    final memories = await const MemoryRepository().listMemories();
+    return memories
+            .any((item) => item.id == AiUserProfileService.profileMemoryId)
+        ? ['用户画像']
+        : [];
+  }
+  final prefixes = switch (kind) {
+    LocalDataKind.diaries => ['diary.entries.', 'diary.recovery.'],
+    LocalDataKind.daily => [
+        'diary.insights.status.',
+        'diary.insights.',
+        'ai.entrySummaries.'
+      ],
+    LocalDataKind.companion => ['ai.researchSessions.'],
+    LocalDataKind.diagnostics => ['ai.promptTraces.', 'ai.retrievalTraces.'],
+    _ => <String>[],
+  };
+  final items = <String, String>{};
+  for (final key in keys) {
+    for (final prefix in prefixes) {
+      if (!key.startsWith(prefix)) continue;
+      final id = key.substring(prefix.length);
+      if (const {'index', 'last', 'latest'}.contains(id)) break;
+      if (kind == LocalDataKind.diaries && keys.contains('diary.trash.$id'))
+        break;
+      if (items.containsKey(id)) break;
+      final diary = kind == LocalDataKind.diaries || kind == LocalDataKind.daily
+          ? await diaries.getEntryById(id)
+          : null;
+      items[id] = diary != null
+          ? _diaryPreview(diary)
+          : _recordPreview(prefs.get(key), id);
+      break;
+    }
+    if (items.length == 100) break;
+  }
+  return items.values.toList();
+}
+
+String _diaryPreview(DiaryEntry entry) =>
+    '${entry.date.toIso8601String().split('T').first} · ${entry.title ?? entry.bodyPreview}';
+
+String _recordPreview(Object? raw, String id) {
+  if (raw is String) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        for (final key in ['title', 'date', 'updatedAt', 'createdAt']) {
+          final label = decoded[key];
+          if (label is String && label.trim().isNotEmpty) return '$label · $id';
+        }
+      }
+    } on FormatException {
+      return id;
+    }
+  }
+  return id;
 }
 
 Future<void> clearLocalData(Set<LocalDataKind> selected) async {
@@ -34,7 +238,21 @@ Future<void> clearLocalData(Set<LocalDataKind> selected) async {
     await AiAnalysisQueueRunner.waitUntilIdle();
     final prefs = await SharedPreferences.getInstance();
     if (selected.contains(LocalDataKind.diaries)) {
-      await const DiaryRepository().clearAllDiaries();
+      await const DiaryRepository().clearAllDiaries(includeTrash: false);
+    }
+    if (selected.contains(LocalDataKind.trash)) {
+      await const DiaryRepository().clearTrash();
+    }
+    if (selected.contains(LocalDataKind.embeddings)) {
+      const repository = AiEmbeddingRepository();
+      for (final type in _diaryVectorTypes) {
+        for (final vector in await repository.listByType(type)) {
+          await repository.deleteBySource(
+            sourceType: type,
+            sourceId: vector.sourceId,
+          );
+        }
+      }
     }
     if (selected.contains(LocalDataKind.profile)) {
       await const MemoryRepository()
@@ -54,7 +272,6 @@ Future<void> clearLocalData(Set<LocalDataKind> selected) async {
         'ai.entrySummaries.',
         'ai.entrySummaryRevisions.',
         'ai.entrySegments.',
-        'ai.embeddings.',
       ],
       if (selected.contains(LocalDataKind.monthly)) ...[
         'ai.periodSummaries.month:',
@@ -64,44 +281,21 @@ Future<void> clearLocalData(Set<LocalDataKind> selected) async {
         'ai.periodSummaries.year:',
         'ai.periodSummaryStatuses.year:',
       ],
-      if (selected.contains(LocalDataKind.settings)) ...[
-        'theme.',
-        'settings.',
-        'review.',
-        'diary.aiFix.',
-      ],
     ];
-    const settings = {
-      'diary.headingLevel',
-      'diary.listStyle',
-      'diary.autoSave',
-      'diary.recentLocations',
-      'ai.useOfficial',
-      'ai.platform',
-      'ai.baseUrl',
-      'ai.apiKey',
-      'ai.model',
-      'ai.embeddingUseChatConfig',
-      'ai.embeddingPlatform',
-      'ai.embeddingBaseUrl',
-      'ai.embeddingApiKey',
-      'ai.embeddingModel',
-      'ai.embeddingRemoteAvailable',
-      'ai.customPrivacyAccepted',
-    };
     for (final key in prefs.getKeys()) {
       if (prefixes.any(key.startsWith) ||
-          (selected.contains(LocalDataKind.settings) &&
-              settings.contains(key))) {
+          (selected.contains(LocalDataKind.settings) && _isSetting(key)) ||
+          (selected.contains(LocalDataKind.accountCache) &&
+              _isAccountCache(key))) {
         if (!await prefs.remove(key)) throw StateError('本地存储删除失败');
       }
     }
     for (final job in await queue.listJobs()) {
       final remove = switch (job.type.name) {
-        'diary' ||
-        'embeddingRebuild' =>
-          selected.contains(LocalDataKind.diaries) ||
-              selected.contains(LocalDataKind.daily),
+        'diary' => selected.contains(LocalDataKind.diaries) ||
+            selected.contains(LocalDataKind.daily),
+        'embeddingRebuild' => selected.contains(LocalDataKind.diaries) ||
+            selected.contains(LocalDataKind.embeddings),
         'monthSummary' => selected.contains(LocalDataKind.monthly),
         'yearSummary' => selected.contains(LocalDataKind.yearly),
         'userProfile' => selected.contains(LocalDataKind.profile),

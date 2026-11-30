@@ -233,15 +233,17 @@ class DiaryRepository {
     DiaryChangeBus.bump();
   }
 
-  Future<void> clearAllDiaries() async {
+  Future<void> clearAllDiaries({bool includeTrash = true}) async {
     final prefs = await SharedPreferences.getInstance();
+    final trashIds = (await _trashIds(prefs)).toSet();
     final ids = <String>{
       ...await _activeEntryIds(prefs),
-      ...await _trashIds(prefs),
+      if (includeTrash) ...trashIds,
       for (final key in prefs.getKeys())
         if (key.startsWith(_recoveryPrefix))
           key.substring(_recoveryPrefix.length),
     };
+    if (!includeTrash) ids.removeAll(trashIds);
     for (final id in ids) {
       await const DiaryMediaRepository().deleteForEntry(id);
       await _deleteAiArtifactsForEntry(id);
@@ -251,8 +253,15 @@ class DiaryRepository {
       await prefs.remove('$_recoveryPrefix$id');
     }
     await prefs.remove(_indexKey);
-    await prefs.remove(_trashIndexKey);
+    if (includeTrash) await prefs.remove(_trashIndexKey);
     DiaryChangeBus.bump();
+  }
+
+  Future<void> clearTrash() async {
+    final prefs = await SharedPreferences.getInstance();
+    for (final id in await _trashIds(prefs)) {
+      await permanentlyDeleteFromTrash(id);
+    }
   }
 
   Future<void> permanentlyDeleteFromTrash(String id) async {
