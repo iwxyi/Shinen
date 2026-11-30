@@ -71,8 +71,47 @@ class CompanionAnswerService {
     try {
       await addStep(const CompanionResearchStep(
         title: '理解问题',
-        status: '正在让 AI 规划需要核对的资料',
-        detail: '由模型拆分子问题、确定检索线索和停止条件。',
+        status: '判断如何处理这次请求',
+      ));
+      final routeJson = await _client.completeJson(
+        systemPrompt: '你是拾年的树洞助手。根据当前请求决定下一步。'
+            '只有回答确实依赖用户过去的记录时才选择 research。'
+            '普通问答、写作、整理和建议可以直接完成时选择 answer，并给出最终正文。'
+            '缺少关键条件且无法合理假设时选择 clarify，并提出一个具体问题。'
+            '遇到现实安全危机优先直接提供支持和求助建议。'
+            '输出 JSON，action 为 research、answer 或 clarify，answer 为正文。'
+            '不得声称执行了未实际执行的操作。',
+        userPrompt: question,
+        maxTokens: 1200,
+      );
+      final route = jsonDecode(routeJson) as Map<String, dynamic>;
+      final action = route['action'];
+      if (action == 'answer' || action == 'clarify') {
+        final reply = route['answer'];
+        if (reply is! String || reply.trim().isEmpty) {
+          throw const AiClientException('AI 未返回有效回复');
+        }
+        final answer = CompanionAnswer(
+          answer: reply.trim(),
+          followUp: '',
+          sources: const [],
+          usedFallback: false,
+          researchSteps: List.unmodifiable(steps),
+        );
+        await _researchSessionRepository.saveSession(session.copyWith(
+          updatedAt: DateTime.now(),
+          state: AiResearchSessionState.completed,
+          completedAt: DateTime.now(),
+          answerPreview: _preview(answer.answer),
+        ));
+        return answer;
+      }
+      if (action != 'research' && action != null) {
+        throw const AiClientException('AI 未返回有效的处理方式');
+      }
+      await addStep(const CompanionResearchStep(
+        title: '查找相关记录',
+        status: '正在查找与问题相关的日记资料',
       ));
       final context = await _contextBuilder.buildForQuestion(question);
       final primaryEvidence = _evidenceFromContext(context);
@@ -735,7 +774,6 @@ ${_buildPrompt(question, context, researchSteps)}
         candidateCount: items.length,
         summary: [
           if (topics.isNotEmpty) '集中在 ${topics.join('、')}',
-          '最高分 ${items.first.score}',
           '已保留 ${top.length} 条代表证据',
         ].join('；'),
         evidence: top,
@@ -914,7 +952,7 @@ class _CompanionSourceFilter {
         continue;
       }
       sources.add(CompanionAnswerSource(
-        title: title.isEmpty ? allowed.title : title,
+        title: allowed.title.isEmpty ? title : allowed.title,
         reason: reason,
         score: score == 0 ? allowed.score : score,
         sourceType: allowed.sourceType,

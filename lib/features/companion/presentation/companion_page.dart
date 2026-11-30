@@ -45,6 +45,8 @@ class _CompanionPageState extends State<CompanionPage> {
   bool _isUserScrolling = false;
   bool _autoScrollCancelledByUser = false;
   static const _historyPrefix = 'companion.history.';
+  static const _activeChatKey = 'companion.history';
+  bool _restoringChat = true;
   String? _chatId;
   String _title = '';
 
@@ -56,7 +58,7 @@ class _CompanionPageState extends State<CompanionPage> {
       'updated': DateTime.now().millisecondsSinceEpoch,
       'messages': [
         for (final message in _messages.skip(1))
-          if (!message.isPending && !message.isStreaming) message.toJson(),
+          if (!message.isPending) message.toJson(),
       ],
     });
     try {
@@ -64,6 +66,7 @@ class _CompanionPageState extends State<CompanionPage> {
       if (!await prefs.setString('$_historyPrefix$id', value)) {
         throw StateError('无法保存会话');
       }
+      await prefs.setString(_activeChatKey, id);
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -100,6 +103,7 @@ class _CompanionPageState extends State<CompanionPage> {
   void _openChat(String? id, String title, List<_ChatMessage> messages) {
     setState(() {
       _chatId = id;
+      _restoringChat = false;
       _title = title;
       _controller.clear();
       _messages.removeRange(1, _messages.length);
@@ -111,6 +115,50 @@ class _CompanionPageState extends State<CompanionPage> {
       _autoScrollCancelledByUser = false;
     });
     _scrollWithUserAnchor(userIndex: _messages.length - 1, force: true);
+  }
+
+  Future<void> _selectChat(
+      String? id, String title, List<_ChatMessage> messages) async {
+    _openChat(id, title, messages);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_activeChatKey, id ?? '');
+  }
+
+  Future<void> _restoreChat() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final active = prefs.getString(_activeChatKey);
+      var updated = -1;
+      String? id;
+      var title = '';
+      var messages = <_ChatMessage>[];
+      final keys = active == null
+          ? prefs.getKeys().where((key) => key.startsWith(_historyPrefix))
+          : [if (active.isNotEmpty) '$_historyPrefix$active'];
+      for (final key in keys) {
+        try {
+          final data =
+              jsonDecode(prefs.getString(key)!) as Map<String, dynamic>;
+          final timestamp = data['updated'] as int;
+          if (timestamp <= updated) continue;
+          final entries = (data['messages'] as List)
+              .cast<Map<String, dynamic>>()
+              .map(_ChatMessage.fromJson)
+              .toList();
+          title = data['title'] as String;
+          id = key.substring(_historyPrefix.length);
+          messages = entries;
+          updated = timestamp;
+        } catch (_) {
+          continue;
+        }
+      }
+      if (mounted && id != null) _openChat(id, title, messages);
+    } finally {
+      if (mounted && _restoringChat) {
+        setState(() => _restoringChat = false);
+      }
+    }
   }
 
   Future<void> _showHistory() async {
@@ -159,7 +207,7 @@ class _CompanionPageState extends State<CompanionPage> {
                             maxLines: 2, overflow: TextOverflow.ellipsis),
                         onTap: () {
                           Navigator.of(dialogContext).pop();
-                          _openChat(chat.key.substring(_historyPrefix.length),
+                          _selectChat(chat.key.substring(_historyPrefix.length),
                               chat.title, chat.messages);
                         },
                         trailing: IconButton(
@@ -170,7 +218,7 @@ class _CompanionPageState extends State<CompanionPage> {
                             if (mounted &&
                                 _chatId ==
                                     chat.key.substring(_historyPrefix.length)) {
-                              _openChat(null, '', const []);
+                              await _selectChat(null, '', const []);
                             }
                             if (dialogContext.mounted)
                               update(() => chats.remove(chat));
@@ -196,12 +244,17 @@ class _CompanionPageState extends State<CompanionPage> {
     _addMessage(const _ChatMessage.assistant(
       text: '可以从一个问题开始：最近反复在意什么？和自己的关系有什么变化？',
     ));
-    final question = widget.initialQuestion?.trim();
-    if (question == null || question.isEmpty) return;
-    _controller.text = question;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _send();
+      if (mounted) unawaited(_initializeChat());
     });
+  }
+
+  Future<void> _initializeChat() async {
+    await _restoreChat();
+    final question = widget.initialQuestion?.trim();
+    if (!mounted || question == null || question.isEmpty) return;
+    _controller.text = question;
+    await _send();
   }
 
   @override
@@ -213,7 +266,7 @@ class _CompanionPageState extends State<CompanionPage> {
 
   Future<void> _send() async {
     final text = _controller.text.trim();
-    if (text.isEmpty || _isSending) return;
+    if (text.isEmpty || _isSending || _restoringChat) return;
     final isNew = _chatId == null;
     if (isNew) {
       _chatId = const Uuid().v4();
@@ -225,7 +278,7 @@ class _CompanionPageState extends State<CompanionPage> {
       _addMessage(_ChatMessage.user(text: text));
       userIndex = _messages.length - 1;
       _addMessage(const _ChatMessage.assistant(
-        text: '整理中',
+        text: '理解问题',
         isPending: true,
         researchSteps: [],
       ));
@@ -255,11 +308,15 @@ class _CompanionPageState extends State<CompanionPage> {
         },
       );
       if (!mounted) return;
-      await _revealAnswer(
-        messageIndex: progressIndex,
-        userIndex: userIndex,
-        answer: answer,
-      );
+      setState(() {
+        _messages[progressIndex] = _ChatMessage.assistant(
+          text: answer.answer,
+          followUp: answer.followUp,
+          sources: answer.sources,
+          usedFallback: answer.usedFallback,
+          researchSteps: answer.researchSteps,
+        );
+      });
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
@@ -280,61 +337,6 @@ class _CompanionPageState extends State<CompanionPage> {
     _scrollWithUserAnchor(userIndex: userIndex);
   }
 
-  Future<void> _revealAnswer({
-    required int messageIndex,
-    required int userIndex,
-    required CompanionAnswer answer,
-  }) async {
-    final text = answer.answer;
-    final chunks = _streamChunks(text);
-    setState(() {
-      _messages[messageIndex] = _ChatMessage.assistant(
-        text: '',
-        isStreaming: true,
-        researchSteps: answer.researchSteps,
-      );
-    });
-    await Future<void>.delayed(const Duration(milliseconds: 90));
-    final buffer = StringBuffer();
-    for (final chunk in chunks) {
-      if (!mounted) return;
-      buffer.write(chunk);
-      setState(() {
-        _messages[messageIndex] = _ChatMessage.assistant(
-          text: buffer.toString(),
-          isStreaming: true,
-          researchSteps: answer.researchSteps,
-        );
-      });
-      _scrollWithUserAnchor(userIndex: userIndex);
-      await Future<void>.delayed(
-        Duration(milliseconds: chunk.length > 8 ? 22 : 16),
-      );
-    }
-    if (!mounted) return;
-    setState(() {
-      _messages[messageIndex] = _ChatMessage.assistant(
-        text: answer.answer,
-        followUp: answer.followUp,
-        sources: answer.sources,
-        usedFallback: answer.usedFallback,
-        researchSteps: answer.researchSteps,
-      );
-    });
-  }
-
-  List<String> _streamChunks(String text) {
-    final runes = text.runes.toList(growable: false);
-    final chunks = <String>[];
-    for (var index = 0; index < runes.length;) {
-      final remaining = runes.length - index;
-      final size = remaining < 6 ? remaining : 6;
-      chunks.add(String.fromCharCodes(runes.sublist(index, index + size)));
-      index += size;
-    }
-    return chunks;
-  }
-
   void _addMessage(_ChatMessage message) {
     _messages.add(message);
     _messageKeys.add(GlobalKey());
@@ -350,7 +352,7 @@ class _CompanionPageState extends State<CompanionPage> {
     if (title.contains('AI 判断下一步')) return '判断资料是否足够';
     if (title.contains('评估证据覆盖')) return '核对线索';
     if (title.contains('生成回答')) return '生成回答';
-    return '整理中';
+    return title.trim().isEmpty ? '整理中' : title;
   }
 
   List<String> _publicHintsFor(CompanionResearchStep step) {
@@ -465,13 +467,15 @@ class _CompanionPageState extends State<CompanionPage> {
           IconButton(
             tooltip: '新建会话',
             color: Theme.of(context).colorScheme.onSurfaceVariant,
-            onPressed: _isSending ? null : () => _openChat(null, '', const []),
+            onPressed: _isSending || _restoringChat
+                ? null
+                : () => _selectChat(null, '', const []),
             icon: const Icon(Icons.edit_outlined),
           ),
           IconButton(
             tooltip: '聊天历史',
             color: Theme.of(context).colorScheme.onSurfaceVariant,
-            onPressed: _isSending ? null : _showHistory,
+            onPressed: _isSending || _restoringChat ? null : _showHistory,
             icon: const Icon(Icons.history),
           ),
         ],
@@ -572,7 +576,6 @@ class _ChatMessage {
     this.researchSteps = const [],
     this.thinkingHints = const [],
     this.isPending = false,
-    this.isStreaming = false,
     this.isError = false,
   });
 
@@ -587,7 +590,6 @@ class _ChatMessage {
     List<CompanionResearchStep> researchSteps = const [],
     List<String> thinkingHints = const [],
     bool isPending = false,
-    bool isStreaming = false,
     bool isError = false,
   }) : this(
           text: text,
@@ -598,7 +600,6 @@ class _ChatMessage {
           researchSteps: researchSteps,
           thinkingHints: thinkingHints,
           isPending: isPending,
-          isStreaming: isStreaming,
           isError: isError,
         );
 
@@ -610,7 +611,6 @@ class _ChatMessage {
   final List<CompanionResearchStep> researchSteps;
   final List<String> thinkingHints;
   final bool isPending;
-  final bool isStreaming;
   final bool isError;
 }
 
@@ -679,8 +679,20 @@ class _MessageBubble extends StatelessWidget {
         padding: message.isUser
             ? const EdgeInsets.only(left: 24)
             : const EdgeInsets.only(right: 24),
-        child: IntrinsicWidth(
-          child: _buildBubble(context, radius, bubbleColor, borderColor),
+        child: Column(
+          crossAxisAlignment: message.isUser
+              ? CrossAxisAlignment.end
+              : CrossAxisAlignment.start,
+          children: [
+            IntrinsicWidth(
+              child: _buildBubble(context, radius, bubbleColor, borderColor),
+            ),
+            if (!message.isUser && message.researchSteps.isNotEmpty)
+              _ResearchStepsView(
+                steps: message.researchSteps,
+                developerMode: developerMode,
+              ),
+          ],
         ),
       ),
     );
@@ -718,6 +730,8 @@ class _MessageBubble extends StatelessWidget {
               reverseDuration: const Duration(milliseconds: 240),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
+              layoutBuilder: (currentChild, _) =>
+                  currentChild ?? const SizedBox.shrink(),
               transitionBuilder: (child, animation) {
                 final curved = CurvedAnimation(
                   parent: animation,
@@ -741,9 +755,7 @@ class _MessageBubble extends StatelessWidget {
                       steps: message.researchSteps,
                     )
                   : _MessageContent(
-                      key: ValueKey(
-                        '${message.text}${message.followUp}${message.sources.length}${message.researchSteps.length}',
-                      ),
+                      key: const ValueKey('reply'),
                       message: message,
                       developerMode: developerMode,
                     ),
@@ -772,7 +784,6 @@ class _MessageContent extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SimpleMarkdownText(text: message.text),
-        if (message.isStreaming) const _StreamingCursor(),
         if (message.followUp.isNotEmpty) ...[
           const SizedBox(height: 10),
           SimpleMarkdownText(text: '**${message.followUp}**'),
@@ -785,21 +796,9 @@ class _MessageContent extends StatelessWidget {
                 ?.copyWith(color: theme.colorScheme.primary),
           ),
         ],
-        if (developerMode &&
-            !message.isUser &&
-            message.researchSteps.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          _ResearchStepsView(
-            steps: message.researchSteps,
-            developerMode: developerMode,
-          ),
-        ],
         if (message.sources.isNotEmpty) ...[
           const SizedBox(height: 12),
-          _SourceChips(
-            sources: message.sources,
-            developerMode: developerMode,
-          ),
+          _SourceChips(sources: message.sources),
         ],
       ],
     );
@@ -874,62 +873,7 @@ class _ThinkingPanelState extends State<_ThinkingPanel>
             ),
           ],
         ),
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 260),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeInCubic,
-          child: widget.hints.isEmpty
-              ? const SizedBox.shrink(key: ValueKey('empty-hints'))
-              : _ThinkingHintChips(
-                  key: ValueKey(widget.hints.join('|')),
-                  hints: widget.hints,
-                ),
-        ),
-        if (widget.developerMode && widget.steps.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          _ResearchStepsView(
-            steps: widget.steps,
-            developerMode: widget.developerMode,
-          ),
-        ],
       ],
-    );
-  }
-}
-
-class _StreamingCursor extends StatefulWidget {
-  const _StreamingCursor();
-
-  @override
-  State<_StreamingCursor> createState() => _StreamingCursorState();
-}
-
-class _StreamingCursorState extends State<_StreamingCursor>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 760),
-  )..repeat(reverse: true);
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FadeTransition(
-      opacity: CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
-      child: Container(
-        width: 8,
-        height: 18,
-        margin: const EdgeInsets.only(left: 2, top: 2),
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.72),
-          borderRadius: BorderRadius.circular(999),
-        ),
-      ),
     );
   }
 }
@@ -1028,13 +972,9 @@ class _ThinkingHintChips extends StatelessWidget {
 }
 
 class _SourceChips extends StatelessWidget {
-  const _SourceChips({
-    required this.sources,
-    required this.developerMode,
-  });
+  const _SourceChips({required this.sources});
 
   final List<CompanionAnswerSource> sources;
-  final bool developerMode;
 
   @override
   Widget build(BuildContext context) {
@@ -1051,22 +991,25 @@ class _SourceChips extends StatelessWidget {
                 size: 16,
                 color: Theme.of(context).colorScheme.primary,
               ),
-              label: Text(_sourceLabel(source)),
+              label: Text(_sourceTitle(source)),
             ),
           ),
       ],
     );
   }
+}
 
-  String _sourceLabel(CompanionAnswerSource source) {
-    if (!developerMode) return source.title;
-    final id = (source.sourceType?.isNotEmpty ?? false) &&
-            (source.sourceId?.isNotEmpty ?? false)
-        ? ' ${formatAiSourceId(source.sourceType!, source.sourceId!)}'
-        : '';
-    final score = source.score > 0 ? ' ${source.score}' : '';
-    return '${source.title}$id$score';
+String _sourceTitle(CompanionAnswerSource source) {
+  final type = source.sourceType;
+  final id = source.sourceId;
+  if (type == null || id == null || id.isEmpty) return source.title;
+
+  final reference = formatAiSourceId(type, id);
+  final title = source.title.trimRight();
+  if (!title.endsWith(reference) || title.length == reference.length) {
+    return title;
   }
+  return title.substring(0, title.length - reference.length).trimRight();
 }
 
 class _ComposerBar extends StatelessWidget {
@@ -1154,58 +1097,75 @@ class _ResearchStepsView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return ExpansionTile(
+      tilePadding: EdgeInsets.zero,
+      title: Text('${steps.length} 步分析',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          )),
       children: [
-        Text('研究过程', style: theme.textTheme.labelLarge),
-        const SizedBox(height: 6),
-        for (final step in steps)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              childrenPadding: const EdgeInsets.only(left: 4, bottom: 8),
-              title: Text(step.title, style: theme.textTheme.bodyMedium),
-              subtitle: Text(step.status, style: theme.textTheme.bodySmall),
-              initiallyExpanded: (step.evidence.isNotEmpty ||
-                      step.batchSummaries.isNotEmpty) &&
-                  identical(steps.last, step),
-              children: [
-                if (step.detail.isNotEmpty)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(step.detail, style: theme.textTheme.bodySmall),
-                  ),
-                if (developerMode && step.developerDetail.isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      step.developerDetail,
-                      style: theme.textTheme.bodySmall
-                          ?.copyWith(color: theme.colorScheme.primary),
-                    ),
-                  ),
-                ],
-                if (step.evidence.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  for (final item in step.evidence.take(8))
-                    _ResearchEvidenceTile(
-                      evidence: item,
-                      developerMode: developerMode,
-                    ),
-                ],
-                if (step.batchSummaries.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  for (final batch in step.batchSummaries.take(6))
-                    _ResearchBatchTile(
-                      batch: batch,
-                      developerMode: developerMode,
-                    ),
-                ],
-              ],
+        for (final step in steps) _buildStep(step, theme),
+      ],
+    );
+  }
+
+  Widget _buildStep(CompanionResearchStep step, ThemeData theme) {
+    final title = Text(step.title, style: theme.textTheme.bodySmall);
+    final subtitle = Text(step.status, style: theme.textTheme.labelSmall);
+    if (step.detail.trim().isEmpty &&
+        !(developerMode && step.developerDetail.trim().isNotEmpty) &&
+        step.evidence.isEmpty &&
+        step.batchSummaries.isEmpty) {
+      return ListTile(
+        dense: true,
+        visualDensity: VisualDensity.compact,
+        minVerticalPadding: 2,
+        contentPadding: EdgeInsets.zero,
+        title: title,
+        subtitle: subtitle,
+      );
+    }
+    return ExpansionTile(
+      dense: true,
+      visualDensity: VisualDensity.compact,
+      minTileHeight: 40,
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(left: 4, bottom: 4),
+      title: title,
+      subtitle: subtitle,
+      children: [
+        if (step.detail.trim().isNotEmpty)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(step.detail, style: theme.textTheme.bodySmall),
+          ),
+        if (developerMode && step.developerDetail.trim().isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text(
+              step.developerDetail,
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.primary),
             ),
           ),
+        ],
+        if (step.evidence.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          for (final item in step.evidence.take(8))
+            _ResearchEvidenceTile(
+              evidence: item,
+              developerMode: developerMode,
+            ),
+        ],
+        if (step.batchSummaries.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          for (final batch in step.batchSummaries.take(6))
+            _ResearchBatchTile(
+              batch: batch,
+              developerMode: developerMode,
+            ),
+        ],
       ],
     );
   }
@@ -1303,7 +1263,6 @@ class _ResearchEvidenceTile extends StatelessWidget {
                     if (source.isNotEmpty) source,
                     if (evidence.entryId?.isNotEmpty ?? false)
                       'entry=${evidence.entryId}',
-                    'score=${evidence.score}',
                   ].join(' | '),
                   style: theme.textTheme.bodySmall
                       ?.copyWith(color: theme.colorScheme.primary),

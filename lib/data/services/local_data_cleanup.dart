@@ -25,7 +25,7 @@ enum LocalDataKind {
   monthly('每月总结'),
   yearly('年度总结'),
   profile('用户画像'),
-  companion('树洞研究记录'),
+  companion('树洞记录'),
   diagnostics('AI 调试记录'),
   settings('程序设置'),
   accountCache('账号资料缓存');
@@ -267,6 +267,7 @@ Future<void> clearLocalData(Set<LocalDataKind> selected) async {
     }
 
     final prefixes = <String>[
+      if (selected.contains(LocalDataKind.companion)) 'companion.history',
       if (selected.contains(LocalDataKind.daily)) ...[
         'diary.insights.',
         'ai.entrySummaries.',
