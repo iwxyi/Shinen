@@ -106,8 +106,9 @@ class _CleanupPageState extends State<_CleanupPage> {
                 ),
                 subtitle: Text(snapshot.data?[kind] ??
                     (snapshot.hasError ? '数量读取失败' : '正在统计…')),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => _showPreview(kind),
+                onTap: () => setState(() {
+                  if (!_selection.remove(kind)) _selection.add(kind);
+                }),
                 onLongPress: () => _showPreview(kind),
               ),
           ],
