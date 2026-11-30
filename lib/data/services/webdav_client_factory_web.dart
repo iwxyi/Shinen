@@ -15,7 +15,7 @@ class PackageWebDavClientFactory implements WebDavClientFactory {
   WebDavClient create(WebDavConfig config) => WebHttpDavClient(config);
 }
 
-class WebHttpDavClient implements WebDavClient {
+class WebHttpDavClient implements WebDavClient, WebDavConditionalClient {
   WebHttpDavClient(this._config, {http.Client? httpClient})
       : _httpClient = httpClient ?? http.Client();
 
@@ -81,6 +81,29 @@ class WebHttpDavClient implements WebDavClient {
     _expect(response, const [200, 201, 204], '写入远端文件失败');
   }
 
+  @override
+  Future<({List<int> bytes, String? etag})?> readVersion(String path) async {
+    final response = await _send('GET', path);
+    if (response.statusCode == 404) return null;
+    _expect(response, const [200], '读取云端版本失败');
+    return (bytes: response.bodyBytes, etag: response.headers['etag']);
+  }
+
+  @override
+  Future<void> writeVersion(String path, Uint8List data,
+      {required String? etag}) async {
+    final response = await _send('PUT', path,
+        headers: {
+          if (etag == null) 'If-None-Match': '*' else 'If-Match': etag,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: data);
+    if (response.statusCode == 412) {
+      throw const WebDavWebException('云端备份已更新，请重试');
+    }
+    _expect(response, const [200, 201, 204], '提交云端版本失败');
+  }
+
   Future<http.Response> _send(
     String method,
     String path, {
@@ -98,7 +121,7 @@ class WebHttpDavClient implements WebDavClient {
     if (body != null) request.bodyBytes = body;
     try {
       final streamed = await _httpClient.send(request).timeout(_timeout);
-      return http.Response.fromStream(streamed);
+      return await http.Response.fromStream(streamed).timeout(_timeout);
     } on TimeoutException {
       throw WebDavWebException('WebDAV 请求超时：$method ${_normalizePath(path)}');
     } on http.ClientException catch (error) {

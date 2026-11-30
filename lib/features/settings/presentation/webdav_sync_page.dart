@@ -4,6 +4,8 @@ import '../../../data/models/diary_entry.dart';
 import '../../../data/models/webdav_config.dart';
 import '../../../data/repositories/webdav_config_repository.dart';
 import '../../../data/services/webdav_sync_service.dart';
+import '../../../data/services/webdav_diary_merge.dart';
+import '../../../data/services/webdav_auto_sync.dart';
 
 class WebDavSyncPage extends StatefulWidget {
   const WebDavSyncPage({super.key});
@@ -18,6 +20,8 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   final _urlController = TextEditingController();
   final _usernameController = TextEditingController();
   final _passwordController = TextEditingController();
+  final _syncPasswordController =
+      TextEditingController(text: WebDavSyncService.sessionPassword);
   final _remoteRootController = TextEditingController(text: '/Shinen');
 
   WebDavConfig _config = WebDavConfig.empty;
@@ -37,6 +41,7 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
     _urlController.dispose();
     _usernameController.dispose();
     _passwordController.dispose();
+    _syncPasswordController.dispose();
     _remoteRootController.dispose();
     super.dispose();
   }
@@ -86,6 +91,7 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
 
   Future<void> _backup() async {
     await _run('备份', () async {
+      WebDavSyncService.sessionPassword = _syncPasswordController.text;
       await _repository.saveConfig(_currentConfig());
       final result = await _service.backupAll(onProgress: _setProgress);
       await _load();
@@ -95,6 +101,7 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
 
   Future<void> _restore() async {
     if (_working) return;
+    WebDavSyncService.sessionPassword = _syncPasswordController.text;
     await _repository.saveConfig(_currentConfig());
     if (!mounted) return;
     final restored = await Navigator.of(context).push<bool>(
@@ -105,6 +112,81 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
       if (!mounted) return;
       setState(() => _status = '恢复完成');
     }
+  }
+
+  Future<void> _syncDiaries() async {
+    await _run('同步', () async {
+      await _repository.saveConfig(_currentConfig());
+      WebDavSyncService.sessionPassword = _syncPasswordController.text;
+      final choices = <String, WebDavConflictChoice>{};
+      final reviewed = <String, String>{};
+      while (mounted) {
+        final conflicts =
+            await _service.synchronize(choices: choices, reviewed: reviewed);
+        if (conflicts.isEmpty) return '同步完成';
+        for (final conflict in conflicts) {
+          if (reviewed[conflict.id] ==
+              WebDavSyncService.conflictRevision(conflict)) continue;
+          if (!mounted) return '同步已暂停';
+          final choice = await showDialog<WebDavConflictChoice>(
+            context: context,
+            builder: (context) => SimpleDialog(
+              title: const Text('日记同步冲突'),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                      '本机\n${conflict.local?.content ?? '已删除'}\n\n云端\n${conflict.remote?.content ?? '已删除'}'),
+                ),
+                for (final option in WebDavConflictChoice.values)
+                  if (option != WebDavConflictChoice.both ||
+                      (conflict.local != null && conflict.remote != null))
+                    SimpleDialogOption(
+                      onPressed: () => Navigator.pop(context, option),
+                      child: Text(switch (option) {
+                        WebDavConflictChoice.local => '保留本机',
+                        WebDavConflictChoice.remote => '保留云端',
+                        WebDavConflictChoice.both => '两份都保留',
+                      }),
+                    ),
+              ],
+            ),
+          );
+          if (choice == null) return '同步已暂停，冲突待处理';
+          choices[conflict.id] = choice;
+          reviewed[conflict.id] = WebDavSyncService.conflictRevision(conflict);
+        }
+      }
+      return '同步已暂停';
+    });
+  }
+
+  Future<void> _changeBackupPassword() async {
+    final config = _currentConfig();
+    final oldPassword = WebDavSyncService.sessionPassword;
+    final newPassword = _syncPasswordController.text;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('用新密码重传备份？'),
+        content: const Text('新备份校验通过后，本机将使用新目录。原备份仍可用旧密码读取。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('暂不重传')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('重传')),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _run('重传备份', () async {
+      final path = await _service.migrateBackupPassword(config,
+          oldPassword: oldPassword, newPassword: newPassword);
+      await _load();
+      return '新备份已验证，远端目录 $path';
+    });
   }
 
   void _setProgress(WebDavSyncProgress progress) {
@@ -156,6 +238,25 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
+          ValueListenableBuilder<bool>(
+            valueListenable: WebDavAutoSync.enabled,
+            builder: (context, enabled, _) => SwitchListTile(
+              title: const Text('自动同步'),
+              value: enabled,
+              onChanged: _working || !_config.isConfigured
+                  ? null
+                  : WebDavAutoSync.setEnabled,
+            ),
+          ),
+          ValueListenableBuilder<String>(
+            valueListenable: WebDavAutoSync.status,
+            builder: (context, status, _) => ListTile(
+              title: const Text('立即同步'),
+              subtitle: status.isEmpty ? null : Text(status),
+              trailing: const Icon(Icons.sync),
+              onTap: _working ? null : _syncDiaries,
+            ),
+          ),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -192,6 +293,20 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
                     ),
                   ),
                   const SizedBox(height: 12),
+                  TextField(
+                    controller: _syncPasswordController,
+                    enabled: !_working,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: '备份加密密码',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextButton(
+                    onPressed: _working ? null : _changeBackupPassword,
+                    child: const Text('用新密码重传备份'),
+                  ),
                   TextField(
                     controller: _remoteRootController,
                     enabled: !_working,

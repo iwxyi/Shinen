@@ -22,6 +22,12 @@ abstract interface class WebDavClient {
   Future<void> write(String path, Uint8List data);
 }
 
+abstract interface class WebDavConditionalClient {
+  Future<({List<int> bytes, String? etag})?> readVersion(String path);
+  Future<void> writeVersion(String path, Uint8List data,
+      {required String? etag});
+}
+
 class WebDavRemoteFile {
   const WebDavRemoteFile({
     required this.path,

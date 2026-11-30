@@ -1,5 +1,8 @@
 import 'dart:async';
 
+import '../data/repositories/diary_change_bus.dart';
+import '../data/services/webdav_auto_sync.dart';
+
 import 'package:flutter/material.dart';
 
 import '../core/constants/app_constants.dart';
@@ -36,11 +39,15 @@ class _TraceStoneAppState extends State<TraceStoneApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    DiaryChangeBus.version.addListener(WebDavAutoSync.schedule);
+    unawaited(WebDavAutoSync.initialize());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    DiaryChangeBus.version.removeListener(WebDavAutoSync.schedule);
+    WebDavAutoSync.cancel();
     super.dispose();
   }
 
@@ -50,9 +57,11 @@ class _TraceStoneAppState extends State<TraceStoneApp>
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _lockGateKey.currentState?.markBackgrounded(DateTime.now());
+      WebDavAutoSync.cancel();
       return;
     }
     if (state != AppLifecycleState.resumed) return;
+    WebDavAutoSync.schedule();
     unawaited(widget.startupService.resumeAiQueue());
     unawaited(_lockGateKey.currentState?.handleResumed(DateTime.now()));
   }

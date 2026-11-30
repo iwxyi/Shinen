@@ -11,9 +11,115 @@ import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/data/repositories/diary_media_store.dart';
 import 'package:trace_stone/data/repositories/webdav_config_repository.dart';
 import 'package:trace_stone/data/services/webdav_client_port.dart';
+import 'package:trace_stone/data/services/webdav_encrypted_client.dart';
 import 'package:trace_stone/data/services/webdav_sync_service.dart';
+import 'package:trace_stone/data/services/webdav_diary_merge.dart';
 
 void main() {
+  test(
+      'synchronizes a shared diary, preserves conflicts and propagates deletion',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final remote = _ConditionalFake();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    const diaries = DiaryRepository();
+    final service = WebDavSyncService(
+      diaryRepository: diaries,
+      configRepository: config,
+      mediaRepository: _FakeDiaryMediaStore(),
+      clientFactory: _FakeWebDavClientFactory(remote),
+    );
+    DiaryEntry entry(String content) =>
+        _entry(id: 'shared', content: content, updatedAt: DateTime(2026, 1, 1));
+    await diaries.saveImportedEntries([entry('original')]);
+    expect(await service.synchronize(), isEmpty);
+    final pointer =
+        jsonDecode(utf8.decode(remote.files['/Shinen/manifest.json']!));
+    final path = '/Shinen/snapshots/${pointer['snapshot']}/entries/shared.json';
+    await remote.write(path,
+        Uint8List.fromList(utf8.encode(jsonEncode(entry('remote').toJson()))));
+    await diaries.saveImportedEntries([entry('local')]);
+    final conflicts = await service.synchronize();
+    expect(conflicts.single.local?.content, 'local');
+    expect(conflicts.single.remote?.content, 'remote');
+    expect(
+        await service.synchronize(
+          choices: {'shared': WebDavConflictChoice.both},
+          reviewed: {
+            'shared': WebDavSyncService.conflictRevision(conflicts.single)
+          },
+        ),
+        isEmpty);
+    expect((await diaries.listEntries()).map((item) => item.content),
+        unorderedEquals(['local', 'remote']));
+    final current =
+        jsonDecode(utf8.decode(remote.files['/Shinen/manifest.json']!));
+    final manifestPath =
+        '/Shinen/snapshots/${current['snapshot']}/manifest.json';
+    final manifest = jsonDecode(utf8.decode(remote.files[manifestPath]!));
+    (manifest['entries'] as List).removeWhere((item) => item['id'] == 'shared');
+    await remote.write(
+        manifestPath, Uint8List.fromList(utf8.encode(jsonEncode(manifest))));
+    expect(await service.synchronize(), isEmpty);
+    expect((await diaries.listTrashEntries()).single.entry.id, 'shared');
+  });
+
+  test(
+      'password migration preserves the old backup and publishes a verified copy',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final remote = _FakeWebDavClient();
+    final config = _config();
+    final repository =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await repository.saveConfig(config);
+    final service = WebDavSyncService(
+      configRepository: repository,
+      clientFactory: _FakeWebDavClientFactory(remote),
+    );
+    addTearDown(() => WebDavSyncService.sessionPassword = '');
+    final manifest = '${config.normalizedRoot}/manifest.json';
+    final source = WebDavEncryptedClient(remote, 'old-password');
+    final payload = Uint8List.fromList(utf8.encode('{"entries":[]}'));
+    await source.write(manifest, payload);
+    final original = remote.files[manifest]!.toList();
+    await expectLater(
+      service.migrateBackupPassword(config,
+          oldPassword: 'wrong', newPassword: 'new-password'),
+      throwsA(isA<WebDavEncryptionException>()),
+    );
+    expect(
+        (await repository.loadConfig()).normalizedRoot, config.normalizedRoot);
+    expect(remote.files.keys, [manifest]);
+    final root = await service.migrateBackupPassword(
+      config,
+      oldPassword: 'old-password',
+      newPassword: 'new-password',
+    );
+    expect((await repository.loadConfig()).normalizedRoot, root);
+    expect(remote.files[manifest], original);
+    expect((await service.previewRestore()).scannedCount, 0);
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('encrypted WebDAV files reject wrong passwords and accept legacy files',
+      () async {
+    final remote = _FakeWebDavClient();
+    final bytes = Uint8List.fromList(utf8.encode('diary'));
+    final writer = WebDavEncryptedClient(remote, 'correct');
+    await remote.write('/legacy', bytes);
+    await writer.write('/encrypted', bytes);
+    final stored = remote.files['/encrypted']!.toList();
+    final wrong = WebDavEncryptedClient(remote, 'wrong');
+    expect(await wrong.read('/legacy'), bytes);
+    await expectLater(
+        wrong.read('/encrypted'), throwsA(isA<WebDavEncryptionException>()));
+    expect(remote.files['/encrypted'], stored);
+    expect(await WebDavEncryptedClient(remote, 'correct').read('/encrypted'),
+        bytes);
+  });
+
   setUp(() {
     SharedPreferences.setMockInitialValues({});
   });
@@ -52,29 +158,32 @@ void main() {
 
     expect(result.entryCount, 1);
     expect(remote.directories, contains('/Shinen'));
-    expect(remote.directories, contains('/Shinen/entries'));
-    expect(remote.directories, contains('/Shinen/media'));
-    expect(remote.directories, contains('/Shinen/data'));
-    expect(remote.files.keys, contains('/Shinen/entries/entry-1.json'));
-    expect(remote.files.keys, contains('/Shinen/media/entry-1/image-1.jpg'));
-    expect(remote.files.keys, contains('/Shinen/media/entry-1/image-2.jpg'));
-    expect(remote.files.keys, contains('/Shinen/data/preferences.json'));
-    expect(remote.files.keys, contains('/Shinen/manifest.json'));
+    final pointer =
+        jsonDecode(utf8.decode(remote.files['/Shinen/manifest.json']!));
+    final root = '/Shinen/snapshots/${pointer['snapshot']}';
+    expect(remote.files.keys, contains('$root/media/entry-1/image-1.jpg'));
+    expect(remote.files.keys, contains('$root/media/entry-1/image-2.jpg'));
     final payload = jsonDecode(
-      utf8.decode(remote.files['/Shinen/entries/entry-1.json']!),
+      utf8.decode(remote.files['$root/entries/entry-1.json']!),
     ) as Map<String, dynamic>;
     expect(payload['entry']['content'], contains('今天开始记录'));
     expect(payload['entry']['attachments'], hasLength(2));
     final manifest = jsonDecode(
-      utf8.decode(remote.files['/Shinen/manifest.json']!),
+      utf8.decode(remote.files['$root/manifest.json']!),
     ) as Map<String, dynamic>;
     expect(manifest['mediaCount'], 2);
     expect(manifest['dataItemCount'], 1);
     final data = jsonDecode(
-      utf8.decode(remote.files['/Shinen/data/preferences.json']!),
+      utf8.decode(remote.files['$root/data/preferences.json']!),
     ) as Map<String, dynamic>;
     expect(data['items']['ai.entrySummaries.entry-1'], '{"summary":"ok"}');
     expect((data['items'] as Map).keys, isNot(contains('app.auth.session')));
+    expect((await service.previewRestore()).scannedCount, 1);
+    final published = remote.files['/Shinen/manifest.json']!.toList();
+    await mediaRepository.deleteForEntry('entry-1');
+    await expectLater(service.backupAll(), throwsA(isA<WebDavSyncException>()));
+    expect(remote.files['/Shinen/manifest.json'], published);
+    expect((await service.previewRestore()).scannedCount, 1);
   });
 
   test('restores only missing or newer remote entries', () async {
@@ -410,6 +519,23 @@ class _FakeWebDavClient implements WebDavClient {
   @override
   Future<void> write(String path, Uint8List data) async {
     files[path] = data;
+  }
+}
+
+class _ConditionalFake extends _FakeWebDavClient
+    implements WebDavConditionalClient {
+  int _version = 0;
+
+  @override
+  Future<({List<int> bytes, String? etag})?> readVersion(String path) async =>
+      files[path] == null ? null : (bytes: files[path]!, etag: '"$_version"');
+
+  @override
+  Future<void> writeVersion(String path, Uint8List data,
+      {required String? etag}) async {
+    if ((await readVersion(path))?.etag != etag) throw StateError('412');
+    await write(path, data);
+    _version++;
   }
 }
 
