@@ -37,6 +37,7 @@ class AiAnalysisQueueRepository {
     final prefs = await SharedPreferences.getInstance();
     final now = DateTime.now();
     final existing = await getJob(entry.id);
+    if (_tracksVersion(existing, entry)) return existing!;
     final job = AiAnalysisJob(
       id: entry.id,
       entryId: entry.id,
@@ -72,6 +73,10 @@ class AiAnalysisQueueRepository {
     final jobs = <AiAnalysisJob>[];
     for (final entry in scoped) {
       final existing = _jobFromPrefs(prefs, entry.id);
+      if (_tracksVersion(existing, entry)) {
+        jobs.add(existing!);
+        continue;
+      }
       final job = AiAnalysisJob(
         id: entry.id,
         entryId: entry.id,
@@ -101,6 +106,7 @@ class AiAnalysisQueueRepository {
     final now = DateTime.now();
     final id = 'embedding:${entry.id}';
     final existing = await getJob(id);
+    if (_tracksVersion(existing, entry)) return existing!;
     final job = AiAnalysisJob(
       id: id,
       entryId: entry.id,
@@ -217,6 +223,10 @@ class AiAnalysisQueueRepository {
     final prefs = await SharedPreferences.getInstance();
     final now = DateTime.now();
     final existing = await getJob(id);
+    if (existing != null &&
+        (existing.canRun || existing.state == AiAnalysisJobState.running)) {
+      return existing;
+    }
     final job = AiAnalysisJob(
       id: id,
       entryId: targetId,
@@ -397,7 +407,7 @@ class AiAnalysisQueueRepository {
     final prefs = await SharedPreferences.getInstance();
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     final jobs = <AiAnalysisJob>[];
-    for (final id in index) {
+    for (final id in index.toSet()) {
       final key = '$_prefix$id';
       final raw = _safeGetString(prefs, key);
       if (raw == null) continue;
@@ -417,8 +427,20 @@ class AiAnalysisQueueRepository {
         await prefs.remove(key);
       }
     }
-    await prefs.setStringList(_indexKey, jobs.map((job) => job.id).toList());
+    final repairedIndex = jobs.map((job) => job.id).toList();
+    final storedIndex = prefs.get(_indexKey);
+    if (storedIndex != null &&
+        (storedIndex is! List ||
+            storedIndex.length != repairedIndex.length ||
+            Iterable<int>.generate(repairedIndex.length)
+                .any((i) => storedIndex[i] != repairedIndex[i]))) {
+      await prefs.setStringList(_indexKey, repairedIndex);
+    }
     jobs.sort((a, b) {
+      if (a.canRun && b.canRun) {
+        final byType = _typePriority(a.type).compareTo(_typePriority(b.type));
+        if (byType != 0) return byType;
+      }
       final byState =
           _statePriority(a.state).compareTo(_statePriority(b.state));
       if (byState != 0) return byState;
@@ -494,12 +516,13 @@ class AiAnalysisQueueRepository {
   }
 
   Future<int> retryFailedJobs() async {
+    final prefs = await SharedPreferences.getInstance();
     final jobs = await listJobs();
     var count = 0;
     final now = DateTime.now();
     for (final job in jobs) {
       if (job.state != AiAnalysisJobState.failed) continue;
-      await saveJob(job.copyWith(
+      final retried = job.copyWith(
         state: AiAnalysisJobState.incomplete,
         updatedAt: now,
         retryCount: 0,
@@ -514,11 +537,17 @@ class AiAnalysisQueueRepository {
             outputSummary: 'state=failed -> incomplete',
           ),
         ),
-      ));
+      );
+      await prefs.setString('$_prefix${job.id}', jsonEncode(retried.toJson()));
       count++;
     }
+    if (count > 0) AiAnalysisQueueBus.bump();
     return count;
   }
+
+  bool _tracksVersion(AiAnalysisJob? job, DiaryEntry entry) =>
+      job?.pipelineVersion == entry.updatedAt.microsecondsSinceEpoch &&
+      (job!.canRun || job.state == AiAnalysisJobState.running);
 
   Future<void> markStaleRunningIncomplete() async {
     final now = DateTime.now();
@@ -586,6 +615,11 @@ class AiAnalysisQueueRepository {
 
   Future<Map<String, String>> _dependencyReasons(
       List<AiAnalysisJob> jobs) async {
+    final periodJobs = jobs.where((job) =>
+        (job.canRun || job.state == AiAnalysisJobState.running) &&
+        (job.type == AiAnalysisJobType.monthSummary ||
+            job.type == AiAnalysisJobType.yearSummary));
+    if (periodJobs.isEmpty) return const {};
     final reasons = <String, String>{};
     final entries = {
       for (final entry in await _diaryRepository.listEntries()) entry.id: entry,
@@ -600,8 +634,7 @@ class AiAnalysisQueueRepository {
           in jobs.where((job) => job.type == AiAnalysisJobType.diary))
         job.entryId: job,
     };
-    for (final job in jobs) {
-      if (!job.canRun && job.state != AiAnalysisJobState.running) continue;
+    for (final job in periodJobs) {
       if (job.type == AiAnalysisJobType.monthSummary) {
         final month = _monthFromId(job.targetId);
         if (month == null) continue;

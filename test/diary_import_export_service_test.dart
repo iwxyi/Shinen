@@ -12,6 +12,44 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  test('imports nested JSON fields and newline-delimited JSON', () {
+    const service = DiaryImportExportService();
+    final nested = service.previewJson(
+      '{"archive":{"records":[{"meta":{"day":"2026-01-01"},"note":"正文"}]}}',
+      recordsPath: 'archive.records',
+      dateField: 'meta.day',
+      contentField: 'note',
+    );
+    expect(nested.drafts.single.previewBody, '正文');
+    final lines = service.previewJson(
+      '{"date":"2026-01-01","content":"第一篇"}\n'
+      '{"date":"2026-01-02","content":"第二篇"}',
+      lines: true,
+    );
+    expect(lines.drafts, hasLength(2));
+  });
+
+  test('imports tab-separated rows without headers', () {
+    const service = DiaryImportExportService();
+    final data = service.inspectCsv(
+      '2026-01-01\t标题\t"第一行\n第二行"',
+      delimiter: '\t',
+      hasHeader: false,
+    );
+    final draft = service
+        .previewCsv(
+            data,
+            const DiaryCsvMapping(
+              dateColumn: '1',
+              titleColumn: '2',
+              contentColumn: '3',
+            ))
+        .drafts
+        .single;
+    expect(draft.previewHeading, '2026-01-01 标题');
+    expect(draft.previewBody, '第一行\n第二行');
+  });
+
   test('parses full date headings with titles', () {
     final service = const DiaryImportExportService();
     final template = DiaryImportExportService.templateFor(

@@ -27,6 +27,7 @@ import 'package:trace_stone/data/models/memory_entry.dart';
 import 'package:trace_stone/data/models/period_summary.dart';
 import 'package:trace_stone/data/models/stone_task.dart';
 import 'package:trace_stone/data/repositories/ai_analysis_queue_repository.dart';
+import 'package:trace_stone/data/repositories/ai_analysis_queue_bus.dart';
 import 'package:trace_stone/data/repositories/ai_embedding_repository.dart';
 import 'package:trace_stone/data/repositories/ai_feedback_repository.dart';
 import 'package:trace_stone/data/repositories/ai_profile_preference_repository.dart';
@@ -67,6 +68,27 @@ import 'package:trace_stone/features/search/presentation/search_page.dart';
 import 'package:trace_stone/features/shaping_stone/presentation/shaping_stone_page.dart';
 
 void main() {
+  testWidgets('publishes errors reported during build after the frame',
+      (tester) async {
+    AppErrorReporter.clear();
+    addTearDown(AppErrorReporter.clear);
+    await tester.pumpWidget(MaterialApp(
+      home: AppErrorOverlay(
+        child: Builder(builder: (context) {
+          AppErrorReporter.report(
+            StateError('analysis result render failed'),
+            StackTrace.current,
+            source: 'test',
+          );
+          return const SizedBox.shrink();
+        }),
+      ),
+    ));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('analysis result render failed'), findsOneWidget);
+  });
+
   testWidgets('shows a copyable diagnostic for uncaught errors',
       (tester) async {
     AppErrorReporter.clear();
@@ -673,12 +695,20 @@ void main() {
 
     SharedPreferences.setMockInitialValues({});
     await const DiaryRepository().saveEntry(entry);
-    await const InsightRepository().saveInsight(insight);
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
+    await tester.pumpAndSettle();
+    expect(find.text('给我的建议'), findsNothing);
+
+    await const InsightRepository().saveInsight(insight);
+    AiAnalysisQueueBus.bump();
     await tester.pumpAndSettle();
     expect(find.text('给我的建议'), findsOneWidget);
     expect(find.textContaining('明天晚饭后散步 10 分钟'), findsOneWidget);
     expect(find.text('开发者分析结构'), findsNothing);
+    await tester.ensureVisible(find.text('有帮助'));
+    await tester.tap(find.text('有帮助'));
+    await tester.pump();
+    expect(find.text('已记录反馈'), findsOneWidget);
 
     SharedPreferences.setMockInitialValues({
       'settings.developerMode': true,
@@ -1110,7 +1140,7 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
 
     expect(find.text('138****8000'), findsOneWidget);
-    expect(find.text('账号信息与会员状态'), findsOneWidget);
+    expect(find.text('账号信息与会员状态'), findsNothing);
   });
 
   testWidgets('account page shows saved account details', (tester) async {

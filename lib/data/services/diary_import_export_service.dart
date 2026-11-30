@@ -17,6 +17,7 @@ enum DiaryImportFormat {
 }
 
 enum DiaryImportMode {
+  ai,
   text,
   json,
   csv,
@@ -172,27 +173,55 @@ class DiaryImportExportService {
     return DiaryImportPreview(drafts: drafts);
   }
 
-  DiaryImportPreview previewJson(String source) {
-    final decoded = jsonDecode(source);
-    final records = _jsonRecords(decoded);
+  DiaryImportPreview previewJson(
+    String source, {
+    bool lines = false,
+    String recordsPath = '',
+    String dateField = '',
+    String titleField = '',
+    String contentField = '',
+  }) {
+    final Object? decoded = lines
+        ? const LineSplitter()
+            .convert(source)
+            .where((line) => line.trim().isNotEmpty)
+            .map(jsonDecode)
+            .toList()
+        : jsonDecode(source);
+    final root =
+        recordsPath.isEmpty ? decoded : _jsonPath(decoded, recordsPath);
+    final records = _jsonRecords(root);
     final drafts = <DiaryImportDraft>[];
     for (final record in records) {
-      final date = _parseFlexibleDate(_firstString(record, const [
-        'date',
-        'creationDate',
-        'createdAt',
-        'created',
-        'timestamp',
-      ]));
+      final date = _parseFlexibleDate(_firstString(
+          record,
+          dateField.isNotEmpty
+              ? [dateField]
+              : const [
+                  'date',
+                  'creationDate',
+                  'createdAt',
+                  'created',
+                  'timestamp',
+                ]));
       if (date == null) continue;
-      final title = _firstString(record, const ['title', 'subject']) ?? '';
-      final body = _firstString(record, const [
-            'content',
-            'text',
-            'body',
-            'note',
-            'journalText',
-          ]) ??
+      final title = _firstString(
+              record,
+              titleField.isNotEmpty
+                  ? [titleField]
+                  : const ['title', 'subject']) ??
+          '';
+      final body = _firstString(
+              record,
+              contentField.isNotEmpty
+                  ? [contentField]
+                  : const [
+                      'content',
+                      'text',
+                      'body',
+                      'note',
+                      'journalText',
+                    ]) ??
           '';
       if (body.trim().isEmpty && title.trim().isEmpty) continue;
       drafts.add(_draft(date: date, title: title, body: body));
@@ -203,12 +232,21 @@ class DiaryImportExportService {
     return DiaryImportPreview(drafts: drafts);
   }
 
-  DiaryCsvImportData inspectCsv(String source) {
-    final rows = _parseCsv(source);
+  DiaryCsvImportData inspectCsv(
+    String source, {
+    String delimiter = ',',
+    bool hasHeader = true,
+  }) {
+    if (!const {',', '\t', ';', '|'}.contains(delimiter)) {
+      throw const DiaryImportException('不支持该表格分隔符');
+    }
+    final rows = _parseCsv(source, delimiter);
     if (rows.isEmpty) {
       throw const DiaryImportException('CSV 文件为空');
     }
-    final headers = rows.first;
+    final headers = hasHeader
+        ? rows.first
+        : List.generate(rows.first.length, (index) => '${index + 1}');
     if (headers.isEmpty) {
       throw const DiaryImportException('CSV 缺少表头');
     }
@@ -232,7 +270,7 @@ class DiaryImportExportService {
     );
     return DiaryCsvImportData(
       headers: headers,
-      rows: rows.skip(1).toList(growable: false),
+      rows: rows.skip(hasHeader ? 1 : 0).toList(growable: false),
       mapping: mapping,
     );
   }
@@ -391,9 +429,18 @@ class DiaryImportExportService {
   Map<String, dynamic> _mapJson(Map value) =>
       value.map((key, value) => MapEntry('$key', value));
 
+  Object? _jsonPath(Object? value, String path) {
+    for (final part in path.split('.')) {
+      if (value is! Map) return null;
+      value = value[part];
+    }
+    return value;
+  }
+
   String? _firstString(Map<String, dynamic> value, List<String> keys) {
     for (final key in keys) {
-      final candidate = value[key];
+      final candidate =
+          value.containsKey(key) ? value[key] : _jsonPath(value, key);
       if (candidate is String && candidate.trim().isNotEmpty) {
         return candidate.trim();
       }
@@ -436,7 +483,7 @@ class DiaryImportExportService {
     );
   }
 
-  List<List<String>> _parseCsv(String source) {
+  List<List<String>> _parseCsv(String source, String delimiter) {
     final rows = <List<String>>[];
     final row = <String>[];
     final cell = StringBuffer();
@@ -451,7 +498,7 @@ class DiaryImportExportService {
         } else {
           quoted = !quoted;
         }
-      } else if (character == ',' && !quoted) {
+      } else if (character == delimiter && !quoted) {
         row.add(cell.toString());
         cell.clear();
       } else if (character == '\n' && !quoted) {
@@ -507,6 +554,17 @@ class DiaryImportDraft {
   final String content;
 
   String get dateLabel => DiaryEntry.dateKey(date);
+
+  String get previewHeading => title.isEmpty ? dateLabel : '$dateLabel $title';
+
+  String get previewBody {
+    final heading = '# $title';
+    if (title.isEmpty) return content;
+    if (content == heading) return '';
+    return content.startsWith('$heading\n')
+        ? content.substring(heading.length).trimLeft()
+        : content;
+  }
 }
 
 class DiaryImportResult {

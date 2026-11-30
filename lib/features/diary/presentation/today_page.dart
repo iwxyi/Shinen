@@ -1,12 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
-import '../../../core/theme/app_theme.dart';
 import 'diary_edit_page.dart';
+import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_analysis_status.dart';
@@ -56,6 +57,9 @@ class _TodayPageState extends State<TodayPage> {
   bool _isContinuingQueue = false;
   bool _isEnqueueingSummaries = false;
   String? _queueActionDebug;
+  Timer? _queueRefreshTimer;
+  String? _analysisEntryId;
+  Future<_AnalysisData>? _analysisFuture;
 
   @override
   void initState() {
@@ -67,6 +71,7 @@ class _TodayPageState extends State<TodayPage> {
 
   @override
   void dispose() {
+    _queueRefreshTimer?.cancel();
     DiaryChangeBus.version.removeListener(_refreshEntries);
     AiAnalysisQueueBus.version.removeListener(_refreshQueue);
     super.dispose();
@@ -75,6 +80,8 @@ class _TodayPageState extends State<TodayPage> {
   void _refreshEntries() {
     if (!mounted) return;
     setState(() {
+      _analysisFuture = null;
+      _developerModeFuture = _loadDeveloperMode();
       _entriesFuture = repository.getEntriesForDate(DateTime.now());
       _pendingSummaryFuture = _loadPendingSummaryData();
       _todayProgressFuture = _loadTodayProgressData();
@@ -83,8 +90,20 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   void _refreshQueue() {
+    if (kIsWeb) {
+      _queueRefreshTimer ??= Timer(const Duration(milliseconds: 100), () {
+        _queueRefreshTimer = null;
+        _reloadQueue();
+      });
+      return;
+    }
+    _reloadQueue();
+  }
+
+  void _reloadQueue() {
     if (!mounted) return;
     setState(() {
+      _analysisFuture = null;
       _queueSnapshotFuture = queueRepository.snapshot();
       _pendingSummaryFuture = _loadPendingSummaryData();
       _developerModeFuture = _loadDeveloperMode();
@@ -136,6 +155,7 @@ class _TodayPageState extends State<TodayPage> {
     }
     if (!mounted) return;
     setState(() {
+      _analysisFuture = null;
       _entriesFuture = repository.getEntriesForDate(DateTime.now());
       _queueSnapshotFuture = queueRepository.snapshot();
       _pendingSummaryFuture = _loadPendingSummaryData();
@@ -278,10 +298,19 @@ class _TodayPageState extends State<TodayPage> {
     }
 
     final actions = <_PeriodSummaryAction>[];
+    String? activityLabel;
+    final paused = await queueRepository.isPaused();
     void collect(_PeriodScope scope) {
       final summary = summaries[scope.id];
       final status = statuses[scope.id];
       final job = jobs[scope.id];
+      if (job?.type == scope.jobType) {
+        if (job?.state == AiAnalysisJobState.running) {
+          activityLabel = '正在总结';
+        } else if (job?.canRun == true) {
+          activityLabel ??= paused ? '总结已暂停' : '等待总结';
+        }
+      }
       final hasActiveJob = job != null &&
           job.state != AiAnalysisJobState.completed &&
           job.type == scope.jobType;
@@ -320,7 +349,7 @@ class _TodayPageState extends State<TodayPage> {
     for (final scope in years.values) {
       collect(scope);
     }
-    return _PendingSummaryData(actions);
+    return _PendingSummaryData(actions, activityLabel: activityLabel);
   }
 
   Future<_TodayProgressData> _loadTodayProgressData() async {
@@ -402,7 +431,9 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   Future<void> _summarizeNow(_PendingSummaryData data) async {
-    if (_isEnqueueingSummaries || !data.hasWork) return;
+    if (_isEnqueueingSummaries || !data.hasWork || data.activityLabel != null) {
+      return;
+    }
     setState(() {
       _isEnqueueingSummaries = true;
     });
@@ -430,6 +461,12 @@ class _TodayPageState extends State<TodayPage> {
         );
       }
       await queueRepository.setPaused(false);
+      if (mounted) {
+        final updated = await _loadPendingSummaryData();
+        if (mounted) {
+          setState(() => _pendingSummaryFuture = Future.value(updated));
+        }
+      }
       unawaited(_runQueuedAnalysis());
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -536,19 +573,26 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   Widget _buildAnalysisCard(DiaryEntry entry, {bool resultOnly = false}) {
+    if (_analysisEntryId != entry.id) {
+      _analysisEntryId = entry.id;
+      _analysisFuture = null;
+    }
     return FutureBuilder<_AnalysisData>(
-      future: _loadAnalysisData(entry),
+      key: ValueKey(entry.id),
+      future: _analysisFuture ??= _loadAnalysisData(entry),
       builder: (context, snapshot) {
         if (resultOnly) {
           final insight = snapshot.data?.insight;
           return insight == null ||
                   snapshot.data?.status?.state == DiaryAnalysisState.analyzing
               ? const SizedBox.shrink()
-              : _AnalysisResultCard(insight: insight);
+              : _AnalysisResultCard(
+                  insight: insight, developerModeFuture: _developerModeFuture);
         }
         return _TodayAnalysisCard(
           entry: entry,
           data: snapshot.data,
+          developerModeFuture: _developerModeFuture,
         );
       },
     );
@@ -671,11 +715,12 @@ class _AnalysisData {
 }
 
 class _PendingSummaryData {
-  const _PendingSummaryData(this.actions);
+  const _PendingSummaryData(this.actions, {this.activityLabel});
 
-  const _PendingSummaryData.empty() : actions = const [];
+  const _PendingSummaryData.empty() : actions = const [], activityLabel = null;
 
   final List<_PeriodSummaryAction> actions;
+  final String? activityLabel;
 
   bool get hasWork => actions.isNotEmpty;
 
@@ -786,14 +831,14 @@ class _PendingSummaryCard extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           FilledButton.tonal(
-            onPressed: isWorking ? null : onPressed,
+            onPressed: isWorking || data.activityLabel != null ? null : onPressed,
             child: isWorking
                 ? const SizedBox(
                     width: 16,
                     height: 16,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : Text(data.actionLabel),
+                : Text(data.activityLabel ?? data.actionLabel),
           ),
         ],
       ),
@@ -1310,7 +1355,10 @@ class _AiQueueCard extends StatelessWidget {
                     : Text(primaryActionLabel),
               ),
               if (hasFailed)
-                TextButton(onPressed: onRetry, child: const Text('重试')),
+                TextButton(
+                  onPressed: isContinuing ? null : onRetry,
+                  child: const Text('重试'),
+                ),
             ],
           ),
           if (metrics.isNotEmpty) ...[
@@ -1494,6 +1542,8 @@ class _HomeQueueDebug extends StatelessWidget {
     return [
       if ((actionDebug ?? '').isNotEmpty) 'action: $actionDebug',
       'queue: paused=${snapshot.isPaused} jobs=${snapshot.jobs.length} runnable=${snapshot.runnableCount} waiting=${snapshot.waitingCount} blocked=${snapshot.dependencyReasons.length} failed=${snapshot.failedCount}',
+      for (final type in AiAnalysisJobType.values)
+        'type: ${type.name} ${snapshot.jobs.where((job) => job.type == type).length}',
       if (job != null)
         'job: ${job.id} type=${job.type.name} state=${job.state.name} stage=${job.currentStage.name} canRun=${job.canRun} retry=${job.retryCount}',
       if ((job?.lastError ?? '').isNotEmpty) 'error: ${job!.lastError}',
@@ -1524,10 +1574,12 @@ class _TodayAnalysisCard extends StatelessWidget {
   const _TodayAnalysisCard({
     required this.entry,
     required this.data,
+    required this.developerModeFuture,
   });
 
   final DiaryEntry entry;
   final _AnalysisData? data;
+  final Future<bool> developerModeFuture;
 
   @override
   Widget build(BuildContext context) {
@@ -1544,7 +1596,10 @@ class _TodayAnalysisCard extends StatelessWidget {
       return _AnalysisErrorCard(message: status?.message ?? '分析失败');
     }
     if (insight == null) return const _AnalysisEmptyCard();
-    return _AnalysisResultCard(insight: insight);
+    return _AnalysisResultCard(
+      insight: insight,
+      developerModeFuture: developerModeFuture,
+    );
   }
 }
 
@@ -1649,9 +1704,13 @@ class _AnalysisLoadingCardState extends State<_AnalysisLoadingCard>
 }
 
 class _AnalysisResultCard extends StatelessWidget {
-  const _AnalysisResultCard({required this.insight});
+  const _AnalysisResultCard({
+    required this.insight,
+    required this.developerModeFuture,
+  });
 
   final DiaryInsight insight;
+  final Future<bool> developerModeFuture;
 
   @override
   Widget build(BuildContext context) {
@@ -1693,8 +1752,7 @@ class _AnalysisResultCard extends StatelessWidget {
               ),
           ],
           FutureBuilder<bool>(
-            future:
-                const DeveloperSettingsRepository().isDeveloperModeEnabled(),
+            future: developerModeFuture,
             builder: (context, snapshot) {
               if (snapshot.data != true) return const SizedBox.shrink();
               return _DeveloperInsightPanel(insight: insight);
@@ -1727,6 +1785,7 @@ class _DeveloperInsightPanel extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(top: 12),
       child: ExpansionTile(
+        key: PageStorageKey('developer-insight-${insight.entryId}'),
         tilePadding: EdgeInsets.zero,
         childrenPadding: const EdgeInsets.only(bottom: 8),
         title: const Text('开发者分析结构'),

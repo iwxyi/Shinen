@@ -233,6 +233,28 @@ class DiaryRepository {
     DiaryChangeBus.bump();
   }
 
+  Future<void> clearAllDiaries() async {
+    final prefs = await SharedPreferences.getInstance();
+    final ids = <String>{
+      ...await _activeEntryIds(prefs),
+      ...await _trashIds(prefs),
+      for (final key in prefs.getKeys())
+        if (key.startsWith(_recoveryPrefix))
+          key.substring(_recoveryPrefix.length),
+    };
+    for (final id in ids) {
+      await const DiaryMediaRepository().deleteForEntry(id);
+      await _deleteAiArtifactsForEntry(id);
+      await const PeriodSummaryRepository().deleteForEntry(id);
+      await prefs.remove('$_entryPrefix$id');
+      await prefs.remove('$_trashPrefix$id');
+      await prefs.remove('$_recoveryPrefix$id');
+    }
+    await prefs.remove(_indexKey);
+    await prefs.remove(_trashIndexKey);
+    DiaryChangeBus.bump();
+  }
+
   Future<void> permanentlyDeleteFromTrash(String id) async {
     final prefs = await SharedPreferences.getInstance();
     await _removeTrashItem(prefs, id);

@@ -5,9 +5,108 @@ import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
+import '../../../data/services/local_data_cleanup.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
+
+  Future<void> _confirmCleanup(BuildContext context) async {
+    final selection = <LocalDataKind>{};
+    final selected = await showDialog<Set<LocalDataKind>>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('清空数据'),
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final kind in LocalDataKind.values)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    kind.label,
+                    style: kind == LocalDataKind.diaries
+                        ? TextStyle(color: Theme.of(context).colorScheme.error)
+                        : null,
+                  ),
+                  value: selection.contains(kind),
+                  onChanged: (checked) => update(() {
+                    if (checked == true) {
+                      selection.add(kind);
+                    } else {
+                      selection.remove(kind);
+                    }
+                  }),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消')),
+            FilledButton(
+              onPressed: selection.isEmpty
+                  ? null
+                  : () => Navigator.pop(context, Set.of(selection)),
+              child: const Text('下一步'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!context.mounted || selected == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('确认永久删除？'),
+        scrollable: true,
+        content: Text([
+          '以下本机数据将被清空，操作无法撤销。',
+          for (final kind in LocalDataKind.values)
+            if (selected.contains(kind)) '• ${kind.label}',
+        ].join('\n')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context), child: const Text('取消')),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+              foregroundColor: Theme.of(context).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (!context.mounted || confirmed != true) return;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final progress = DialogRoute<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: AlertDialog(content: Text('正在清空数据…')),
+      ),
+    );
+    navigator.push(progress);
+    var message = '已清空选中的本机数据';
+    try {
+      await clearLocalData(selected);
+      if (selected.contains(LocalDataKind.settings)) {
+        await themeController.reload();
+      }
+    } catch (_) {
+      message = '未能完成清空，请检查后台任务后重试。';
+    } finally {
+      if (progress.isActive) navigator.removeRoute(progress);
+    }
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -76,6 +175,13 @@ class SettingsPage extends StatelessWidget {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.of(context)
                       .pushNamed(AppRoutes.diaryImportExport),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.delete_sweep_outlined),
+                  title: const Text('清空数据'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => _confirmCleanup(context),
                 ),
               ],
             ),
@@ -245,27 +351,18 @@ class _ThemeModeSection extends StatelessWidget {
   }
 }
 
-class _PaletteSection extends StatefulWidget {
+class _PaletteSection extends StatelessWidget {
   const _PaletteSection();
-
-  @override
-  State<_PaletteSection> createState() => _PaletteSectionState();
-}
-
-class _PaletteSectionState extends State<_PaletteSection> {
-  static const _defaultVisibleCount = 3;
-
-  bool _showAll = false;
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: themeController,
       builder: (context, _) {
-        final palettes = _showAll
-            ? AppTheme.palettes
-            : AppTheme.palettes.take(_defaultVisibleCount);
-        final hiddenCount = AppTheme.palettes.length - _defaultVisibleCount;
+        final palettes = <ThemePalette>[
+          themeController.palette,
+          ...AppTheme.palettes.where((p) => p.name != themeController.palette.name),
+        ].take(3);
 
         return Card(
           child: Padding(
@@ -277,30 +374,75 @@ class _PaletteSectionState extends State<_PaletteSection> {
                     style:
                         TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 12),
-                _ThemePreview(palette: themeController.palette),
-                const SizedBox(height: 14),
                 for (final palette in palettes)
                   _PaletteTile(
                     palette: palette,
                     selected: palette.name == themeController.palette.name,
                   ),
-                if (hiddenCount > 0) ...[
-                  const SizedBox(height: 4),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      onPressed: () => setState(() => _showAll = !_showAll),
-                      icon: Icon(
-                          _showAll ? Icons.expand_less : Icons.expand_more),
-                      label: Text(_showAll ? '收起更多主题' : '展开更多主题'),
-                    ),
+                const Divider(),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.palette_outlined),
+                  title: const Text('主题设置'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(builder: (_) => const _ThemeSettingsPage()),
                   ),
-                ],
+                ),
               ],
             ),
           ),
         );
       },
+    );
+  }
+}
+
+class _ThemeSettingsPage extends StatelessWidget {
+  const _ThemeSettingsPage();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('主题设置')),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 720),
+            child: AnimatedBuilder(
+              animation: themeController,
+              builder: (context, _) => LayoutBuilder(
+                builder: (context, constraints) => Column(
+                  children: [
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: constraints.maxHeight * 0.48),
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                        child: _ThemePreview(palette: themeController.palette),
+                      ),
+                    ),
+                    const Divider(),
+                    Expanded(
+                      child: ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                        itemCount: AppTheme.palettes.length,
+                        separatorBuilder: (_, __) => const Divider(),
+                        itemBuilder: (context, index) {
+                          final palette = AppTheme.palettes[index];
+                          return _PaletteTile(
+                            palette: palette,
+                            selected: palette.name == themeController.palette.name,
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

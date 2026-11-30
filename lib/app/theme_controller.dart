@@ -18,13 +18,13 @@ class ThemeController extends ChangeNotifier {
   bool get isLoaded => _loaded;
 
   ThemeController() {
-    unawaited(_load());
+    unawaited(reload());
   }
 
   ThemeData get lightTheme => AppTheme.themeFrom(_palette);
   ThemeData get darkTheme => AppTheme.themeFrom(_palette, dark: true);
 
-  Future<void> _load() async {
+  Future<void> reload() async {
     final prefs = await SharedPreferences.getInstance();
     final paletteName = prefs.getString(_paletteKey);
     final modeName = prefs.getString(_themeModeKey);
