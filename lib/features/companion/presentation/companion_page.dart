@@ -1,5 +1,10 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_theme.dart';
@@ -7,6 +12,7 @@ import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/companion_answer.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/companion_answer_service.dart';
+import '../../../data/services/ai_client_service.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 
 class CompanionPage extends StatefulWidget {
@@ -38,6 +44,151 @@ class _CompanionPageState extends State<CompanionPage> {
   bool _isSending = false;
   bool _isUserScrolling = false;
   bool _autoScrollCancelledByUser = false;
+  static const _historyPrefix = 'companion.history.';
+  String? _chatId;
+  String _title = '';
+
+  Future<void> _saveChat() async {
+    final id = _chatId;
+    if (id == null) return;
+    final value = jsonEncode({
+      'title': _title,
+      'updated': DateTime.now().millisecondsSinceEpoch,
+      'messages': [
+        for (final message in _messages.skip(1))
+          if (!message.isPending && !message.isStreaming) message.toJson(),
+      ],
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!await prefs.setString('$_historyPrefix$id', value)) {
+        throw StateError('无法保存会话');
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('聊天记录保存失败')),
+        );
+      }
+    }
+  }
+
+  Future<void> _generateTitle(String id, String question) async {
+    try {
+      final raw = await const AiClientService().completeJson(
+        systemPrompt: '根据用户提问生成不超过 20 字的聊天标题。只返回 JSON，字段为 title。',
+        userPrompt: question,
+        maxTokens: 100,
+      );
+      final data = jsonDecode(raw);
+      final title = data is Map ? data['title'] : null;
+      if (title is! String || title.trim().isEmpty) return;
+      final prefs = await SharedPreferences.getInstance();
+      final key = '$_historyPrefix$id';
+      final stored = prefs.getString(key);
+      if (stored == null) return;
+      final chat = jsonDecode(stored) as Map<String, dynamic>;
+      final name = String.fromCharCodes(title.trim().runes.take(30));
+      chat['title'] = name;
+      if (_chatId == id) _title = name;
+      await prefs.setString(key, jsonEncode(chat));
+    } catch (_) {
+      // The first question remains the title.
+    }
+  }
+
+  void _openChat(String? id, String title, List<_ChatMessage> messages) {
+    setState(() {
+      _chatId = id;
+      _title = title;
+      _controller.clear();
+      _messages.removeRange(1, _messages.length);
+      _messageKeys.removeRange(1, _messageKeys.length);
+      for (final message in messages) {
+        _addMessage(message);
+      }
+      _isUserScrolling = false;
+      _autoScrollCancelledByUser = false;
+    });
+    _scrollWithUserAnchor(userIndex: _messages.length - 1, force: true);
+  }
+
+  Future<void> _showHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted || _isSending) return;
+    final chats = <({
+      String key,
+      String title,
+      int updated,
+      List<_ChatMessage> messages
+    })>[];
+    for (final key
+        in prefs.getKeys().where((key) => key.startsWith(_historyPrefix))) {
+      try {
+        final data = jsonDecode(prefs.getString(key)!) as Map<String, dynamic>;
+        chats.add((
+          key: key,
+          title: data['title'] as String,
+          updated: data['updated'] as int,
+          messages: (data['messages'] as List)
+              .cast<Map<String, dynamic>>()
+              .map(_ChatMessage.fromJson)
+              .toList(),
+        ));
+      } catch (_) {
+        continue;
+      }
+    }
+    chats.sort((a, b) => b.updated.compareTo(a.updated));
+    await showDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (dialogContext, update) => AlertDialog(
+          title: const Text('聊天历史'),
+          content: SizedBox(
+            width: 360,
+            height: chats.isEmpty ? 48 : 280,
+            child: chats.isEmpty
+                ? const Center(child: Text('暂无聊天记录'))
+                : ListView.builder(
+                    itemCount: chats.length,
+                    itemBuilder: (context, index) {
+                      final chat = chats[index];
+                      return ListTile(
+                        title: Text(chat.title,
+                            maxLines: 2, overflow: TextOverflow.ellipsis),
+                        onTap: () {
+                          Navigator.of(dialogContext).pop();
+                          _openChat(chat.key.substring(_historyPrefix.length),
+                              chat.title, chat.messages);
+                        },
+                        trailing: IconButton(
+                          tooltip: '删除会话',
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () async {
+                            if (!await prefs.remove(chat.key)) return;
+                            if (mounted &&
+                                _chatId ==
+                                    chat.key.substring(_historyPrefix.length)) {
+                              _openChat(null, '', const []);
+                            }
+                            if (dialogContext.mounted)
+                              update(() => chats.remove(chat));
+                          },
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('关闭')),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -63,6 +214,11 @@ class _CompanionPageState extends State<CompanionPage> {
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (text.isEmpty || _isSending) return;
+    final isNew = _chatId == null;
+    if (isNew) {
+      _chatId = const Uuid().v4();
+      _title = text;
+    }
     late final int userIndex;
     setState(() {
       _autoScrollCancelledByUser = false;
@@ -79,6 +235,8 @@ class _CompanionPageState extends State<CompanionPage> {
     _scrollWithUserAnchor(userIndex: userIndex, force: true);
     final progressIndex = _messages.length - 1;
     final researchSteps = <CompanionResearchStep>[];
+    await _saveChat();
+    if (!mounted) return;
     try {
       final answer = await _service.answer(
         text,
@@ -110,8 +268,14 @@ class _CompanionPageState extends State<CompanionPage> {
           isError: true,
           researchSteps: List.unmodifiable(researchSteps),
         );
-        _isSending = false;
       });
+    }
+    await _saveChat();
+    if (!mounted) return;
+    setState(() => _isSending = false);
+    if (isNew && widget.answerService == null) {
+      final id = _chatId;
+      if (id != null) unawaited(_generateTitle(id, text));
     }
     _scrollWithUserAnchor(userIndex: userIndex);
   }
@@ -156,7 +320,6 @@ class _CompanionPageState extends State<CompanionPage> {
         usedFallback: answer.usedFallback,
         researchSteps: answer.researchSteps,
       );
-      _isSending = false;
     });
   }
 
@@ -295,7 +458,24 @@ class _CompanionPageState extends State<CompanionPage> {
 
   Widget _buildConversation(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(titleSpacing: 20, title: const Text('树洞')),
+      appBar: AppBar(
+        titleSpacing: 20,
+        title: const Text('树洞'),
+        actions: [
+          IconButton(
+            tooltip: '新建会话',
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            onPressed: _isSending ? null : () => _openChat(null, '', const []),
+            icon: const Icon(Icons.edit_outlined),
+          ),
+          IconButton(
+            tooltip: '聊天历史',
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            onPressed: _isSending ? null : _showHistory,
+            icon: const Icon(Icons.history),
+          ),
+        ],
+      ),
       body: Column(
         children: [
           Expanded(
@@ -342,6 +522,47 @@ class _CompanionPageState extends State<CompanionPage> {
 }
 
 class _ChatMessage {
+  Map<String, dynamic> toJson() => {
+        'text': text,
+        'user': isUser,
+        'followUp': followUp,
+        'fallback': usedFallback,
+        'error': isError,
+        'steps': researchSteps.map((step) => step.toJson()).toList(),
+        'sources': [
+          for (final source in sources)
+            {
+              'title': source.title,
+              'reason': source.reason,
+              'score': source.score,
+              'type': source.sourceType,
+              'id': source.sourceId,
+            },
+        ],
+      };
+
+  factory _ChatMessage.fromJson(Map<String, dynamic> data) => _ChatMessage(
+        text: data['text'] as String,
+        isUser: data['user'] == true,
+        followUp: data['followUp'] as String,
+        usedFallback: data['fallback'] == true,
+        isError: data['error'] == true,
+        researchSteps: (data['steps'] as List)
+            .cast<Map<String, dynamic>>()
+            .map(CompanionResearchStep.fromJson)
+            .toList(),
+        sources: [
+          for (final source
+              in (data['sources'] as List).cast<Map<String, dynamic>>())
+            CompanionAnswerSource(
+              title: source['title'] as String,
+              reason: source['reason'] as String,
+              score: source['score'] as int,
+              sourceType: source['type'] as String?,
+              sourceId: source['id'] as String?,
+            ),
+        ],
+      );
   const _ChatMessage({
     required this.text,
     required this.isUser,
