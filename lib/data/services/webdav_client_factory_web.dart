@@ -126,7 +126,7 @@ class WebHttpDavClient implements WebDavClient, WebDavConditionalClient {
       throw WebDavWebException('WebDAV 请求超时：$method ${_normalizePath(path)}');
     } on http.ClientException catch (error) {
       throw WebDavWebException(
-        'WebDAV 网络请求失败：$error。Web 端还需要服务端允许跨域访问。',
+        'WebDAV 网络请求失败（$method ${_normalizePath(path)}）：$error。Web 端需允许对应方法和请求头跨域访问。',
       );
     }
   }

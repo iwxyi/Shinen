@@ -12,6 +12,9 @@ class WebDavAutoSync {
   static final status = ValueNotifier('');
   static Timer? _timer;
   static bool _running = false;
+  static bool _pending = false;
+  static DateTime? _lastAttempt;
+  static const _minimumInterval = Duration(minutes: 1);
 
   static Future<void> initialize() async {
     enabled.value =
@@ -30,12 +33,24 @@ class WebDavAutoSync {
     }
   }
 
-  static void cancel() => _timer?.cancel();
+  static void cancel() {
+    _timer?.cancel();
+    _pending = false;
+  }
 
   static void schedule() {
-    if (!enabled.value || _running) return;
-    cancel();
-    _timer = Timer(const Duration(seconds: 3), _run);
+    if (!enabled.value) return;
+    if (_running) {
+      _pending = true;
+      return;
+    }
+    _timer?.cancel();
+    const debounce = Duration(seconds: 15);
+    final lastAttempt = _lastAttempt;
+    final remaining = lastAttempt == null
+        ? Duration.zero
+        : _minimumInterval - DateTime.now().difference(lastAttempt);
+    _timer = Timer(remaining > debounce ? remaining : debounce, _run);
   }
 
   static Future<void> _run() async {
@@ -44,14 +59,19 @@ class WebDavAutoSync {
     try {
       if (!(await const WebDavConfigRepository().loadConfig()).isConfigured)
         return;
+      _lastAttempt = DateTime.now();
       status.value = '正在自动同步';
       final conflicts = await const WebDavSyncService().synchronize();
       status.value =
           conflicts.isEmpty ? '自动同步完成' : '有 ${conflicts.length} 篇待解决，点击立即同步';
-    } on Exception catch (error) {
+    } on Object catch (error) {
       status.value = '自动同步暂停：$error';
     } finally {
       _running = false;
+      if (_pending) {
+        _pending = false;
+        schedule();
+      }
     }
   }
 }

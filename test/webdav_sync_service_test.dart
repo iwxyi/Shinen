@@ -98,9 +98,10 @@ void main() {
       oldPassword: 'old-password',
       newPassword: 'new-password',
     );
-    expect((await repository.loadConfig()).normalizedRoot, root);
+    expect((await repository.loadConfig()).normalizedRoot, config.normalizedRoot);
     expect(remote.files[manifest], original);
-    expect((await service.previewRestore()).scannedCount, 0);
+    expect(await WebDavEncryptedClient(remote, 'new-password')
+        .read('$root/manifest.json'), isNotEmpty);
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('encrypted WebDAV files reject wrong passwords and accept legacy files',

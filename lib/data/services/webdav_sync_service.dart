@@ -23,6 +23,7 @@ import 'webdav_diary_merge.dart';
 
 class WebDavSyncService {
   static bool _syncing = false;
+  static bool get isSyncing => _syncing;
 
   Future<List<WebDavDiaryConflict<DiaryEntry>>> synchronize({
     Map<String, WebDavConflictChoice> choices = const {},
@@ -228,8 +229,6 @@ class WebDavSyncService {
       throw const WebDavSyncException('原备份已更新，请重新迁移');
     }
     await copyVerified(manifestPath, _jsonBytes(manifest));
-    await _configRepository.saveConfig(config.copyWith(remoteRoot: newRoot));
-    sessionPassword = newPassword;
     return newRoot;
   }
 
@@ -874,6 +873,32 @@ class WebDavSyncService {
     }
   }
 
+  Future<List<String>> inspectBackup() async {
+    final root = await _configRepository.loadConfig();
+    _requireConfigured(root);
+    final client = _backupClient(root);
+    client.setTimeouts(const Duration(seconds: 30));
+    final config = await _resolveSnapshot(client, root);
+    final files = await _entryFilesForRestore(client, config);
+    final rows = <String>['日记 · ${files.length} 篇'];
+    final bytes = await client.read(_manifestPath(config));
+    if (bytes.isEmpty) return rows;
+    final manifest = jsonDecode(utf8.decode(bytes));
+    if (manifest is! Map) return rows;
+    if (manifest['mediaCount'] is int) {
+      rows.add('附件 · ${manifest['mediaCount']} 个');
+    }
+    if (manifest['dataItemCount'] is int) {
+      rows.add('附加数据 · ${manifest['dataItemCount']} 项');
+    }
+    for (final item in (manifest['entries'] as List? ?? []).take(100)) {
+      if (item is Map && item['id'] is String) {
+        rows.add('${item['date'] ?? '日记'} · ${item['id']}');
+      }
+    }
+    return rows;
+  }
+
   Future<int> _previewRecoverablePreferences(
     WebDavClient client,
     WebDavConfig config,
@@ -913,6 +938,7 @@ class WebDavSyncService {
       'ai.entrySummaries.',
       'ai.entrySummaryRevisions.',
       'ai.entrySegments.',
+      'ai.embeddings.',
       'ai.periodSummaries.',
       'ai.periodSummaryStatuses.',
       'ai.profilePreferences.',

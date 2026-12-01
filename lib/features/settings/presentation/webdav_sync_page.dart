@@ -115,6 +115,12 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   }
 
   Future<void> _syncDiaries() async {
+    if (WebDavSyncService.isSyncing) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('同步正在进行，请查看当前同步状态')),
+      );
+      return;
+    }
     await _run('同步', () async {
       await _repository.saveConfig(_currentConfig());
       WebDavSyncService.sessionPassword = _syncPasswordController.text;
@@ -169,7 +175,6 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('用新密码重传备份？'),
-        content: const Text('新备份校验通过后，本机将使用新目录。原备份仍可用旧密码读取。'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(context),
@@ -184,9 +189,44 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
     await _run('重传备份', () async {
       final path = await _service.migrateBackupPassword(config,
           oldPassword: oldPassword, newPassword: newPassword);
-      await _load();
-      return '新备份已验证，远端目录 $path';
+      if (mounted) _syncPasswordController.text = oldPassword;
+      return '新备份已验证：$path';
     });
+  }
+
+  void _inspectBackup() {
+    final request = _service.inspectBackup();
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('云端数据'),
+        content: SizedBox(
+          width: 420,
+          height: 300,
+          child: FutureBuilder<List<String>>(
+            future: request,
+            builder: (context, snapshot) {
+              if (snapshot.hasError)
+                return Center(child: Text('${snapshot.error}'));
+              final rows = snapshot.data;
+              if (rows == null)
+                return const Center(child: CircularProgressIndicator());
+              return ListView.builder(
+                itemCount: rows.length,
+                itemBuilder: (context, index) => ListTile(
+                  dense: true,
+                  title: Text(rows[index]),
+                ),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context), child: const Text('关闭')),
+        ],
+      ),
+    );
   }
 
   void _setProgress(WebDavSyncProgress progress) {
@@ -238,25 +278,6 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          ValueListenableBuilder<bool>(
-            valueListenable: WebDavAutoSync.enabled,
-            builder: (context, enabled, _) => SwitchListTile(
-              title: const Text('自动同步'),
-              value: enabled,
-              onChanged: _working || !_config.isConfigured
-                  ? null
-                  : WebDavAutoSync.setEnabled,
-            ),
-          ),
-          ValueListenableBuilder<String>(
-            valueListenable: WebDavAutoSync.status,
-            builder: (context, status, _) => ListTile(
-              title: const Text('立即同步'),
-              subtitle: status.isEmpty ? null : Text(status),
-              trailing: const Icon(Icons.sync),
-              onTap: _working ? null : _syncDiaries,
-            ),
-          ),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -294,6 +315,85 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
                   ),
                   const SizedBox(height: 12),
                   TextField(
+                    controller: _remoteRootController,
+                    enabled: !_working,
+                    decoration: const InputDecoration(
+                      labelText: '远端目录',
+                      hintText: '/Shinen',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  SizedBox(
+                    width: double.infinity,
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      runAlignment: WrapAlignment.end,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            FilledButton(
+                                onPressed: _working ? null : _save,
+                                child: const Text('保存')),
+                            OutlinedButton(
+                                onPressed: _working ? null : _testConnection,
+                                child: const Text('测试')),
+                          ],
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: WebDavAutoSync.enabled,
+                          builder: (context, enabled, _) => Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Text('自动同步'),
+                              const SizedBox(width: 4),
+                              Semantics(
+                                label: '自动同步',
+                                child: Switch(
+                                  value: enabled,
+                                  onChanged: _working || !_config.isConfigured
+                                      ? null
+                                      : WebDavAutoSync.setEnabled,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            child: ValueListenableBuilder<String>(
+              valueListenable: WebDavAutoSync.status,
+              builder: (context, status, _) => ListTile(
+                leading: const Icon(Icons.sync),
+                title: const Text('立即同步'),
+                subtitle: status.isEmpty ? null : Text(status),
+                onTap: _working ? null : _syncDiaries,
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('备份加密', style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  const Text('填写密码后加密上传，留空则使用明文。'),
+                  const SizedBox(height: 12),
+                  TextField(
                     controller: _syncPasswordController,
                     enabled: !_working,
                     obscureText: true,
@@ -306,32 +406,6 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
                   TextButton(
                     onPressed: _working ? null : _changeBackupPassword,
                     child: const Text('用新密码重传备份'),
-                  ),
-                  TextField(
-                    controller: _remoteRootController,
-                    enabled: !_working,
-                    decoration: const InputDecoration(
-                      labelText: '远端目录',
-                      hintText: '/Shinen',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: _working ? null : _save,
-                        icon: const Icon(Icons.save_outlined),
-                        label: const Text('保存'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _working ? null : _testConnection,
-                        icon: const Icon(Icons.cloud_done_outlined),
-                        label: const Text('测试'),
-                      ),
-                    ],
                   ),
                 ],
               ),
@@ -349,8 +423,21 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
                     style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 8),
-                  _InfoRow(
-                      label: '上次备份', value: _timeLabel(_config.lastBackupAt)),
+                  Row(
+                    children: [
+                      Expanded(
+                          child: _InfoRow(
+                        label: '上次备份',
+                        value: _timeLabel(_config.lastBackupAt),
+                      )),
+                      TextButton(
+                        onPressed: _working || !_config.isConfigured
+                            ? null
+                            : _inspectBackup,
+                        child: const Text('检查'),
+                      ),
+                    ],
+                  ),
                   _InfoRow(
                       label: '上次恢复', value: _timeLabel(_config.lastRestoreAt)),
                   if (_status.isNotEmpty) ...[
