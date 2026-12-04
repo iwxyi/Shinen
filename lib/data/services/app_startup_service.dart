@@ -29,6 +29,7 @@ class AppStartupService {
   }
 
   void runAfterAppStart() {
+    unawaited(const DiaryRepository().initializeDateIndex());
     unawaited(resumeAiQueue());
   }
 

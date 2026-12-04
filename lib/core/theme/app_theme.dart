@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kIsWeb, TargetPlatform;
 import 'package:flutter/material.dart';
 
 class AppTheme {
@@ -268,13 +269,28 @@ class AppTheme {
       onSurface: text,
       onSurfaceVariant: muted,
     );
+    final listTileShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(switch (palette.shapeScale) {
+        ShinenShapeScale.small => 8.0,
+        ShinenShapeScale.medium => 10.0,
+        ShinenShapeScale.large => 14.0,
+      }),
+    );
 
     return ThemeData(
       useMaterial3: true,
+      pageTransitionsTheme: kIsWeb
+          ? PageTransitionsTheme(builders: {
+              for (final platform in TargetPlatform.values)
+                platform: const _WebPageTransitionsBuilder(),
+            })
+          : const PageTransitionsTheme(),
+      fontFamilyFallback: kIsWeb ? const ['ShinenUICJK'] : null,
       brightness: dark ? Brightness.dark : Brightness.light,
       colorScheme: scheme,
       scaffoldBackgroundColor: background,
       textTheme: Typography.material2021().black.apply(
+            fontFamilyFallback: kIsWeb ? const ['ShinenUICJK'] : null,
             bodyColor: text,
             displayColor: text,
           ),
@@ -291,6 +307,12 @@ class AppTheme {
         ),
       ),
       cardTheme: card,
+      listTileTheme: ListTileThemeData(shape: listTileShape),
+      expansionTileTheme: ExpansionTileThemeData(
+        shape: listTileShape,
+        collapsedShape: listTileShape,
+        clipBehavior: Clip.antiAlias,
+      ),
       inputDecorationTheme: input,
       navigationBarTheme: nav,
       filledButtonTheme: FilledButtonThemeData(
@@ -393,6 +415,7 @@ class AppTheme {
           : surface.withValues(alpha: alpha),
       elevation: elevation,
       margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
       shadowColor: dark ? Colors.black.withValues(alpha: 0.22) : null,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(radius),
@@ -779,4 +802,21 @@ extension ShinenThemeDataExtension on ThemeData {
   TraceStoneColors get shinenColors =>
       extension<TraceStoneColors>() ??
       AppTheme.themeFrom(AppTheme.decadePaper).extension<TraceStoneColors>()!;
+}
+
+// Web navigation should not rasterize snapshots of two full pages for a zoom.
+class _WebPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _WebPageTransitionsBuilder();
+  @override
+  Duration get transitionDuration => Duration.zero;
+  @override
+  Duration get reverseTransitionDuration => Duration.zero;
+  @override
+  Widget buildTransitions<T>(
+          PageRoute<T> route,
+          BuildContext context,
+          Animation<double> animation,
+          Animation<double> secondaryAnimation,
+          Widget child) =>
+      child;
 }

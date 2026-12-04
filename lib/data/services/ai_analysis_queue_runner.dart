@@ -262,8 +262,12 @@ class AiAnalysisQueueRunner {
     for (var index = 0; maxJobs == null || index < maxJobs; index++) {
       // Give the browser a chance to paint and handle input between jobs.
       if (kIsWeb) await Future<void>.delayed(Duration.zero);
-      await _queueRepository.enqueueMissingPeriodDependencies();
-      final job = await _queueRepository.nextRunnableJob();
+      var candidate = await _queueRepository.nextRunnableJob();
+      if (candidate == null &&
+          await _queueRepository.enqueueMissingPeriodDependencies() > 0) {
+        candidate = await _queueRepository.nextRunnableJob();
+      }
+      final job = candidate;
       if (job == null) break;
       try {
         await _runJob(job).timeout(
@@ -813,12 +817,14 @@ class AiAnalysisQueueRunner {
 
   Future<void> _runPeriodSummaryJob(AiAnalysisJob job) async {
     final now = DateTime.now();
-    final entries = await _diaryRepository.listEntries();
     final period = _periodFromJob(job);
     if (period == null) {
       await _failJob(job, '周期任务目标无效：${job.targetId}');
       throw StateError('周期任务目标无效：${job.targetId}');
     }
+    final entries = job.type == AiAnalysisJobType.yearSummary
+        ? await _diaryRepository.listEntriesForYear(period.year)
+        : await _diaryRepository.listEntriesForMonth(period);
     await _savePeriodStage(
       job,
       state: AiAnalysisJobState.running,

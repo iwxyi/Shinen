@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -27,7 +27,11 @@ import '../../../data/services/location_weather_service.dart';
 import '../../ai_insight/presentation/ai_feedback_bar.dart';
 
 class TodayPage extends StatefulWidget {
-  const TodayPage({super.key, this.onDiarySaved});
+  const TodayPage(
+      {super.key, this.onDiarySaved, this.active = true, this.activity});
+
+  final bool active;
+  final ValueListenable<bool>? activity;
 
   final ValueChanged<DiaryEntry>? onDiarySaved;
 
@@ -36,14 +40,35 @@ class TodayPage extends StatefulWidget {
 }
 
 class _TodayPageState extends State<TodayPage> {
+  bool _routeCurrent = true;
+  bool _entriesDirty = false;
+  bool _queueDirty = false;
+
+  bool get _visible =>
+      (widget.activity?.value ?? widget.active) && _routeCurrent;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    _flushRefresh();
+  }
+
+  void _flushRefresh() {
+    if (!_visible) return;
+    if (_entriesDirty) _refreshEntries();
+    if (_queueDirty) _refreshQueue();
+  }
+
   final repository = const DiaryRepository();
   final insightRepository = const InsightRepository();
   final queueRepository = const AiAnalysisQueueRepository();
   final periodSummaryRepository = const PeriodSummaryRepository();
   final queueRunner = const AiAnalysisQueueRunner();
   final locationWeatherService = const LocationWeatherService();
-  late Future<List<DiaryEntry>> _entriesFuture =
-      repository.getEntriesForDate(DateTime.now());
+  late Future<Map<String, String>> _allDatesFuture =
+      repository.listEntryDates();
+  late Future<List<DiaryEntry>> _entriesFuture = _loadTodayEntries();
   late Future<AiAnalysisQueueSnapshot> _queueSnapshotFuture =
       queueRepository.snapshot();
   late Future<_PendingSummaryData> _pendingSummaryFuture =
@@ -58,12 +83,14 @@ class _TodayPageState extends State<TodayPage> {
   bool _isEnqueueingSummaries = false;
   String? _queueActionDebug;
   Timer? _queueRefreshTimer;
+  String? _summaryQueueState;
   String? _analysisEntryId;
   Future<_AnalysisData>? _analysisFuture;
 
   @override
   void initState() {
     super.initState();
+    widget.activity?.addListener(_flushRefresh);
     DiaryChangeBus.version.addListener(_refreshEntries);
     AiAnalysisQueueBus.version.addListener(_refreshQueue);
     unawaited(_runQueuedAnalysis());
@@ -71,6 +98,7 @@ class _TodayPageState extends State<TodayPage> {
 
   @override
   void dispose() {
+    widget.activity?.removeListener(_flushRefresh);
     _queueRefreshTimer?.cancel();
     DiaryChangeBus.version.removeListener(_refreshEntries);
     AiAnalysisQueueBus.version.removeListener(_refreshQueue);
@@ -78,16 +106,26 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   void _refreshEntries() {
+    if (!_visible) {
+      _entriesDirty = true;
+      return;
+    }
+    _entriesDirty = false;
     if (!mounted) return;
     setState(() {
       _analysisFuture = null;
       _developerModeFuture = _loadDeveloperMode();
-      _entriesFuture = repository.getEntriesForDate(DateTime.now());
+      _allDatesFuture = repository.listEntryDates();
+      _summaryQueueState = null;
+      _entriesFuture = _loadTodayEntries();
       _pendingSummaryFuture = _loadPendingSummaryData();
       _todayProgressFuture = _loadTodayProgressData();
       _todayEchoFuture = _loadTodayEchoes();
     });
   }
+
+  Future<List<DiaryEntry>> _loadTodayEntries() =>
+      repository.getEntriesForDate(DateTime.now());
 
   void _refreshQueue() {
     if (kIsWeb) {
@@ -102,11 +140,43 @@ class _TodayPageState extends State<TodayPage> {
 
   void _reloadQueue() {
     if (!mounted) return;
+    if (!_visible) {
+      _queueDirty = true;
+      return;
+    }
+    _queueDirty = false;
+    final snapshot = queueRepository.snapshot(liveDisplay: true);
     setState(() {
+      _queueSnapshotFuture = snapshot;
       _analysisFuture = null;
-      _queueSnapshotFuture = queueRepository.snapshot();
-      _pendingSummaryFuture = _loadPendingSummaryData();
-      _developerModeFuture = _loadDeveloperMode();
+    });
+    unawaited(_refreshSummaryForQueue(snapshot));
+  }
+
+  Future<void> _refreshSummaryForQueue(
+    Future<AiAnalysisQueueSnapshot> request,
+  ) async {
+    final AiAnalysisQueueSnapshot snapshot;
+    try {
+      snapshot = await request;
+    } catch (_) {
+      return; // The queue card renders the snapshot error.
+    }
+    if (!mounted || !identical(request, _queueSnapshotFuture)) return;
+    if (!_visible) {
+      _queueDirty = true;
+      return;
+    }
+    final states = [
+      for (final job in snapshot.jobs)
+        '${job.id}:${job.type.name}:${job.state.name}:${job.canRun}',
+    ]..sort();
+    final state = '${snapshot.isPaused}|${states.join('|')}';
+    if (state == _summaryQueueState) return;
+    setState(() {
+      _summaryQueueState = state;
+      _analysisFuture = null;
+      _pendingSummaryFuture = _loadPendingSummaryData(snapshot: request);
     });
   }
 
@@ -115,21 +185,18 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   Future<void> _openEditor([String? entryId]) async {
-    final entries = entryId == null ? const <DiaryEntry>[] : await _entriesFuture;
+    final entries =
+        entryId == null ? const <DiaryEntry>[] : await _entriesFuture;
+    final preferences = entryId == null ? await _todayProgressFuture : null;
     if (!mounted) return;
     final result = await Navigator.of(context).pushNamed(
       AppRoutes.diaryEditPath(entryId),
       arguments: entryId == null
-          ? null
-          : DiaryReadingSequence(entryId, entries.map((entry) => entry.id).toList()),
+          ? preferences?.focusNewDiaryTitle
+          : DiaryReadingSequence(
+              entryId, entries.map((entry) => entry.id).toList()),
     );
     if (!mounted) return;
-    setState(() {
-      _entriesFuture = repository.getEntriesForDate(DateTime.now());
-      _pendingSummaryFuture = _loadPendingSummaryData();
-      _todayProgressFuture = _loadTodayProgressData();
-      _todayEchoFuture = _loadTodayEchoes();
-    });
     if (result is DiaryEntry) {
       widget.onDiarySaved?.call(result);
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -154,14 +221,7 @@ class _TodayPageState extends State<TodayPage> {
       );
     }
     if (!mounted) return;
-    setState(() {
-      _analysisFuture = null;
-      _entriesFuture = repository.getEntriesForDate(DateTime.now());
-      _queueSnapshotFuture = queueRepository.snapshot();
-      _pendingSummaryFuture = _loadPendingSummaryData();
-      _todayProgressFuture = _loadTodayProgressData();
-      _todayEchoFuture = _loadTodayEchoes();
-    });
+    _refreshQueue();
   }
 
   Future<void> _retryQueue() async {
@@ -261,10 +321,10 @@ class _TodayPageState extends State<TodayPage> {
     return _AnalysisData(status: status, insight: insight);
   }
 
-  Future<_PendingSummaryData> _loadPendingSummaryData() async {
-    final entries = (await repository.listEntries())
-        .where((entry) => entry.content.trim().isNotEmpty)
-        .toList(growable: false);
+  Future<_PendingSummaryData> _loadPendingSummaryData({
+    Future<AiAnalysisQueueSnapshot>? snapshot,
+  }) async {
+    final entries = await _allDatesFuture;
     if (entries.isEmpty) return const _PendingSummaryData.empty();
 
     final summaries = {
@@ -275,31 +335,33 @@ class _TodayPageState extends State<TodayPage> {
       for (final status in await periodSummaryRepository.listStatuses())
         status.id: status,
     };
+    final queue = await snapshot;
     final jobs = {
-      for (final job in await queueRepository.listJobs()) job.id: job,
+      for (final job in queue?.jobs ?? await queueRepository.listJobs())
+        job.id: job,
     };
     final months = <String, _PeriodScope>{};
     final years = <String, _PeriodScope>{};
-    for (final entry in entries) {
-      final monthId = PeriodSummaryRepository.monthId(entry.date);
+    for (final item in entries.entries) {
+      final date = DateTime.parse(item.value);
+      final monthId = PeriodSummaryRepository.monthId(date);
       months
           .putIfAbsent(
             monthId,
-            () =>
-                _PeriodScope.month(DateTime(entry.date.year, entry.date.month)),
+            () => _PeriodScope.month(DateTime(date.year, date.month)),
           )
           .entryIds
-          .add(entry.id);
-      final yearId = PeriodSummaryRepository.yearId(entry.date.year);
+          .add(item.key);
+      final yearId = PeriodSummaryRepository.yearId(date.year);
       years
-          .putIfAbsent(yearId, () => _PeriodScope.year(entry.date.year))
+          .putIfAbsent(yearId, () => _PeriodScope.year(date.year))
           .entryIds
-          .add(entry.id);
+          .add(item.key);
     }
 
     final actions = <_PeriodSummaryAction>[];
     String? activityLabel;
-    final paused = await queueRepository.isPaused();
+    final paused = queue?.isPaused ?? await queueRepository.isPaused();
     void collect(_PeriodScope scope) {
       final summary = summaries[scope.id];
       final status = statuses[scope.id];
@@ -354,25 +416,27 @@ class _TodayPageState extends State<TodayPage> {
 
   Future<_TodayProgressData> _loadTodayProgressData() async {
     final now = DateTime.now();
-    final entries = await repository.listEntries();
+    final dates = await _allDatesFuture;
+    final entries = dates.values.map(DateTime.parse).toList();
     final monthEntries = entries
-        .where((entry) =>
-            entry.date.year == now.year && entry.date.month == now.month)
-        .toList(growable: false);
-    final yearEntries = entries
-        .where((entry) => entry.date.year == now.year)
-        .toList(growable: false);
+        .where((date) => date.year == now.year && date.month == now.month)
+        .toList();
+    final yearEntries = entries.where((date) => date.year == now.year).toList();
+    final newest = dates.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final latestEntry =
+        newest.isEmpty ? null : await repository.getEntryById(newest.first.key);
     final monthStart = DateTime(now.year, now.month);
     final yearStart = DateTime(now.year);
     return _TodayProgressData(
+      focusNewDiaryTitle: latestEntry?.title?.trim().isNotEmpty ?? false,
       now: now,
       monthEntryCount: monthEntries.length,
-      monthRecordedDays:
-          monthEntries.map((entry) => entry.dayKey).toSet().length,
+      monthRecordedDays: monthEntries.map(DiaryEntry.dateKey).toSet().length,
       monthDiaryMarkers: _recordedDayMarkers(
           monthEntries, monthStart, DateTime(now.year, now.month + 1, 0).day),
       yearEntryCount: yearEntries.length,
-      yearRecordedDays: yearEntries.map((entry) => entry.dayKey).toSet().length,
+      yearRecordedDays: yearEntries.map(DiaryEntry.dateKey).toSet().length,
       yearDiaryMarkers: _recordedDayMarkers(
         yearEntries,
         yearStart,
@@ -382,12 +446,12 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   List<double> _recordedDayMarkers(
-    Iterable<DiaryEntry> entries,
+    Iterable<DateTime> entries,
     DateTime periodStart,
     int totalDays,
   ) {
     final offsets = entries
-        .map((entry) => entry.date.difference(periodStart).inDays)
+        .map((date) => date.difference(periodStart).inDays)
         .where((offset) => offset >= 0 && offset < totalDays)
         .toSet()
         .toList()
@@ -400,11 +464,25 @@ class _TodayPageState extends State<TodayPage> {
   Future<List<_TodayEchoItem>> _loadTodayEchoes() async {
     final now = DateTime.now();
     final todayKey = DiaryEntry.dateKey(now);
-    final entries = (await repository.listEntries())
-        .where((entry) => entry.dayKey != todayKey)
-        .where((entry) =>
-            entry.date.isBefore(DateTime(now.year, now.month, now.day)))
-        .toList(growable: false);
+    final dates = await _allDatesFuture;
+    final candidates = dates.entries.where((item) {
+      final date = DateTime.parse(item.value);
+      return item.value != todayKey &&
+          date.year < now.year &&
+          _monthDayOffset(date, now).abs() <= 3;
+    }).toList()
+      ..sort((a, b) {
+        final first = DateTime.parse(a.value);
+        final second = DateTime.parse(b.value);
+        final offset = _monthDayOffset(first, now)
+            .abs()
+            .compareTo(_monthDayOffset(second, now).abs());
+        return offset == 0 ? second.compareTo(first) : offset;
+      });
+    final entries = (await Future.wait(candidates
+            .take(2)
+            .map((item) => repository.getEntryById(item.key))))
+        .whereType<DiaryEntry>();
     final echoes = <_TodayEchoItem>[];
     for (final entry in entries) {
       final yearDistance = now.year - entry.date.year;
@@ -464,7 +542,9 @@ class _TodayPageState extends State<TodayPage> {
       if (mounted) {
         final updated = await _loadPendingSummaryData();
         if (mounted) {
-          setState(() => _pendingSummaryFuture = Future.value(updated));
+          setState(() {
+            _pendingSummaryFuture = Future.value(updated);
+          });
         }
       }
       unawaited(_runQueuedAnalysis());
@@ -502,16 +582,16 @@ class _TodayPageState extends State<TodayPage> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             FutureBuilder<bool>(
-            future: _developerModeFuture,
-            builder: (context, developerSnapshot) => _AiQueueCard(
-              snapshot: queue,
-              isContinuing: _isContinuingQueue,
-              developerMode: developerSnapshot.data ?? false,
-              actionDebug: _queueActionDebug,
-              onContinue: _continueQueue,
-              onRetry: _retryQueue,
-              onPauseChanged: _toggleQueuePaused,
-            ),
+              future: _developerModeFuture,
+              builder: (context, developerSnapshot) => _AiQueueCard(
+                snapshot: queue,
+                isContinuing: _isContinuingQueue,
+                developerMode: developerSnapshot.data ?? false,
+                actionDebug: _queueActionDebug,
+                onContinue: _continueQueue,
+                onRetry: _retryQueue,
+                onPauseChanged: _toggleQueuePaused,
+              ),
             ),
             const SizedBox(height: 16),
             if (entry != null) _buildAnalysisCard(entry, resultOnly: true),
@@ -601,6 +681,11 @@ class _TodayPageState extends State<TodayPage> {
   @override
   void didUpdateWidget(covariant TodayPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.activity != widget.activity) {
+      oldWidget.activity?.removeListener(_flushRefresh);
+      widget.activity?.addListener(_flushRefresh);
+    }
+    _flushRefresh();
     if (oldWidget.key != widget.key) {
       unawaited(_runQueuedAnalysis());
     }
@@ -717,7 +802,9 @@ class _AnalysisData {
 class _PendingSummaryData {
   const _PendingSummaryData(this.actions, {this.activityLabel});
 
-  const _PendingSummaryData.empty() : actions = const [], activityLabel = null;
+  const _PendingSummaryData.empty()
+      : actions = const [],
+        activityLabel = null;
 
   final List<_PeriodSummaryAction> actions;
   final String? activityLabel;
@@ -831,7 +918,8 @@ class _PendingSummaryCard extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           FilledButton.tonal(
-            onPressed: isWorking || data.activityLabel != null ? null : onPressed,
+            onPressed:
+                isWorking || data.activityLabel != null ? null : onPressed,
             child: isWorking
                 ? const SizedBox(
                     width: 16,
@@ -848,6 +936,7 @@ class _PendingSummaryCard extends StatelessWidget {
 
 class _TodayProgressData {
   const _TodayProgressData({
+    required this.focusNewDiaryTitle,
     required this.now,
     required this.monthEntryCount,
     required this.monthRecordedDays,
@@ -858,6 +947,7 @@ class _TodayProgressData {
   });
 
   final DateTime now;
+  final bool focusNewDiaryTitle;
   final int monthEntryCount;
   final int monthRecordedDays;
   final List<double> monthDiaryMarkers;
@@ -1222,7 +1312,7 @@ class _DiaryPreviewCard extends StatelessWidget {
           ],
           Text(
             entry.bodyPreview,
-            maxLines: AppConstants.diaryPreviewMaxLines,
+            maxLines: 5,
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodyMedium?.copyWith(
               color: title == null

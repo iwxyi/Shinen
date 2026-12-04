@@ -21,6 +21,8 @@ class AppLockGate extends StatefulWidget {
 }
 
 class AppLockGateState extends State<AppLockGate> {
+  final _overlayKey = GlobalKey<OverlayState>();
+  late final OverlayEntry _entry = OverlayEntry(builder: _buildOverlay);
   AppLockSettings _settings = AppLockSettings.disabled;
   bool _locked = false;
   bool _loading = true;
@@ -99,28 +101,35 @@ class AppLockGateState extends State<AppLockGate> {
 
   @override
   Widget build(BuildContext context) {
+    _entry.markNeedsBuild();
     return Overlay(
-      initialEntries: [
-        OverlayEntry(
-          builder: (context) {
-            return Stack(
-              fit: StackFit.expand,
-              children: [
-                widget.child,
-                if (!_loading && _locked)
-                  _AppLockOverlay(
-                    settings: _settings,
-                    error: _error,
-                    authenticating: _authenticating,
-                    onSystemAuth: _unlockWithSystemAuth,
-                    onSecret: _unlockWithSecret,
-                  ),
-              ],
-            );
-          },
-        ),
+      key: _overlayKey,
+      initialEntries: [_entry],
+    );
+  }
+
+  Widget _buildOverlay(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        widget.child,
+        if (!_loading && _locked)
+          _AppLockOverlay(
+            settings: _settings,
+            error: _error,
+            authenticating: _authenticating,
+            onSystemAuth: _unlockWithSystemAuth,
+            onSecret: _unlockWithSecret,
+          ),
       ],
     );
+  }
+
+  @override
+  void dispose() {
+    _entry.remove();
+    _entry.dispose();
+    super.dispose();
   }
 }
 

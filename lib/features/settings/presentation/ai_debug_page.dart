@@ -1289,7 +1289,7 @@ class _AiDataInventoryCardState extends State<_AiDataInventoryCard> {
   }
 
   Future<void> _clearExistingDiaryEntries() async {
-    final entries = await const DiaryRepository().listEntries();
+    final entries = await const DiaryRepository().listEntryDates();
     if (!mounted) return;
     if (entries.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1323,7 +1323,7 @@ class _AiDataInventoryCardState extends State<_AiDataInventoryCard> {
     });
     try {
       await const DiaryRepository().moveManyToTrash(
-        entries.map((entry) => entry.id),
+        entries.keys,
       );
       if (!mounted) return;
       _reload();

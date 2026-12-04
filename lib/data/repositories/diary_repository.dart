@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/ai_embedding.dart';
@@ -13,37 +14,65 @@ import 'ai_prompt_trace_repository.dart';
 import 'ai_retrieval_trace_repository.dart';
 import 'diary_change_bus.dart';
 import 'diary_media_repository.dart';
+import 'diary_storage.dart';
+import 'diary_storage_migration.dart';
 import 'entry_summary_repository.dart';
 import 'insight_repository.dart';
 import 'memory_repository.dart';
 import 'period_summary_repository.dart';
 import 'stone_task_repository.dart';
 import '../services/profile_projection_service.dart';
+import '../services/diary_background.dart';
 
 class DiaryRepository {
-  const DiaryRepository();
+  const DiaryRepository({DiaryStorage? storage}) : _injectedStorage = storage;
 
-  static const _indexKey = 'diary.entries.index';
-  static const _trashIndexKey = 'diary.trash.index';
+  final DiaryStorage? _injectedStorage;
+
   static const _entryPrefix = 'diary.entries.';
   static const _trashPrefix = 'diary.trash.';
   static const _recoveryPrefix = 'diary.recovery.';
   static const trashRetention = Duration(days: 90);
+  static Future<DiaryStorage>? _openingStorage;
+  static DiaryStorage? _testStorage;
 
-  Future<void> saveEntry(DiaryEntry entry) async {
+  @visibleForTesting
+  static void useStorageForTesting(DiaryStorage storage) {
+    _openingStorage = null;
+    _testStorage = storage;
+  }
+
+  Future<DiaryStorage> _storage() async {
+    if (_injectedStorage case final storage?) return storage;
+    final opening = _openingStorage ??= _openMigratedStorage();
+    try {
+      return await opening;
+    } on Object {
+      if (identical(_openingStorage, opening)) _openingStorage = null;
+      rethrow;
+    }
+  }
+
+  static Future<DiaryStorage> _openMigratedStorage() async {
+    final storage = _testStorage ?? await openDiaryStorage();
     final prefs = await SharedPreferences.getInstance();
-    final previousRaw = _safeGetString(prefs, '$_entryPrefix${entry.id}');
+    await migrateDiaryPreferences(prefs, storage);
+    await removeLegacyDiaryCopies(prefs, storage);
+    return storage;
+  }
+
+  Future<DiaryStorage> synchronizationStorage() => _storage();
+
+  Future<void> saveEntry(DiaryEntry entry, {bool notify = true}) async {
+    final prefs = await _storage();
+    final previousRaw = await prefs.read('$_entryPrefix${entry.id}');
     final previous = previousRaw == null
         ? null
         : DiaryEntry.fromJson(jsonDecode(previousRaw) as Map<String, dynamic>);
-    await prefs.setString(
-        '$_entryPrefix${entry.id}', jsonEncode(entry.toJson()));
-    final index = _safeGetStringList(prefs, _indexKey) ?? [];
-    if (!index.contains(entry.id)) {
-      index.add(entry.id);
-      await prefs.setStringList(_indexKey, index);
-    }
-    await prefs.remove('$_recoveryPrefix${entry.id}');
+    await prefs.write({
+      '$_entryPrefix${entry.id}': jsonEncode(entry.toJson()),
+      '$_recoveryPrefix${entry.id}': null,
+    });
     if (previous == null) {
       await _markPeriodSummaryChanged(entry);
     } else if (previous.date.year != entry.date.year ||
@@ -51,28 +80,27 @@ class DiaryRepository {
       await _markPeriodSummaryChanged(previous);
       await _markPeriodSummaryChanged(entry);
     }
-    DiaryChangeBus.bump();
+    if (notify) {
+      DiaryChangeBus.bump();
+    } else {
+      DiaryChangeBus.requestSync();
+    }
   }
 
   Future<void> saveImportedEntries(List<DiaryEntry> entries) async {
     if (entries.isEmpty) return;
-    final prefs = await SharedPreferences.getInstance();
-    final index = _safeGetStringList(prefs, _indexKey) ?? [];
-    final indexed = index.toSet();
+    final prefs = await _storage();
+    final changes = <String, String?>{};
     final periodChangedEntries = <DiaryEntry>[];
     for (final entry in entries) {
-      final previousRaw = _safeGetString(prefs, '$_entryPrefix${entry.id}');
+      final previousRaw = await prefs.read('$_entryPrefix${entry.id}');
       final previous = previousRaw == null
           ? null
           : DiaryEntry.fromJson(
               jsonDecode(previousRaw) as Map<String, dynamic>,
             );
-      await prefs.setString(
-        '$_entryPrefix${entry.id}',
-        jsonEncode(entry.toJson()),
-      );
-      if (indexed.add(entry.id)) index.add(entry.id);
-      await prefs.remove('$_recoveryPrefix${entry.id}');
+      changes['$_entryPrefix${entry.id}'] = jsonEncode(entry.toJson());
+      changes['$_recoveryPrefix${entry.id}'] = null;
       if (previous == null) {
         periodChangedEntries.add(entry);
       } else if (previous.date.year != entry.date.year ||
@@ -82,55 +110,51 @@ class DiaryRepository {
           ..add(entry);
       }
     }
-    await prefs.setStringList(_indexKey, index);
+    await prefs.write(changes);
     await _markPeriodSummariesChangedForEntries(periodChangedEntries);
     DiaryChangeBus.bump();
   }
 
   Future<DiaryEntry?> getEntryById(String id) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = _safeGetString(prefs, '$_entryPrefix$id');
+    final prefs = await _storage();
+    final raw = await prefs.read('$_entryPrefix$id');
     if (raw == null) return null;
     return DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
   }
 
   Future<List<DiaryEntry>> listEntries() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     final reconciledIndex = await _activeEntryIds(prefs);
-    final entries = <DiaryEntry>[];
-    for (final id in reconciledIndex) {
-      final raw = _safeGetString(prefs, '$_entryPrefix$id');
-      if (raw == null) continue;
-      entries.add(DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>));
+    final rawRecords = <String>[];
+    for (var offset = 0; offset < reconciledIndex.length; offset += 64) {
+      final page = reconciledIndex.skip(offset).take(64);
+      rawRecords.addAll(
+          (await prefs.readMany(page.map((id) => '$_entryPrefix$id'))).values);
+      await Future<void>.delayed(Duration.zero);
     }
-    entries.sort((a, b) {
-      final byDate = b.date.compareTo(a.date);
-      if (byDate != 0) return byDate;
-      return b.createdAt.compareTo(a.createdAt);
-    });
+    final decoded = await decodeDiaryRecords(rawRecords);
+    final entries = <DiaryEntry>[];
+    for (var offset = 0; offset < decoded.length; offset += 32) {
+      entries.addAll(decoded.skip(offset).take(32).map(DiaryEntry.fromJson));
+      await Future<void>.delayed(Duration.zero);
+    }
     return entries;
   }
 
   Stream<List<DiaryEntry>> scanEntries({int pageSize = 64}) async* {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     final ids = await _activeEntryIds(prefs);
     final effectivePageSize = pageSize <= 0 ? 64 : pageSize;
     for (var offset = 0; offset < ids.length; offset += effectivePageSize) {
       final nextOffset = offset + effectivePageSize;
       final end = nextOffset > ids.length ? ids.length : nextOffset;
       final entries = <DiaryEntry>[];
-      for (final id in ids.sublist(offset, end)) {
-        final raw = _safeGetString(prefs, '$_entryPrefix$id');
-        if (raw == null) continue;
-        entries
-            .add(DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>));
-      }
-      entries.sort((a, b) {
-        final byDate = b.date.compareTo(a.date);
-        if (byDate != 0) return byDate;
-        return b.createdAt.compareTo(a.createdAt);
-      });
+      final records = await prefs
+          .readMany(ids.sublist(offset, end).map((id) => '$_entryPrefix$id'));
+      final decoded = await decodeDiaryRecords(records.values.toList());
+      entries.addAll(decoded.map(DiaryEntry.fromJson));
       if (entries.isNotEmpty) yield entries;
+      await Future<void>.delayed(Duration.zero);
     }
   }
 
@@ -140,44 +164,122 @@ class DiaryRepository {
   }
 
   Future<List<DiaryEntry>> getEntriesForDate(DateTime date) async {
-    final dayKey = DiaryEntry.dateKey(date);
-    final entries = await listEntries();
-    return entries.where((entry) => entry.dayKey == dayKey).toList();
+    return _entriesInRange(date, DateTime(date.year, date.month, date.day + 1));
+  }
+
+  Future<String> exportInBackground(String format, String exportedAt) async {
+    final storage = await _storage();
+    final ids = await _activeEntryIds(storage);
+    final records = <String>[];
+    for (var offset = 0; offset < ids.length; offset += 128) {
+      records.addAll((await storage.readMany(
+              ids.skip(offset).take(128).map((id) => '$_entryPrefix$id')))
+          .values);
+      await Future<void>.delayed(Duration.zero);
+    }
+    return encodeDiaryExport(records, format, exportedAt);
+  }
+
+  Future<Map<String, String>> listEntryDates() async {
+    return (await _storage()).dates('0000-01-01', '9999-12-32');
+  }
+
+  Future<Map<String, String>> entryDatesForMonth(DateTime month) async {
+    return (await _storage()).dates(
+      DiaryEntry.dateKey(DateTime(month.year, month.month)),
+      DiaryEntry.dateKey(DateTime(month.year, month.month + 1)),
+    );
+  }
+
+  Future<List<DiaryEntry>> entriesBetween(DateTime start, DateTime end) =>
+      _entriesInRange(start, end);
+
+  Future<List<DiaryEntry>> recentEntries(
+      {int limit = 5, String? excludingId}) async {
+    final dates = (await listEntryDates())
+        .entries
+        .where((item) => item.key != excludingId)
+        .toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return getEntriesByIds(dates.take(limit).map((item) => item.key));
+  }
+
+  Future<List<DiaryEntry>> getEntriesByIds(Iterable<String> ids) async {
+    final records = await (await _storage())
+        .readMany(ids.toSet().map((id) => '$_entryPrefix$id'));
+    return records.values
+        .map((raw) =>
+            DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>))
+        .toList()
+      ..sort((a, b) {
+        final date = b.date.compareTo(a.date);
+        return date == 0 ? b.createdAt.compareTo(a.createdAt) : date;
+      });
+  }
+
+  Future<List<DiaryEntry>> listEntriesFromMonth(String month) async {
+    final start = DateTime.parse('$month-01');
+    return _entriesInRange(start, DateTime(9999, 12, 31));
   }
 
   Future<List<DiaryEntry>> listEntriesForYear(int year) async {
-    final entries = await listEntries();
-    return entries.where((entry) => entry.date.year == year).toList();
+    return _entriesInRange(DateTime(year), DateTime(year + 1));
+  }
+
+  Future<Map<String, int>> countEntriesByDayForYear(int year) async {
+    final dates = await (await _storage()).dates(
+      DiaryEntry.dateKey(DateTime(year)),
+      DiaryEntry.dateKey(DateTime(year + 1)),
+    );
+    final counts = <String, int>{};
+    for (final day in dates.values) {
+      counts.update(day, (count) => count + 1, ifAbsent: () => 1);
+    }
+    return counts;
   }
 
   Future<List<DiaryEntry>> listEntriesForMonth(DateTime date) async {
-    final entries = await listEntries();
+    return _entriesInRange(
+        DateTime(date.year, date.month), DateTime(date.year, date.month + 1));
+  }
+
+  Future<List<DiaryEntry>> _entriesInRange(DateTime start, DateTime end) async {
+    final first = DiaryEntry.dateKey(start);
+    final last = DiaryEntry.dateKey(end);
+    final ids = await (await _storage()).dates(first, last);
+    final records = await (await _storage())
+        .readMany(ids.keys.map((id) => '$_entryPrefix$id'));
+    final entries = records.values.map(
+        (raw) => DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>));
     return entries
         .where((entry) =>
-            entry.date.year == date.year && entry.date.month == date.month)
-        .toList();
+            entry.dayKey.compareTo(first) >= 0 &&
+            entry.dayKey.compareTo(last) < 0)
+        .toList()
+      ..sort((a, b) {
+        final byDate = b.date.compareTo(a.date);
+        return byDate == 0 ? b.createdAt.compareTo(a.createdAt) : byDate;
+      });
+  }
+
+  Future<void> initializeDateIndex() async {
+    await _storage();
   }
 
   Future<void> moveToTrash(String id) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = _safeGetString(prefs, '$_entryPrefix$id');
+    final prefs = await _storage();
+    final raw = await prefs.read('$_entryPrefix$id');
     if (raw == null) return;
     final deletedAt = DateTime.now();
     final trashPayload = {
       'entry': jsonDecode(raw),
       'deletedAt': deletedAt.toIso8601String(),
     };
-    await prefs.setString('$_trashPrefix$id', jsonEncode(trashPayload));
-    await prefs.remove('$_entryPrefix$id');
-    final index = _safeGetStringList(prefs, _indexKey) ?? [];
-    index.remove(id);
-    await prefs.setStringList(_indexKey, index);
-    final trashIndex = _safeGetStringList(prefs, _trashIndexKey) ?? [];
-    if (!trashIndex.contains(id)) {
-      trashIndex.add(id);
-      await prefs.setStringList(_trashIndexKey, trashIndex);
-    }
-    await prefs.remove('$_recoveryPrefix$id');
+    await prefs.write({
+      '$_trashPrefix$id': jsonEncode(trashPayload),
+      '$_entryPrefix$id': null,
+      '$_recoveryPrefix$id': null,
+    });
     final deletedEntry =
         DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
     await _markPeriodSummaryChanged(deletedEntry);
@@ -193,7 +295,7 @@ class DiaryRepository {
 
   Future<List<DiaryTrashItem>> listTrashEntries() async {
     await purgeExpiredTrash();
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     final ids = await _trashIds(prefs);
     final items = <DiaryTrashItem>[];
     for (final id in ids) {
@@ -209,17 +311,13 @@ class DiaryRepository {
   }
 
   Future<void> restoreFromTrash(String id) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     final item = await _trashItem(prefs, id);
     if (item == null) return;
-    await prefs.setString(
-        '$_entryPrefix${item.entry.id}', jsonEncode(item.entry.toJson()));
-    final index = _safeGetStringList(prefs, _indexKey) ?? [];
-    if (!index.contains(item.entry.id)) {
-      index.add(item.entry.id);
-      await prefs.setStringList(_indexKey, index);
-    }
-    await _removeTrashItem(prefs, id);
+    await prefs.write({
+      '$_entryPrefix${item.entry.id}': jsonEncode(item.entry.toJson()),
+      '$_trashPrefix$id': null,
+    });
     await _markPeriodSummaryChanged(item.entry);
     if (await _needsAiRebuild(item.entry)) {
       await const AiAnalysisQueueRepository().enqueueEntry(item.entry);
@@ -234,45 +332,45 @@ class DiaryRepository {
   }
 
   Future<void> clearAllDiaries({bool includeTrash = true}) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     final trashIds = (await _trashIds(prefs)).toSet();
     final ids = <String>{
       ...await _activeEntryIds(prefs),
       if (includeTrash) ...trashIds,
-      for (final key in prefs.getKeys())
-        if (key.startsWith(_recoveryPrefix))
-          key.substring(_recoveryPrefix.length),
+      for (final key
+          in await (await _storage()).keysWithPrefix(_recoveryPrefix))
+        key.substring(_recoveryPrefix.length),
     };
     if (!includeTrash) ids.removeAll(trashIds);
     for (final id in ids) {
       await const DiaryMediaRepository().deleteForEntry(id);
       await _deleteAiArtifactsForEntry(id);
       await const PeriodSummaryRepository().deleteForEntry(id);
-      await prefs.remove('$_entryPrefix$id');
-      await prefs.remove('$_trashPrefix$id');
-      await prefs.remove('$_recoveryPrefix$id');
+      await prefs.write({
+        '$_entryPrefix$id': null,
+        if (includeTrash) '$_trashPrefix$id': null,
+        '$_recoveryPrefix$id': null,
+      });
     }
-    await prefs.remove(_indexKey);
-    if (includeTrash) await prefs.remove(_trashIndexKey);
     DiaryChangeBus.bump();
   }
 
   Future<void> clearTrash() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     for (final id in await _trashIds(prefs)) {
       await permanentlyDeleteFromTrash(id);
     }
   }
 
   Future<void> permanentlyDeleteFromTrash(String id) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     await _removeTrashItem(prefs, id);
     await _deleteAiArtifactsForEntry(id);
     DiaryChangeBus.bump();
   }
 
   Future<void> purgeExpiredTrash() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _storage();
     final ids = await _trashIds(prefs);
     final now = DateTime.now();
     for (final id in ids) {
@@ -288,30 +386,96 @@ class DiaryRepository {
     }
   }
 
+  Future<List<DiaryEntry>> listRecoverySnapshots() async {
+    final storage = await _storage();
+    final entries = <DiaryEntry>[];
+    for (final key in await storage.keysWithPrefix(_recoveryPrefix)) {
+      final raw = await storage.read(key);
+      if (raw != null)
+        entries
+            .add(DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>));
+    }
+    return entries;
+  }
+
+  Future<Map<String, String>> exportAuxiliaryRecords() async {
+    final storage = await _storage();
+    final records = <String, String>{};
+    for (final prefix in [_trashPrefix, _recoveryPrefix]) {
+      for (final key in await storage.keysWithPrefix(prefix)) {
+        final raw = await storage.read(key);
+        if (raw != null) records[key] = raw;
+      }
+    }
+    return records;
+  }
+
+  Future<void> restoreAuxiliaryRecords(Map<String, String> records,
+      {bool replaceExisting = false}) async {
+    final storage = await _storage();
+    final changes = <String, String?>{};
+    for (final record in records.entries) {
+      final prefix =
+          record.key.startsWith(_trashPrefix) ? _trashPrefix : _recoveryPrefix;
+      if (!record.key.startsWith(prefix)) {
+        throw FormatException('Invalid diary backup key: ${record.key}');
+      }
+      final json = jsonDecode(record.value) as Map<String, dynamic>;
+      final entryJson = prefix == _trashPrefix && json['entry'] is Map
+          ? json['entry'] as Map<String, dynamic>
+          : json;
+      final id = record.key.substring(prefix.length);
+      final entry =
+          DiaryEntry.fromJson({...entryJson, 'id': entryJson['id'] ?? id});
+      if (entry.id != id) throw FormatException('Invalid diary backup ID: $id');
+      if (replaceExisting || await storage.read(record.key) == null) {
+        changes[record.key] = record.value;
+      }
+    }
+    if (replaceExisting) {
+      for (final key in (await exportAuxiliaryRecords()).keys) {
+        if (!records.containsKey(key)) changes[key] = null;
+      }
+    }
+    await storage.write(changes);
+    DiaryChangeBus.bump();
+  }
+
+  Future<Map<String, int>> recordCounts() async {
+    final storage = await _storage();
+    final active = await _activeEntryIds(storage);
+    final trash = await _trashIds(storage);
+    final drafts = await storage.keysWithPrefix(_recoveryPrefix);
+    return {
+      'diaries': {
+        ...active,
+        ...drafts.map((key) => key.substring(_recoveryPrefix.length))
+      }.difference(trash.toSet()).length,
+      'trash': trash.length,
+    };
+  }
+
   Future<void> saveRecoverySnapshot(DiaryEntry entry) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-        '$_recoveryPrefix${entry.id}', jsonEncode(entry.toJson()));
+    final storage = await _storage();
+    await storage
+        .write({'$_recoveryPrefix${entry.id}': jsonEncode(entry.toJson())});
   }
 
   Future<DiaryEntry?> getRecoverySnapshot(String id) async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = _safeGetString(prefs, '$_recoveryPrefix$id');
+    final raw = await (await _storage()).read('$_recoveryPrefix$id');
     if (raw == null) return null;
     return DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
   }
 
   Future<void> deleteRecoverySnapshot(String id) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('$_recoveryPrefix$id');
+    await (await _storage()).write({'$_recoveryPrefix$id': null});
   }
 
   Future<DiaryEntry?> recoverLatestSnapshot() async {
-    final prefs = await SharedPreferences.getInstance();
+    final storage = await _storage();
     final snapshots = <DiaryEntry>[];
-    for (final key in prefs.getKeys()) {
-      if (!key.startsWith(_recoveryPrefix)) continue;
-      final raw = _safeGetString(prefs, key);
+    for (final key in await storage.keysWithPrefix(_recoveryPrefix)) {
+      final raw = await storage.read(key);
       if (raw == null) continue;
       snapshots
           .add(DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>));
@@ -320,46 +484,21 @@ class DiaryRepository {
     return snapshots.firstOrNull;
   }
 
-  Future<List<String>> _trashIds(SharedPreferences prefs) async {
-    final indexed = _safeGetStringList(prefs, _trashIndexKey) ?? [];
-    final scanned = prefs
-        .getKeys()
-        .where((key) => key.startsWith(_trashPrefix) && key != _trashIndexKey)
-        .map((key) => key.substring(_trashPrefix.length));
-    final ids = <String>{...indexed, ...scanned}
-        .where((id) => id.isNotEmpty && id != 'index')
+  Future<List<String>> _trashIds(DiaryStorage storage) async {
+    return (await storage.keysWithPrefix(_trashPrefix))
+        .map((key) => key.substring(_trashPrefix.length))
         .toList();
-    await prefs.setStringList(_trashIndexKey, ids);
-    return ids;
   }
 
-  Future<List<String>> _activeEntryIds(SharedPreferences prefs) async {
-    final index = _safeGetStringList(prefs, _indexKey) ?? [];
-    final storedIds = prefs
-        .getKeys()
-        .where((key) =>
-            key.startsWith(_entryPrefix) && !key.startsWith(_recoveryPrefix))
-        .map((key) => key.substring(_entryPrefix.length));
-    final reconciledIndex = {...index, ...storedIds}.toList();
-    if (reconciledIndex.length != index.length) {
-      await prefs.setStringList(_indexKey, reconciledIndex);
-    }
-    return reconciledIndex;
+  Future<List<String>> _activeEntryIds(DiaryStorage storage) async {
+    return (await storage.keysWithPrefix(_entryPrefix))
+        .map((key) => key.substring(_entryPrefix.length))
+        .toList();
   }
 
-  Future<DiaryTrashItem?> _trashItem(SharedPreferences prefs, String id) async {
-    final key = '$_trashPrefix$id';
-    final value = _safeGetValue(prefs, key);
-    if (value == null) {
-      if (prefs.containsKey(key)) {
-        await _removeTrashItem(prefs, id);
-      }
-      return null;
-    }
-    if (value is! String) {
-      await _removeTrashItem(prefs, id);
-      return null;
-    }
+  Future<DiaryTrashItem?> _trashItem(DiaryStorage storage, String id) async {
+    final value = await storage.read('$_trashPrefix$id');
+    if (value == null) return null;
     try {
       final parsed = jsonDecode(value) as Map<String, dynamic>;
       final hasMetadata = parsed['entry'] is Map<String, dynamic>;
@@ -437,14 +576,16 @@ class DiaryRepository {
   }
 
   Future<void> _markPeriodSummaryChanged(DiaryEntry entry) async {
-    final entries = await listEntries();
-    final monthCount = entries
-        .where((item) =>
-            item.date.year == entry.date.year &&
-            item.date.month == entry.date.month)
-        .length;
-    final yearCount =
-        entries.where((item) => item.date.year == entry.date.year).length;
+    final counts = await countEntriesByDayForYear(entry.date.year);
+    final month = DiaryEntry.dateKey(
+      DateTime(entry.date.year, entry.date.month),
+    ).substring(0, 7);
+    var monthCount = 0;
+    var yearCount = 0;
+    for (final day in counts.entries) {
+      yearCount += day.value;
+      if (day.key.startsWith(month)) monthCount += day.value;
+    }
     await const PeriodSummaryRepository().markEntryChanged(
       entry: entry,
       currentMonthEntryCount: monthCount,
@@ -456,12 +597,13 @@ class DiaryRepository {
     List<DiaryEntry> changedEntries,
   ) async {
     if (changedEntries.isEmpty) return;
-    final entries = await listEntries();
+    final dates = await listEntryDates();
     final monthCounts = <String, int>{};
     final yearCounts = <String, int>{};
-    for (final entry in entries) {
-      final monthId = PeriodSummaryRepository.monthId(entry.date);
-      final yearId = PeriodSummaryRepository.yearId(entry.date.year);
+    for (final day in dates.values) {
+      final date = DateTime.parse(day);
+      final monthId = PeriodSummaryRepository.monthId(date);
+      final yearId = PeriodSummaryRepository.yearId(date.year);
       monthCounts[monthId] = (monthCounts[monthId] ?? 0) + 1;
       yearCounts[yearId] = (yearCounts[yearId] ?? 0) + 1;
     }
@@ -500,39 +642,8 @@ class DiaryRepository {
     );
   }
 
-  String? _safeGetString(SharedPreferences prefs, String key) {
-    try {
-      final value = _safeGetValue(prefs, key);
-      return value is String ? value : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  List<String>? _safeGetStringList(SharedPreferences prefs, String key) {
-    try {
-      final value = _safeGetValue(prefs, key);
-      if (value is List<String>) return List<String>.from(value);
-      if (value is List) return value.whereType<String>().toList();
-      return null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Object? _safeGetValue(SharedPreferences prefs, String key) {
-    try {
-      return prefs.get(key);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _removeTrashItem(SharedPreferences prefs, String id) async {
-    await prefs.remove('$_trashPrefix$id');
-    final trashIndex = _safeGetStringList(prefs, _trashIndexKey) ?? [];
-    trashIndex.remove(id);
-    await prefs.setStringList(_trashIndexKey, trashIndex);
+  Future<void> _removeTrashItem(DiaryStorage storage, String id) async {
+    await storage.write({'$_trashPrefix$id': null});
   }
 }
 

@@ -13,6 +13,7 @@ import '../repositories/memory_repository.dart';
 import '../repositories/stone_task_repository.dart';
 import '../utils/profile_display_formatter.dart';
 import 'embedding_service.dart';
+import 'diary_background.dart';
 import 'profile_projection_service.dart';
 
 class AiSearchService {
@@ -137,16 +138,21 @@ class AiSearchService {
     await for (final page in stream) {
       diagnostics.vectorPages++;
       diagnostics.vectorEmbeddingsScanned += page.length;
-      for (final embedding in page) {
-        if (embedding.modelId != queryEmbedding.modelId ||
-            embedding.modelVersion != queryEmbedding.modelVersion ||
-            embedding.dimensions != queryEmbedding.dimensions) {
-          continue;
-        }
-        final similarity = _embeddingService.cosineSimilarity(
-          queryEmbedding.vector,
-          embedding.vector,
-        );
+      final eligible = page
+          .where((embedding) =>
+              embedding.modelId == queryEmbedding.modelId &&
+              embedding.modelVersion == queryEmbedding.modelVersion &&
+              embedding.dimensions == queryEmbedding.dimensions)
+          .toList();
+      if (eligible.isEmpty) continue;
+      final similarities = await scoreVectorsInBackground(queryEmbedding.vector,
+          eligible.map((embedding) => embedding.vector).toList());
+      final isLocalEmbedding = _isLocalEmbedding(queryEmbedding);
+      for (var index = 0; index < eligible.length; index++) {
+        final embedding = eligible[index];
+        final similarity = similarities[index];
+        // Reject candidates before reading their diary bodies or summaries.
+        if (similarity < (isLocalEmbedding ? 0.22 : 0.18)) continue;
         final source = await _sourceForEmbedding(
           embedding,
           memories: memories,
@@ -154,10 +160,11 @@ class AiSearchService {
           stoneSources: stoneSources,
         );
         if (source == null) continue;
-        final sourceTokens = _tokens(source.text);
+        final tokenized =
+            await tokenizeInBackground([source.text, _searchableText(source)]);
+        final sourceTokens = tokenized[0].toSet();
         final keywordScore = _keywordScore(queryTokens, sourceTokens);
         final structuredScore = _structuredScore(queryTokens, source);
-        final isLocalEmbedding = _isLocalEmbedding(queryEmbedding);
         final minSimilarity = isLocalEmbedding
             ? (keywordScore > 0 || structuredScore > 0 ? 0.22 : 0.34)
             : 0.18;
@@ -190,8 +197,7 @@ class AiSearchService {
             if (recencyBonus > 0) '近期记录校准 +$recencyBonus',
             ..._memoryLifecycleReasons(source),
           ],
-          matchedTokens:
-              _matchedTokens(queryTokens, _tokens(_searchableText(source))),
+          matchedTokens: _matchedTokens(queryTokens, tokenized[1].toSet()),
           rerankSignals: _signals(
             semantic: similarity,
             keyword: keywordScore,
@@ -233,7 +239,7 @@ class AiSearchService {
             summary.emotion,
             ...summary.importantQuotes,
           ].join(' ');
-          final match = _matchText(
+          final match = await _matchText(
             queryTokens: queryTokens,
             sourceType: 'entry_summary',
             sourceId: entry.id,
@@ -249,7 +255,7 @@ class AiSearchService {
           );
           if (match != null) matches.add(match);
         } else {
-          final match = _matchText(
+          final match = await _matchText(
             queryTokens: queryTokens,
             sourceType: 'entry',
             sourceId: entry.id,
@@ -265,7 +271,7 @@ class AiSearchService {
 
         final segments = await _summaryRepository.listSegments(entry.id);
         for (final segment in segments) {
-          final match = _matchText(
+          final match = await _matchText(
             queryTokens: queryTokens,
             sourceType: 'segment',
             sourceId: segment.id,
@@ -731,7 +737,7 @@ class AiSearchService {
     );
   }
 
-  AiSearchMatch? _matchText({
+  Future<AiSearchMatch?> _matchText({
     required Set<String> queryTokens,
     required String sourceType,
     required String sourceId,
@@ -744,7 +750,7 @@ class AiSearchService {
     List<String> people = const [],
     String emotion = '',
     required String text,
-  }) {
+  }) async {
     final source = _SearchSource(
       sourceType: sourceType,
       sourceId: sourceId,
@@ -758,14 +764,18 @@ class AiSearchService {
       emotion: emotion,
       text: text,
     );
-    return _matchSource(queryTokens: queryTokens, source: source);
+    final tokens =
+        (await tokenizeInBackground([_searchableText(source)])).single.toSet();
+    return _matchSource(
+        queryTokens: queryTokens, source: source, precomputedTokens: tokens);
   }
 
   AiSearchMatch? _matchSource({
     required Set<String> queryTokens,
     required _SearchSource source,
+    Set<String>? precomputedTokens,
   }) {
-    final sourceTokens = _tokens(_searchableText(source));
+    final sourceTokens = precomputedTokens ?? _tokens(_searchableText(source));
     final matchedTokens = _matchedTokens(queryTokens, sourceTokens);
     if (matchedTokens.isEmpty) return null;
     final importanceBonus = _importanceBonus(source.importance);

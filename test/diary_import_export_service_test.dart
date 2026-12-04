@@ -12,6 +12,41 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  test(
+      'background parsers preserve text year rollover CSV quoting and JSON mapping',
+      () async {
+    const service = DiaryImportExportService();
+    final template = DiaryImportExportService.templateFor(
+        DiaryImportFormat.dottedDateWithoutYear);
+    final text = '12.31 年末\n第一行\n---\n01.01 新年\n第二行';
+    final expected = service.previewText(
+        text: text, pattern: template.pattern, startYear: 2026);
+    final actual = await service.previewTextInBackground(
+        text: text, pattern: template.pattern, startYear: 2026);
+    expect(actual.drafts.map((d) => [d.date, d.title, d.content]),
+        expected.drafts.map((d) => [d.date, d.title, d.content]));
+    const csv = 'date,title,content\r\n2026-01-01,"a,b","第一行\n第二行 ""引号"""';
+    final parsed = await service.inspectCsvInBackground(csv);
+    expect(parsed.rows, service.inspectCsv(csv).rows);
+    final records =
+        List.generate(356, (i) => {'date': '2026-01-01', 'content': '正文 $i'});
+    records.insert(40, {'metadata': 'ignored'});
+    final json = await service.previewJsonInBackground(
+        jsonEncode({
+          'archive': {'records': records}
+        }),
+        recordsPath: 'archive.records');
+    expect(json.drafts, hasLength(356));
+    expect(json.drafts.last.content, '正文 355');
+    await expectLater(
+        service.previewTextInBackground(
+            text: '2026.02.30\n错误日期',
+            pattern: DiaryImportExportService.templateFor(
+                    DiaryImportFormat.dottedDate)
+                .pattern),
+        throwsA(isA<DiaryImportException>()));
+  });
+
   test('imports nested JSON fields and newline-delimited JSON', () {
     const service = DiaryImportExportService();
     final nested = service.previewJson(
@@ -64,7 +99,7 @@ void main() {
     expect(preview.drafts, hasLength(2));
     expect(preview.drafts.first.date.year, 2026);
     expect(preview.drafts.first.title, '新年');
-    expect(preview.drafts.first.content, contains('# 新年'));
+    expect(preview.drafts.first.content, '今天开始写。');
     expect(preview.drafts.last.content, '继续记录。');
   });
 

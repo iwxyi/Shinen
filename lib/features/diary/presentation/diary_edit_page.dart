@@ -20,6 +20,7 @@ import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/repositories/diary_media_repository.dart';
 import '../../../data/repositories/diary_repository.dart';
+import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/repositories/insight_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../../data/services/ai_repair_service.dart';
@@ -29,7 +30,13 @@ import 'map_picker_page.dart';
 
 class DiaryEditPage extends StatefulWidget {
   const DiaryEditPage(
-      {super.key, this.entryId, this.onEditingChanged, this.onNavigate});
+      {super.key,
+      this.entryId,
+      this.onEditingChanged,
+      this.onNavigate,
+      this.focusTitle = false});
+
+  final bool focusTitle;
 
   final String? entryId;
   final ValueChanged<bool>? onEditingChanged;
@@ -46,6 +53,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   static const _recentLocationsKey = 'diary.recentLocations';
 
   final _controller = TextEditingController();
+  final _titleController = TextEditingController();
   final _focusNode = FocusNode();
   final _picker = ImagePicker();
   final _repository = const DiaryRepository();
@@ -63,6 +71,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   bool _isAnalyzingDiary = false;
   bool _isLoadingLocation = false;
   bool _suppressHistory = false;
+  String _lastObservedText = '';
+  String _lastObservedTitle = '';
+  String _lastPersistedSignature = '';
+  bool _hasUnpublishedSave = false;
   final List<String> _undoStack = [];
   final List<String> _redoStack = [];
   String _lastHistoryValue = '';
@@ -124,11 +136,13 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   @override
   void dispose() {
+    if (_hasUnpublishedSave) scheduleMicrotask(DiaryChangeBus.refreshPages);
     _insightPollTimer?.cancel();
     _autoSaveTimer?.cancel();
     _controller.removeListener(_onTextChanged);
     _focusNode.dispose();
     _controller.dispose();
+    _titleController.dispose();
     super.dispose();
   }
 
@@ -151,6 +165,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     if (!mounted) return;
     _controller.removeListener(_onTextChanged);
     _controller.clear();
+    _titleController.clear();
     _controller.addListener(_onTextChanged);
     setState(() {
       _entryId = const Uuid().v4();
@@ -168,6 +183,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _undoStack.clear();
       _redoStack.clear();
       _lastHistoryValue = '';
+      _lastObservedText = '';
+      _lastObservedTitle = '';
+      _lastPersistedSignature = '';
       _isBootstrapping = false;
     });
     _restoreFocus();
@@ -177,10 +195,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   Future<void> _loadExistingEntryState(String id) async {
     DiaryEntry? entry = await _repository.getEntryById(id);
     entry ??= await _repository.getRecoverySnapshot(id);
-    if (entry == null) {
-      final entries = await _repository.listEntries();
-      entry = entries.where((e) => e.id == id).firstOrNull;
-    }
     if (!mounted) return;
     if (entry == null) {
       setState(() => _isBootstrapping = false);
@@ -189,6 +203,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     final resolvedEntry = entry;
     _controller.removeListener(_onTextChanged);
     _controller.text = resolvedEntry.content;
+    _titleController.text = resolvedEntry.title ?? '';
     _controller.addListener(_onTextChanged);
     setState(() {
       _entryId = resolvedEntry.id;
@@ -211,6 +226,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _undoStack.clear();
       _redoStack.clear();
       _lastHistoryValue = resolvedEntry.content;
+      _lastObservedText = resolvedEntry.content;
+      _lastObservedTitle = resolvedEntry.title ?? '';
+      _lastPersistedSignature = _persistenceSignature(resolvedEntry);
       _isBootstrapping = false;
     });
     _loadOrAnalyzeInsight(resolvedEntry);
@@ -222,6 +240,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       date: _selectedDate,
       createdAt: _createdAt,
       content: _controller.text,
+      title: _titleController.text.trim().isEmpty
+          ? null
+          : _titleController.text.trim(),
       location: _persistedLocation(_selectedLocation),
       weather: _weather,
       temperature: _temperature,
@@ -237,12 +258,23 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     return trimmed;
   }
 
-  Future<DiaryEntry?> _saveEntry() async {
+  Future<DiaryEntry?> _saveEntry({bool notify = true}) async {
     final entry = _currentEntry();
-    if (entry.content.trim().isEmpty) return null;
-    await _repository.saveEntry(entry);
+    if (entry.content.trim().isEmpty && entry.title == null) return null;
+    final signature = _persistenceSignature(entry);
+    if (signature == _lastPersistedSignature) {
+      _hasUnsavedChanges = false;
+      return entry;
+    }
+    await _repository.saveEntry(entry, notify: notify);
     if (mounted) {
-      setState(() => _hasUnsavedChanges = false);
+      _hasUnpublishedSave = !notify;
+    } else if (!notify) {
+      DiaryChangeBus.refreshPages();
+    }
+    _lastPersistedSignature = signature;
+    if (mounted) {
+      if (_hasUnsavedChanges) setState(() => _hasUnsavedChanges = false);
     } else {
       _hasUnsavedChanges = false;
     }
@@ -254,12 +286,16 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       'date': DateTime(entry.date.year, entry.date.month, entry.date.day)
           .toIso8601String(),
       'content': entry.content,
+      'title': entry.title,
       'location': entry.location,
       'weather': entry.weather,
       'temperature': entry.temperature,
       'locationDetails': entry.locationDetails,
     });
   }
+
+  String _persistenceSignature(DiaryEntry entry) =>
+      jsonEncode(entry.toJson()..remove('updatedAt'));
 
   Future<void> _loadOrAnalyzeInsight(DiaryEntry entry) async {
     setState(() {
@@ -329,11 +365,18 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   void _onTextChanged() {
     if (_isBootstrapping || !_isEditing) return;
-    if (!_suppressHistory && _controller.text != _lastHistoryValue) {
-      _undoStack.add(_lastHistoryValue);
-      _lastHistoryValue = _controller.text;
+    final text = _controller.text;
+    final title = _titleController.text;
+    final textChanged = text != _lastObservedText;
+    final titleChanged = title != _lastObservedTitle;
+    if (!textChanged && !titleChanged) return;
+    if (textChanged && !_suppressHistory) {
+      _undoStack.add(_lastObservedText);
+      _lastHistoryValue = text;
       _redoStack.clear();
     }
+    _lastObservedText = text;
+    _lastObservedTitle = title;
     if (_autoSave) {
       _scheduleAutoSave();
     } else if (mounted) {
@@ -345,7 +388,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     _autoSaveTimer?.cancel();
     _autoSaveTimer = Timer(const Duration(milliseconds: 750), () {
       _autoSaveTail = _autoSaveTail.then((_) async {
-        await _saveEntry();
+        if (mounted) await _saveEntry(notify: false);
       });
     });
   }
@@ -855,6 +898,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   Future<_LeaveAction> _confirmLeave() async {
     if (_autoSave || !_hasUnsavedChanges) return _LeaveAction.save;
+    if (_persistenceSignature(_currentEntry()) == _lastPersistedSignature) {
+      return _LeaveAction.save;
+    }
     final action = await showDialog<_LeaveAction>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1276,7 +1322,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   Widget build(BuildContext context) {
     super.build(context);
     return Focus(
-      autofocus: widget.entryId == null,
       onKeyEvent: (_, event) {
         if (!_isEditing ||
             event is! KeyDownEvent ||
@@ -1322,7 +1367,33 @@ class _DiaryEditPageState extends State<DiaryEditPage>
               onPressed: _closeEditor,
               icon: const Icon(Icons.arrow_back),
             ),
-            title: Text(_isEditing ? '写日记' : '日记'),
+            title: _isEditing
+                ? TextField(
+                    controller: _titleController,
+                    autofocus: widget.entryId == null && widget.focusTitle,
+                    onChanged: (_) => _onTextChanged(),
+                    style: Theme.of(context).textTheme.titleLarge,
+                    decoration: InputDecoration(
+                      border: InputBorder.none,
+                      hintText: '写日记',
+                      hintStyle: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                : Text(
+                    _titleController.text.trim().isEmpty
+                        ? '日记'
+                        : _titleController.text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: _titleController.text.trim().isEmpty
+                        ? TextStyle(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          )
+                        : null,
+                  ),
             actions: [
               if (!_isEditing && widget.onNavigate != null) ...[
                 IconButton(
@@ -1394,6 +1465,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                                   child: TextField(
                                     controller: _controller,
                                     focusNode: _focusNode,
+                                    autofocus: widget.entryId == null &&
+                                        !widget.focusTitle,
                                     expands: true,
                                     maxLines: null,
                                     minLines: null,

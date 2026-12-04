@@ -17,7 +17,7 @@ import 'package:trace_stone/data/services/webdav_diary_merge.dart';
 
 void main() {
   test(
-      'synchronizes a shared diary, preserves conflicts and propagates deletion',
+      'promotes legacy snapshots into incremental sync and keeps manual backup immutable',
       () async {
     SharedPreferences.setMockInitialValues({});
     final remote = _ConditionalFake();
@@ -34,7 +34,7 @@ void main() {
     DiaryEntry entry(String content) =>
         _entry(id: 'shared', content: content, updatedAt: DateTime(2026, 1, 1));
     await diaries.saveImportedEntries([entry('original')]);
-    expect(await service.synchronize(), isEmpty);
+    await service.backupAll();
     final pointer =
         jsonDecode(utf8.decode(remote.files['/Shinen/manifest.json']!));
     final path = '/Shinen/snapshots/${pointer['snapshot']}/entries/shared.json';
@@ -54,16 +54,16 @@ void main() {
         isEmpty);
     expect((await diaries.listEntries()).map((item) => item.content),
         unorderedEquals(['local', 'remote']));
-    final current =
-        jsonDecode(utf8.decode(remote.files['/Shinen/manifest.json']!));
-    final manifestPath =
-        '/Shinen/snapshots/${current['snapshot']}/manifest.json';
-    final manifest = jsonDecode(utf8.decode(remote.files[manifestPath]!));
-    (manifest['entries'] as List).removeWhere((item) => item['id'] == 'shared');
-    await remote.write(
-        manifestPath, Uint8List.fromList(utf8.encode(jsonEncode(manifest))));
+    final snapshotPointer = remote.files['/Shinen/manifest.json']!.toList();
+    await diaries.moveToTrash('shared');
     expect(await service.synchronize(), isEmpty);
     expect((await diaries.listTrashEntries()).single.entry.id, 'shared');
+    final head =
+        jsonDecode(utf8.decode(remote.files['/Shinen/sync/head.json']!));
+    final commit = jsonDecode(utf8
+        .decode(remote.files['/Shinen/sync/commits/${head['commit']}.json']!));
+    expect(commit['changes']['shared']['entry'], isNull);
+    expect(remote.files['/Shinen/manifest.json'], snapshotPointer);
   });
 
   test(
@@ -98,10 +98,13 @@ void main() {
       oldPassword: 'old-password',
       newPassword: 'new-password',
     );
-    expect((await repository.loadConfig()).normalizedRoot, config.normalizedRoot);
+    expect(
+        (await repository.loadConfig()).normalizedRoot, config.normalizedRoot);
     expect(remote.files[manifest], original);
-    expect(await WebDavEncryptedClient(remote, 'new-password')
-        .read('$root/manifest.json'), isNotEmpty);
+    expect(
+        await WebDavEncryptedClient(remote, 'new-password')
+            .read('$root/manifest.json'),
+        isNotEmpty);
   }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('encrypted WebDAV files reject wrong passwords and accept legacy files',

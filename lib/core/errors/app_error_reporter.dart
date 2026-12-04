@@ -16,7 +16,7 @@ class AppErrorReport {
   final DateTime occurredAt;
 
   String get diagnosticText => [
-        'TraceStone error report',
+        'Shinen error report',
         'time=${occurredAt.toIso8601String()}',
         'source=$source',
         'error=$error',

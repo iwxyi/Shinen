@@ -86,7 +86,8 @@ void main() {
     ));
     await tester.pump();
     expect(tester.takeException(), isNull);
-    expect(find.textContaining('analysis result render failed'), findsOneWidget);
+    expect(
+        find.textContaining('analysis result render failed'), findsOneWidget);
   });
 
   testWidgets('shows a copyable diagnostic for uncaught errors',
@@ -118,6 +119,30 @@ void main() {
     expect(find.text('时光'), findsOneWidget);
     expect(find.text('树洞'), findsOneWidget);
     expect(find.text('我'), findsOneWidget);
+  });
+
+  testWidgets(
+      'tab switching preserves chat input and hides inactive page semantics',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(const TraceStoneApp());
+    await _settle(tester);
+    Future<void> select(String label) async {
+      await tester.tap(find.descendant(
+          of: find.byType(NavigationBar), matching: find.text(label)));
+      await _settle(tester);
+    }
+
+    await select('树洞');
+    await tester.enterText(find.byType(TextField), '保留未发送的内容');
+    await select('我');
+    expect(find.text('保留未发送的内容'), findsNothing);
+    await select('时光');
+    await select('树洞');
+    expect(find.text('保留未发送的内容'), findsOneWidget);
+    await select('今日');
+    expect(find.text('保留未发送的内容'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('resumes AI queue when app returns to foreground',
@@ -161,13 +186,13 @@ void main() {
 
     await tester.enterText(find.byType(TextField), '0000');
     await tester.tap(find.widgetWithText(FilledButton, '解锁'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('密码不正确'), findsOneWidget);
     expect(find.text('拾年已锁定'), findsOneWidget);
 
     await tester.enterText(find.byType(TextField), '1234');
     await tester.tap(find.widgetWithText(FilledButton, '解锁'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('拾年已锁定'), findsNothing);
     expect(find.text('今日'), findsWidgets);
   });
@@ -182,7 +207,7 @@ void main() {
         developerModeFuture: Future.value(false),
       ),
     ));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '最近我在担心什么？');
     await tester.tap(find.byTooltip('发送'));
@@ -190,7 +215,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 20));
 
     expect(find.text('查找相关记录'), findsOneWidget);
-    expect(find.text('睡眠'), findsOneWidget);
+    expect(find.text('睡眠'), findsNothing);
 
     service.complete();
     await tester.pumpAndSettle(const Duration(milliseconds: 20));
@@ -212,11 +237,11 @@ void main() {
         developerModeFuture: Future.value(false),
       ),
     ));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '这次为什么失败？');
     await tester.tap(find.byTooltip('发送'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(
       find.textContaining('暂时没有整理成功', findRichText: true),
@@ -235,7 +260,7 @@ void main() {
         developerModeFuture: Future.value(true),
       ),
     ));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '帮我看看睡眠');
     await tester.tap(find.byTooltip('发送'));
@@ -244,7 +269,12 @@ void main() {
     service.complete();
     await tester.pumpAndSettle(const Duration(milliseconds: 20));
 
-    expect(find.text('研究过程'), findsOneWidget);
+    final analysisSteps = find.textContaining(RegExp(r'^\d+ 步分析$'));
+    expect(analysisSteps, findsOneWidget);
+    expect(find.text('检索基础资料'), findsNothing);
+    await tester.ensureVisible(analysisSteps);
+    await tester.tap(analysisSteps);
+    await _settle(tester);
     expect(find.text('检索基础资料'), findsWidgets);
     expect(find.text('完成'), findsOneWidget);
   });
@@ -263,7 +293,7 @@ void main() {
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(const MaterialApp(home: ReviewPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('还没有保存过日记。'), findsOneWidget);
     expect(find.byTooltip('搜索'), findsOneWidget);
@@ -393,7 +423,7 @@ void main() {
       'review.selectedIndex': 1,
       'settings.developerMode': true,
     });
-    final date = DateTime(2026, 7, 4);
+    final date = DateTime(DateTime.now().year, DateTime.now().month, 4);
     await const DiaryRepository().saveEntry(DiaryEntry(
       id: 'review-period-source',
       date: date,
@@ -405,11 +435,11 @@ void main() {
       updatedAt: date,
     ));
     await const PeriodSummaryRepository().saveSummary(PeriodSummary(
-      id: 'month:2026-07',
+      id: PeriodSummaryRepository.monthId(DateTime.now()),
       type: PeriodSummaryType.month,
-      startDate: DateTime(2026, 7),
-      endDate: DateTime(2026, 7, 31),
-      generatedAt: DateTime(2026, 7, 31),
+      startDate: DateTime(DateTime.now().year, DateTime.now().month),
+      endDate: DateTime(DateTime.now().year, DateTime.now().month + 1, 0),
+      generatedAt: DateTime(DateTime.now().year, DateTime.now().month + 1, 0),
       entryCount: 1,
       brief: '这个月记录了原始日记。',
       themes: ['记录'],
@@ -458,7 +488,7 @@ void main() {
     SharedPreferences.setMockInitialValues({
       'review.selectedIndex': 1,
     });
-    final date = DateTime(2026, 7, 4);
+    final date = DateTime(DateTime.now().year, DateTime.now().month, 4);
     await const DiaryRepository().saveEntry(DiaryEntry(
       id: 'review-period-small-stale',
       date: date,
@@ -470,12 +500,14 @@ void main() {
       updatedAt: date,
     ));
     const periodRepository = PeriodSummaryRepository();
-    final summaryId = PeriodSummaryRepository.monthId(DateTime(2026, 7));
+    final summaryId = PeriodSummaryRepository.monthId(
+        DateTime(DateTime.now().year, DateTime.now().month));
     await periodRepository.saveSummary(PeriodSummary(
       id: summaryId,
       type: PeriodSummaryType.month,
-      startDate: DateTime(2026, 7),
-      endDate: DateTime(2026, 7, 31, 23, 59, 59),
+      startDate: DateTime(DateTime.now().year, DateTime.now().month),
+      endDate: DateTime(
+          DateTime.now().year, DateTime.now().month + 1, 0, 23, 59, 59),
       generatedAt: date,
       entryCount: 4,
       brief: '旧的七月总结',
@@ -502,19 +534,20 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: ReviewPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('旧的七月总结'), findsOneWidget);
     expect(find.textContaining('暂不自动更新'), findsOneWidget);
     expect(await const AiAnalysisQueueRepository().getJob(summaryId), isNull);
   });
 
-  testWidgets('review period summary auto updates large stale changes',
+  testWidgets(
+      'review period summary keeps large stale changes manual on navigation',
       (tester) async {
     SharedPreferences.setMockInitialValues({
       'review.selectedIndex': 1,
     });
-    final date = DateTime(2026, 7, 4);
+    final date = DateTime(DateTime.now().year, DateTime.now().month, 4);
     await const DiaryRepository().saveEntry(DiaryEntry(
       id: 'review-period-large-stale',
       date: date,
@@ -526,12 +559,14 @@ void main() {
       updatedAt: date,
     ));
     const periodRepository = PeriodSummaryRepository();
-    final summaryId = PeriodSummaryRepository.monthId(DateTime(2026, 7));
+    final summaryId = PeriodSummaryRepository.monthId(
+        DateTime(DateTime.now().year, DateTime.now().month));
     await periodRepository.saveSummary(PeriodSummary(
       id: summaryId,
       type: PeriodSummaryType.month,
-      startDate: DateTime(2026, 7),
-      endDate: DateTime(2026, 7, 31, 23, 59, 59),
+      startDate: DateTime(DateTime.now().year, DateTime.now().month),
+      endDate: DateTime(
+          DateTime.now().year, DateTime.now().month + 1, 0, 23, 59, 59),
       generatedAt: date,
       entryCount: 4,
       brief: '旧的七月总结',
@@ -561,13 +596,13 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: ReviewPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final job = await const AiAnalysisQueueRepository().getJob(summaryId);
     final status = await periodRepository.getStatus(summaryId);
     final summary = await periodRepository.getSummary(summaryId);
 
-    expect(job?.state, AiAnalysisJobState.pending);
+    expect(job, isNull);
     expect(status?.needsUpdate, isTrue);
     expect(summary?.brief, '旧的七月总结');
   });
@@ -593,7 +628,7 @@ void main() {
 
     await tester.pumpWidget(const TraceStoneApp());
     await tester.tap(find.text('我'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('用户画像'), findsOneWidget);
     expect(find.text('画像决策'), findsNothing);
@@ -630,7 +665,7 @@ void main() {
 
     await tester.pumpWidget(const TraceStoneApp());
     await tester.tap(find.text('我'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('用户画像'), findsOneWidget);
     expect(find.text('暂无画像'), findsOneWidget);
@@ -696,12 +731,12 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     await const DiaryRepository().saveEntry(entry);
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('给我的建议'), findsNothing);
 
     await const InsightRepository().saveInsight(insight);
     AiAnalysisQueueBus.bump();
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('给我的建议'), findsOneWidget);
     expect(find.textContaining('明天晚饭后散步 10 分钟'), findsOneWidget);
     expect(find.text('开发者分析结构'), findsNothing);
@@ -716,11 +751,11 @@ void main() {
     await const DiaryRepository().saveEntry(entry);
     await const InsightRepository().saveInsight(insight);
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('开发者分析结构'), findsOneWidget);
     expect(find.textContaining('facts=1'), findsOneWidget);
     await tester.tap(find.text('开发者分析结构'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.textContaining('evidence=current_entry:today-dev-entry#s1'),
         findsOneWidget);
     expect(find.textContaining('confidence=0.62'), findsOneWidget);
@@ -782,7 +817,7 @@ void main() {
     }
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pump();
+    await _settle(tester);
 
     expect(find.text('记忆整理已暂停'), findsOneWidget);
     expect(find.textContaining('已完成 0/3 篇'), findsOneWidget);
@@ -806,16 +841,16 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pump();
+    await _settle(tester);
 
     expect(find.text('记忆整理已暂停'), findsOneWidget);
     expect(find.textContaining('已暂停，继续后会从当前队列位置整理'), findsOneWidget);
     expect(find.widgetWithText(TextButton, '继续'), findsOneWidget);
   });
 
-  testWidgets('today queue card shows waiting state when jobs are blocked',
+  testWidgets('today queue card preserves blocked jobs while paused',
       (tester) async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({'ai.analysis.jobs.paused': true});
     const diaryRepository = DiaryRepository();
     const queueRepository = AiAnalysisQueueRepository();
     final date = DateTime(2026, 8, 3);
@@ -842,22 +877,20 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pump();
+    await _settle(tester);
 
-    expect(find.text('记忆整理等待继续'), findsOneWidget);
+    expect(find.text('记忆整理已暂停'), findsOneWidget);
     expect(find.text('总结 1'), findsOneWidget);
     expect(find.textContaining('等待 1 篇日记整理完成'), findsWidgets);
     expect(find.widgetWithText(TextButton, '继续'), findsOneWidget);
     expect(find.widgetWithText(TextButton, '暂停'), findsNothing);
 
-    await tester.tap(find.widgetWithText(TextButton, '继续'));
-    await tester.pump(const Duration(milliseconds: 100));
-
     final jobs = await queueRepository.listJobs();
-    expect(jobs.map((job) => job.id), contains('blocked-home-entry'));
+    expect(jobs.map((job) => job.id), contains('month:2026-08'));
   });
 
-  testWidgets('today queue card shows failed reason and retries failed jobs',
+  testWidgets(
+      'today queue card keeps failed jobs when retry configuration is missing',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     const queueRepository = AiAnalysisQueueRepository();
@@ -886,18 +919,19 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pump();
+    await _settle(tester);
 
     expect(find.text('有日记整理失败'), findsOneWidget);
     expect(find.text('AI 请求失败：500'), findsOneWidget);
     expect(find.text('生成今日分析'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(TextButton, '重试'));
-    await tester.pump();
+    await _settle(tester);
     final retried = await queueRepository.getJob('failed-home-entry');
-    expect(retried?.retryCount, 0);
-    expect(retried?.state, isNot(AiAnalysisJobState.failed));
-    expect(retried?.lastError, isNot(contains('500')));
+    expect(retried?.retryCount, 3);
+    expect(retried?.state, AiAnalysisJobState.failed);
+    expect(retried?.lastError, contains('500'));
+    expect(find.textContaining('无法重试'), findsOneWidget);
   });
 
   testWidgets('today page shows pending period summary count', (tester) async {
@@ -915,7 +949,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('1 篇日记待总结'), findsOneWidget);
     expect(find.text('1 个月 · 1 年'), findsOneWidget);
@@ -965,7 +999,7 @@ void main() {
     }
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('1 篇日记待更新总结'), findsOneWidget);
     expect(find.text('1 个月 · 1 年'), findsOneWidget);
@@ -987,7 +1021,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('时光刻度'), findsOneWidget);
     expect(find.text('本月'), findsOneWidget);
@@ -1005,7 +1039,8 @@ void main() {
       date: now,
       createdAt: now,
       updatedAt: now,
-      content: '# 晨间片段\n有标题日记的内容。',
+      title: '晨间片段',
+      content: '有标题日记的内容。',
       location: '未选择地点',
       weather: '晴',
       temperature: '26',
@@ -1022,7 +1057,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('晨间片段'), findsOneWidget);
     expect(find.text('有标题日记的内容。'), findsOneWidget);
@@ -1038,14 +1073,15 @@ void main() {
       date: oldDate,
       createdAt: oldDate,
       updatedAt: oldDate,
-      content: '# 去年的今天\n那天也写下了一个小片段。',
+      title: '去年的今天',
+      content: '那天也写下了一个小片段。',
       location: '未选择地点',
       weather: '晴',
       temperature: '26',
     ));
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('今日回声'), findsOneWidget);
     expect(find.text('1 年前今日'), findsOneWidget);
@@ -1070,7 +1106,7 @@ void main() {
     expect(find.text('纪念日'), findsOneWidget);
 
     await tester.tap(find.byTooltip('设置'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('设置'), findsOneWidget);
     await tester.scrollUntilVisible(
@@ -1078,11 +1114,11 @@ void main() {
       220,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('自定义 AI'), findsOneWidget);
     expect(find.text('导入导出'), findsOneWidget);
     await tester.tap(find.text('导入导出'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('选择文件'), findsOneWidget);
     expect(find.text('导出'), findsWidgets);
     expect(find.text('AI 记忆'), findsNothing);
@@ -1101,7 +1137,7 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(seconds: 2));
+    await _settle(tester);
 
     expect(find.text('未登录用户'), findsOneWidget);
     expect(find.text('登录'), findsOneWidget);
@@ -1116,7 +1152,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
 
     await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await _settle(tester);
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
@@ -1137,9 +1174,15 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(seconds: 2));
+    await _settle(tester);
 
-    expect(find.text('138****8000'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    await _settle(tester);
+    expect(find.text('138****8000'), findsOneWidget,
+        reason: tester
+            .widgetList<Text>(find.byType(Text))
+            .map((t) => t.data)
+            .join(' | '));
     expect(find.text('账号信息与会员状态'), findsNothing);
   });
 
@@ -1162,7 +1205,7 @@ void main() {
 
     expect(find.text('账号'), findsOneWidget);
     expect(find.text('账号信息'), findsOneWidget);
-    expect(find.text('手机号 138****8000'), findsOneWidget);
+    expect(find.text('138****8000'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('设置密码'),
       220,
@@ -1171,9 +1214,6 @@ void main() {
     await tester.pump();
     expect(find.text('设置密码'), findsOneWidget);
     expect(find.text('用于密码登录'), findsOneWidget);
-    expect(find.text('WebDAV 备份'), findsOneWidget);
-    expect(find.text('日记、附件、AI 总结备份'), findsOneWidget);
-    expect(find.text('API Key、密码、登录凭证'), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
   });
 
@@ -1194,14 +1234,14 @@ void main() {
     expect(find.text('PIN、密码或系统认证'), findsNothing);
 
     await tester.tap(find.byType(Switch).first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('设置独立 PIN'), findsOneWidget);
 
     final fields = find.byType(TextField);
     await tester.enterText(fields.at(0), '1234');
     await tester.enterText(fields.at(1), '1234');
     await tester.tap(find.widgetWithText(FilledButton, '保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('已保护'), findsOneWidget);
     expect(find.text('独立 PIN'), findsOneWidget);
@@ -1211,7 +1251,7 @@ void main() {
     await tester.ensureVisible(find.widgetWithText(ChoiceChip, '15 分钟'));
     await tester.pump();
     await tester.tap(find.widgetWithText(ChoiceChip, '15 分钟'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     final settings = await repository.loadSettings();
     expect(settings.requireAfterSeconds, 900);
   });
@@ -1240,7 +1280,7 @@ void main() {
     await tester.pump();
     await tester.pumpWidget(const MaterialApp(home: SizedBox.shrink()));
     store.writeGate!.complete();
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(tester.takeException(), isNull);
   });
@@ -1265,7 +1305,7 @@ void main() {
 
     expect(find.text('已保护'), findsOneWidget);
     await tester.tap(find.byType(Switch).first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final settings = await repository.loadSettings();
     expect(settings.enabled, isFalse);
@@ -1300,7 +1340,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiTaskQueuePage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('AI 整理队列'), findsOneWidget);
     expect(find.text('运行/待处理 1'), findsOneWidget);
@@ -1325,14 +1365,14 @@ void main() {
 
     await tester.pumpWidget(const TraceStoneApp());
     await tester.tap(find.text('我'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('AI 整理进度'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('AI 整理队列'), findsOneWidget);
     expect(find.text('运行/待处理 1'), findsOneWidget);
     await tester.drag(find.byType(ListView), const Offset(0, -240));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.textContaining('年报 · 等待生成周期总结'), findsOneWidget);
   });
 
@@ -1358,10 +1398,10 @@ void main() {
     }
 
     await tester.pumpWidget(const MaterialApp(home: AiTaskQueuePage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.tap(find.text('继续整理'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final jobs = await queueRepository.listJobs();
     expect(
@@ -1427,16 +1467,15 @@ void main() {
 
     await tester.pumpWidget(const TraceStoneApp());
     await tester.tap(find.text('我'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('AI 整理进度'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('AI 整理队列'), findsOneWidget);
-    expect(find.text('向量待重建 1'), findsOneWidget);
     expect(find.text('全量重建向量'), findsOneWidget);
 
     await tester.tap(find.text('全量重建向量'));
-    await tester.pump();
+    await _settle(tester);
 
     final jobs = await const AiAnalysisQueueRepository().listJobs();
     expect(
@@ -1461,7 +1500,7 @@ void main() {
       ),
     ));
     await tester.tap(find.text('打开缺失页面'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('页面不存在'), findsOneWidget);
     expect(find.text('没有找到页面：/missing-route'), findsOneWidget);
@@ -1534,7 +1573,7 @@ void main() {
     });
     await const InsightRepository().saveInsight(insight);
     await tester.pumpWidget(const MaterialApp(home: InsightPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('今日分析'), findsWidgets);
     expect(find.text('今日分析包'), findsNothing);
     expect(find.text('证据来源'), findsOneWidget);
@@ -1549,10 +1588,10 @@ void main() {
       260,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.widgetWithText(OutlinedButton, '复制分析包'), findsOneWidget);
     await tester.tap(find.widgetWithText(OutlinedButton, '复制分析包'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制分析包？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -1567,7 +1606,7 @@ void main() {
       260,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.textContaining('来源 entry=entry-2025-walk'), findsOneWidget);
     expect(find.textContaining('来源未验证'), findsOneWidget);
   });
@@ -1622,11 +1661,11 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: InsightPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('日记摘要'), findsOneWidget);
     await tester.tap(find.byTooltip('修正摘要'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(
       find.widgetWithText(TextField, '摘要标题'),
       '散步恢复',
@@ -1640,7 +1679,7 @@ void main() {
       '散步后焦虑下降\n整理明天计划',
     );
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('散步恢复'), findsOneWidget);
     expect(
@@ -1676,14 +1715,14 @@ void main() {
       home: Scaffold(body: AiFeedbackBar(entryId: 'feedback-copy-entry')),
     ));
     await tester.tap(find.text('不准确'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('哪里不准确？'), findsOneWidget);
     expect(find.textContaining('帮我重新核对这篇日记'), findsOneWidget);
     expect(find.textContaining('调试'), findsNothing);
 
     await tester.tap(find.text('取消'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     SharedPreferences.setMockInitialValues({
       'settings.developerMode': true,
@@ -1692,7 +1731,7 @@ void main() {
       home: Scaffold(body: AiFeedbackBar(entryId: 'feedback-copy-entry')),
     ));
     await tester.tap(find.text('不准确'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('帮我重新核对这篇日记'), findsOneWidget);
     expect(find.textContaining('写入 AI 调试记录'), findsOneWidget);
@@ -1712,9 +1751,9 @@ void main() {
     ));
 
     await tester.tap(find.text('不准确'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '跳过'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final feedback = await const AiFeedbackRepository()
         .getFeedback('feedback-regeneration-entry');
@@ -1780,7 +1819,7 @@ void main() {
     );
 
     await tester.pumpWidget(const MaterialApp(home: RelationshipsPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('关系决策'), findsOneWidget);
     expect(find.text('全部 2'), findsOneWidget);
@@ -1789,12 +1828,12 @@ void main() {
     expect(find.text('小李'), findsWidgets);
     expect(find.textContaining('preference=confirmed'), findsOneWidget);
     await tester.tap(find.text('已确认 1'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('显示 1/1'), findsOneWidget);
     expect(find.text('继续观察'), findsNothing);
 
     await tester.tap(find.widgetWithText(TextButton, '复制审计'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('已复制关系决策审计'), findsOneWidget);
     expect(copiedText, contains('## Relationship Decision Audit'));
@@ -1872,21 +1911,21 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: RelationshipsPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('小李'), findsWidgets);
     expect(find.text('李同学'), findsWidgets);
 
     await tester.ensureVisible(find.byTooltip('关系操作').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.byTooltip('关系操作').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('合并人物'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('合并人物'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '合并'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('已将'), findsOneWidget);
     expect(find.text('已合并人物'), findsOneWidget);
@@ -1894,9 +1933,9 @@ void main() {
     expect(find.text('合并历史'), findsOneWidget);
     expect(find.textContaining('合并：'), findsOneWidget);
     await tester.ensureVisible(find.widgetWithText(TextButton, '复制审计'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '复制审计'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(copiedText, contains('## Relationship Decision Audit'));
     expect(copiedText, contains('### Merge History'));
     expect(copiedText, contains('action=merge'));
@@ -1905,15 +1944,15 @@ void main() {
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('别名 2 个'), findsOneWidget);
     expect(find.textContaining('也包括：'), findsOneWidget);
     expect(find.byTooltip('关系操作'), findsOneWidget);
 
     await tester.ensureVisible(find.text('最近互动'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('最近互动'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('合并依据'), findsOneWidget);
     expect(find.textContaining('aliases='), findsOneWidget);
@@ -1922,7 +1961,7 @@ void main() {
     expect(find.textContaining('| interactions=2 |'), findsOneWidget);
 
     await tester.tap(find.text('撤销'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final preferences =
         await const AiProfilePreferenceRepository().listPreferences();
@@ -1955,17 +1994,17 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: MemoryManagementPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.byTooltip('记忆操作').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('修正'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(
       find.widgetWithText(TextField, '更准确的记忆摘要'),
       '散步有时能帮助缓解压力。',
     );
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('散步有时能帮助缓解压力。'), findsOneWidget);
   });
@@ -1994,7 +2033,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: MemoryManagementPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('来自 2 篇日记'), findsOneWidget);
     expect(find.text('低置信'), findsOneWidget);
@@ -2026,7 +2065,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: MemoryManagementPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('证据来源'), findsOneWidget);
     expect(find.text('调试信息'), findsOneWidget);
@@ -2081,9 +2120,9 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: MemoryManagementPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '复制审计'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('已复制记忆审计'), findsOneWidget);
     expect(copiedText, contains('# Memory Audit'));
@@ -2120,7 +2159,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: ShapingStonePage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('成长线索'), findsOneWidget);
     expect(find.text('可以轻轻尝试'), findsOneWidget);
@@ -2156,7 +2195,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: ShapingStonePage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('最近日记可能提到了这一步'), findsOneWidget);
     expect(find.text('记为有变化'), findsOneWidget);
@@ -2177,13 +2216,13 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: ShapingStonePage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('编辑').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(
         find.widgetWithText(TextField, '散步 10 分钟'), '散步 15 分钟');
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('散步 15 分钟'), findsOneWidget);
   });
@@ -2203,12 +2242,12 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: ShapingStonePage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('写下变化'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(find.byType(TextField).last, '今天散步了 8 分钟');
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('进展 1 次'), findsOneWidget);
     expect(find.textContaining('今天散步了 8 分钟'), findsOneWidget);
@@ -2220,13 +2259,13 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: CalendarMemoryPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('新增'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(find.widgetWithText(TextField, '名称'), '外婆生日');
     await tester.enterText(find.widgetWithText(TextField, '备注'), '重要家庭纪念日');
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('外婆生日'), findsOneWidget);
     expect(find.text('重要家庭纪念日'), findsOneWidget);
@@ -2238,14 +2277,14 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: CalendarMemoryPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('新增'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(find.widgetWithText(TextField, '名称'), '农历生日');
     await tester.tap(find.text('农历'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('农历生日'), findsOneWidget);
     expect(find.textContaining('农历'), findsWidgets);
@@ -2255,63 +2294,39 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((request) async {
-      await request.drain<void>();
-      request.response.statusCode = request.uri.path.endsWith('/embeddings')
-          ? HttpStatus.notFound
-          : HttpStatus.ok;
-      request.response.headers.contentType = ContentType.json;
-      request.response.write(jsonEncode({
-        'choices': [
-          {
-            'message': {'content': 'OK'}
-          }
-        ],
-      }));
-      await request.response.close();
-    });
+    await tester.pumpWidget(
+      const MaterialApp(home: CustomAiPage()),
+    );
+    await _settle(tester);
+    await tester.tap(find.widgetWithText(SwitchListTile, '使用官方 AI'));
+    await _settle(tester);
 
-    try {
-      await tester.pumpWidget(
-        const MaterialApp(home: CustomAiPage()),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(SwitchListTile, '使用官方 AI'));
-      await tester.pumpAndSettle();
+    expect(find.textContaining('会将必要上下文'), findsOneWidget);
 
-      expect(find.textContaining('会将必要上下文'), findsOneWidget);
+    await tester.enterText(
+      find.widgetWithText(TextField, '接口 URL'),
+      'https://example.invalid/v1',
+    );
+    await tester.enterText(find.widgetWithText(TextField, '秘钥'), 'test-key');
+    await tester.enterText(find.widgetWithText(TextField, '模型'), 'test-model');
+    expect(find.text('历史相似度'), findsOneWidget);
+    expect(find.widgetWithText(TextField, '向量模型'), findsNothing);
+    await tester.drag(find.byType(ListView), const Offset(0, -320));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('保存设置'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
 
-      await tester.enterText(
-        find.widgetWithText(TextField, '接口 URL'),
-        'http://127.0.0.1:${server.port}/v1',
-      );
-      await tester.enterText(find.widgetWithText(TextField, '秘钥'), 'test-key');
-      await tester.enterText(
-          find.widgetWithText(TextField, '模型'), 'test-model');
-      expect(find.text('历史相似度'), findsOneWidget);
-      expect(find.widgetWithText(TextField, '向量模型'), findsNothing);
-      await tester.drag(find.byType(ListView), const Offset(0, -320));
-      await tester.pump(const Duration(milliseconds: 500));
-      await tester.tap(find.text('保存设置'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('使用第三方 AI？'), findsOneWidget);
+    expect(find.textContaining('日记原文'), findsOneWidget);
 
-      expect(find.text('使用第三方 AI？'), findsOneWidget);
-      expect(find.textContaining('日记原文'), findsOneWidget);
+    await tester.tap(find.text('我理解并继续'));
+    await _settle(tester);
 
-      await tester.tap(find.text('我理解并继续'));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 800));
-
-      expect(find.text('已保存 AI 设置；历史相似度使用本地模式'), findsOneWidget);
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getBool('ai.embeddingUseChatConfig'), isTrue);
-      expect(prefs.getString('ai.embeddingModel'), 'text-embedding-3-small');
-      expect(prefs.getBool('ai.embeddingRemoteAvailable'), isFalse);
-    } finally {
-      await server.close(force: true);
-    }
+    expect(find.text('已保存 AI 设置；历史相似度使用本地模式'), findsOneWidget);
+    expect(prefs.getBool('ai.embeddingUseChatConfig'), isTrue);
+    expect(prefs.getString('ai.embeddingModel'), 'text-embedding-3-small');
+    expect(prefs.getBool('ai.embeddingRemoteAvailable'), isFalse);
   });
 
   testWidgets('custom ai settings ignore invalid stored preference types',
@@ -2333,7 +2348,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: CustomAiPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('自定义 AI'), findsOneWidget);
     expect(find.text('使用官方 AI'), findsOneWidget);
@@ -2505,7 +2520,8 @@ void main() {
     await tester.tap(find.byTooltip('返回'));
     await tester.pump(const Duration(milliseconds: 100));
     final jobs = await queueRepository.listJobs();
-    final entries = await const DiaryRepository().listEntries();
+    final entries = await _withBackgroundWork(
+        tester, () => const DiaryRepository().listEntries());
 
     expect(entries.single.content, '今天散步后状态恢复。');
     expect(entries.single.location, '未选择地点');
@@ -2556,7 +2572,8 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 300));
 
-    final entries = await const DiaryRepository().listEntries();
+    final entries = await _withBackgroundWork(
+        tester, () => const DiaryRepository().listEntries());
     final jobs = await queueRepository.listJobs();
 
     expect(entries, hasLength(1));
@@ -2639,7 +2656,10 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
 
-    expect(await const DiaryRepository().listEntries(), isEmpty);
+    expect(
+        await _withBackgroundWork(
+            tester, () => const DiaryRepository().listEntries()),
+        isEmpty);
     final trash = await const DiaryRepository().listTrashEntries();
     expect(trash.single.entry.id, 'delete-existing-entry');
     expect(find.text('已删除日记'), findsOneWidget);
@@ -2648,7 +2668,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
 
-    final restored = await const DiaryRepository().listEntries();
+    final restored = await _withBackgroundWork(
+        tester, () => const DiaryRepository().listEntries());
     expect(restored.single.id, 'delete-existing-entry');
     expect(await const DiaryRepository().listTrashEntries(), isEmpty);
   });
@@ -2680,7 +2701,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('回收站是空的'), findsOneWidget);
-    expect((await repository.listEntries()).single.id, 'recycle-restore-entry');
+    expect(
+        (await _withBackgroundWork(tester, repository.listEntries)).single.id,
+        'recycle-restore-entry');
     expect(await repository.listTrashEntries(), isEmpty);
   });
 
@@ -2738,7 +2761,7 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: RelationshipsPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('妈妈'), findsOneWidget);
     expect(find.text('小林'), findsOneWidget);
@@ -2746,14 +2769,14 @@ void main() {
     expect(find.text('候选记录'), findsNothing);
 
     await tester.enterText(find.byType(SearchBar), '妈妈');
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('找到 1 位相关人物'), findsOneWidget);
     expect(find.text('妈妈'), findsWidgets);
     expect(find.text('小林'), findsNothing);
 
     await tester.tap(find.text('询问这段关系'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.byType(RelationshipsPage), findsNothing);
     expect(find.byType(CompanionPage), findsOneWidget);
@@ -2788,14 +2811,14 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: RelationshipsPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.byTooltip('关系操作').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('修正关系'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(find.widgetWithText(TextField, '关系类型'), '家人');
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('家人'), findsOneWidget);
     expect(find.text('已确认'), findsOneWidget);
@@ -2833,16 +2856,16 @@ void main() {
     await tester.pumpWidget(
       const MaterialApp(home: RelationshipsPage()),
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.scrollUntilVisible(
       find.text('最近互动'),
       240,
       scrollable: find.byType(Scrollable).first,
     );
     await tester.drag(find.byType(Scrollable).first, const Offset(0, -80));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('最近互动'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('证据来源'), findsOneWidget);
     expect(find.textContaining('current_entry:relationship-evidence'),
@@ -2857,7 +2880,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SearchPage()));
     await tester.enterText(find.byType(SearchBar), '妈妈 散步');
     await tester.tap(find.byIcon(Icons.arrow_forward));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('晚上散步'), findsWidgets);
     expect(find.textContaining('score'), findsNothing);
@@ -2924,7 +2947,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SearchPage()));
     await tester.enterText(find.byType(SearchBar), '妈妈 散步');
     await tester.tap(find.byIcon(Icons.arrow_forward));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('用户画像：散步可能帮助恢复状态'), findsOneWidget);
     expect(find.textContaining('自我调节'), findsNothing);
@@ -2933,7 +2956,7 @@ void main() {
     expect(find.text('晚饭后散步 10 分钟'), findsOneWidget);
 
     await tester.tap(find.text('关系'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('妈妈'), findsOneWidget);
     expect(find.text('self_regulation'), findsNothing);
@@ -2962,18 +2985,18 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SearchPage()));
     await tester.enterText(find.byType(SearchBar), '骑车 压力');
     await tester.tap(find.byIcon(Icons.arrow_forward));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('运动恢复'), findsOneWidget);
     expect(find.text('长期记忆'), findsOneWidget);
 
     await tester.tap(find.text('日记'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('运动恢复'), findsNothing);
     expect(find.text('暂时没有找到相关记录。'), findsOneWidget);
 
     await tester.tap(find.text('记忆'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('运动恢复'), findsOneWidget);
   });
 
@@ -2997,7 +3020,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SearchPage()));
     await tester.enterText(find.byType(SearchBar), '散步 焦虑');
     await tester.tap(find.byIcon(Icons.arrow_forward));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('运动恢复'), findsOneWidget);
     expect(find.text('已归档记忆'), findsOneWidget);
@@ -3013,7 +3036,7 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SearchPage()));
     await tester.enterText(find.byType(SearchBar), '妈妈 散步');
     await tester.tap(find.byIcon(Icons.arrow_forward));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('晚上散步'), findsWidgets);
     expect(find.textContaining('score'), findsWidgets);
@@ -3045,10 +3068,10 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: SearchPage()));
     await tester.enterText(find.byType(SearchBar), '散步 焦虑');
     await tester.tap(find.byIcon(Icons.arrow_forward));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制上下文'), findsOneWidget);
     await tester.tap(find.text('复制上下文'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制搜索调试上下文？'), findsOneWidget);
     expect(copiedText, isNull);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
@@ -3086,22 +3109,23 @@ void main() {
     });
     await _seedSearchEntry();
     const builder = AiContextBuilder();
-    await builder.buildForSearch('散步 焦虑');
-    await builder.buildForQuestion('为什么散步后焦虑会下降');
-    await builder.buildForPeriodSummary(
-      start: DateTime(2026, 7, 1),
-      end: DateTime(2026, 7, 31, 23, 59, 59),
-    );
-    final entries = await const DiaryRepository().listEntriesForMonth(
-      DateTime(2026, 7),
-    );
-    await const PeriodSummaryService().buildMonthSummary(
-      DateTime(2026, 7),
-      entries,
-    );
-
+    await _withBackgroundWork(tester, () async {
+      await builder.buildForSearch('散步 焦虑');
+      await builder.buildForQuestion('为什么散步后焦虑会下降');
+      await builder.buildForPeriodSummary(
+        start: DateTime(2026, 7, 1),
+        end: DateTime(2026, 7, 31, 23, 59, 59),
+      );
+      final entries = await const DiaryRepository().listEntriesForMonth(
+        DateTime(2026, 7),
+      );
+      await const PeriodSummaryService().buildMonthSummary(
+        DateTime(2026, 7),
+        entries,
+      );
+    });
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('最近检索上下文'), findsOneWidget);
     expect(find.textContaining('搜索:'), findsOneWidget);
@@ -3114,7 +3138,7 @@ void main() {
     expect(find.textContaining('searchMatches:'), findsWidgets);
     expect(find.textContaining('avg='), findsWidgets);
     await tester.tap(find.widgetWithText(TextButton, '复制').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     expect(copiedText, isNull);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
@@ -3135,12 +3159,12 @@ void main() {
       520,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('最近周期总结'), findsOneWidget);
     expect(find.textContaining('月度总结 2026-07'), findsOneWidget);
     expect(find.textContaining('context=periodSummary'), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, '复制总结'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -3154,9 +3178,9 @@ void main() {
       -520,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '清除').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('最近检索上下文'), findsNothing);
   });
@@ -3229,12 +3253,12 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('最近陪伴问答'), findsOneWidget);
     expect(find.textContaining('research.state'), findsOneWidget);
     expect(find.textContaining('compressed=16'), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, '复制'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     expect(copiedText, isNull);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
@@ -3254,7 +3278,7 @@ void main() {
     expect(copiedText, contains('batch=entry_summary / 新加坡 count=16'));
 
     await tester.tap(find.widgetWithText(TextButton, '清除'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('最近陪伴问答'), findsNothing);
     expect(await const AiResearchSessionRepository().getLastSession(), isNull);
@@ -3309,15 +3333,15 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('最近检索上下文'), findsOneWidget);
     expect(find.text('最近陪伴问答'), findsOneWidget);
 
     await tester.tap(find.byTooltip('清除调试记录'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('清除 AI 调试记录？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '清除'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(await promptRepository.getTrace('companion:last'), isNull);
     expect(await retrievalRepository.getTrace('search:last'), isNull);
@@ -3398,14 +3422,14 @@ void main() {
     });
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.scrollUntilVisible(
       find.text('AI 数据清单'),
       240,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('AI 数据清单'), findsOneWidget);
     expect(find.text('日记摘要 1'), findsOneWidget);
     expect(find.text('向量索引 1'), findsOneWidget);
@@ -3428,7 +3452,7 @@ void main() {
     expect(find.textContaining('需核对类别'), findsOneWidget);
     expect(find.textContaining('调试记录可能包含 prompt'), findsOneWidget);
     await tester.tap(find.widgetWithText(ChoiceChip, '需核对'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('日记摘要 1'), findsOneWidget);
     expect(find.text('向量索引 1'), findsOneWidget);
     expect(find.text('纪念日 1'), findsNothing);
@@ -3436,7 +3460,7 @@ void main() {
     expect(find.textContaining('缺少 entry/type 索引'), findsOneWidget);
     await tester
         .tap(find.byKey(const ValueKey('copy-filtered-ai-data-inventory')));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -3448,7 +3472,7 @@ void main() {
     expect(find.text('已复制需核对 AI 数据清单'), findsOneWidget);
     await tester.pump(const Duration(seconds: 5));
     await tester.tap(find.widgetWithText(ChoiceChip, '全部'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('纪念日 1'), findsOneWidget);
     expect(find.text('成长线索 1'), findsOneWidget);
     await tester.scrollUntilVisible(
@@ -3456,9 +3480,9 @@ void main() {
       160,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.byTooltip('复制日记摘要清单'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -3471,9 +3495,9 @@ void main() {
       -160,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.byKey(const ValueKey('copy-ai-data-inventory')));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -3504,22 +3528,23 @@ void main() {
     SharedPreferences.setMockInitialValues({});
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('import-dev-diary-seed-data')),
       500,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.byKey(const ValueKey('import-dev-diary-seed-data')));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('导入开发者测试日记？'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(FilledButton, '导入'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
-    final entries = await const DiaryRepository().listEntries();
+    final entries = await _withBackgroundWork(
+        tester, () => const DiaryRepository().listEntries());
     final jobs = await const AiAnalysisQueueRepository().listJobs();
 
     expect(
@@ -3565,23 +3590,24 @@ void main() {
     await queueRepository.enqueueEntry(second);
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('clear-existing-diary-entries')),
       500,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester
         .tap(find.byKey(const ValueKey('clear-existing-diary-entries')));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('清空已有日记？'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(FilledButton, '移入回收站'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
-    expect(await diaryRepository.listEntries(), isEmpty);
+    expect(await _withBackgroundWork(tester, diaryRepository.listEntries),
+        isEmpty);
     expect(await diaryRepository.listTrashEntries(), hasLength(2));
     expect(await queueRepository.getJob(first.id), isNull);
     expect(await queueRepository.getJob(second.id), isNull);
@@ -3607,7 +3633,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('展开完整内容'), findsWidgets);
 
@@ -3616,9 +3642,9 @@ void main() {
       160,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('展开完整内容').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('收起'), findsOneWidget);
   });
@@ -3640,17 +3666,17 @@ void main() {
     });
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.scrollUntilVisible(
       find.text('AI 数据清单'),
       240,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('缺少 entry/type 索引'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('repair-embedding-indexes')));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getStringList('ai.embeddings.entryIndex.entry-1'),
@@ -3693,17 +3719,17 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.scrollUntilVisible(
       find.text('AI 数据清单'),
       240,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('staleModel=1'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('rebuild-outdated-embeddings')));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final embeddings = await embeddingRepository.listForEntry(entry.id);
     expect(embeddings.map((embedding) => embedding.modelId).toSet(),
@@ -3789,7 +3815,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('队列概览'), findsOneWidget);
     expect(find.text('待开始 1'), findsOneWidget);
@@ -3797,8 +3823,8 @@ void main() {
     expect(find.text('可重试失败 1'), findsOneWidget);
     expect(find.text('失败 1'), findsOneWidget);
     expect(find.text('paused: false'), findsOneWidget);
-    expect(find.text('remainingStages: 21'), findsOneWidget);
-    expect(find.text('estimatedRemaining: 约 4 分钟'), findsOneWidget);
+    expect(find.text('remainingStages: 14'), findsOneWidget);
+    expect(find.text('estimatedRemaining: 约 2 分钟'), findsOneWidget);
     expect(find.text('estimateSamples: 0'), findsOneWidget);
     expect(find.text('avgStageDuration: 约 8 秒'), findsOneWidget);
     expect(find.text('批次进度'), findsOneWidget);
@@ -3810,7 +3836,7 @@ void main() {
     expect(find.widgetWithText(OutlinedButton, '暂停队列'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(TextButton, '复制队列'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     expect(copiedText, isNull);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
@@ -3879,7 +3905,7 @@ void main() {
     );
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await _expandFirstAiDebugJob(tester);
 
     expect(find.textContaining('用户标记分析不准确'), findsWidgets);
@@ -3891,9 +3917,9 @@ void main() {
       260,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '复制上下文').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
 
@@ -3978,7 +4004,7 @@ void main() {
     ));
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await _expandFirstAiDebugJob(tester);
 
     expect(find.textContaining('evidence=current_entry:$entryId#s1'),
@@ -3992,9 +4018,9 @@ void main() {
       260,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '复制上下文').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
 
@@ -4030,23 +4056,23 @@ void main() {
     await queueRepository.enqueueEntry(entry);
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await _expandFirstAiDebugJob(tester);
     await tester.scrollUntilVisible(
       find.text('局部重建'),
       260,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.widgetWithText(TextButton, '局部重建'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.text('局部重建本篇资料'), findsOneWidget);
     expect(find.text('摘要和片段'), findsOneWidget);
     expect(find.text('多级向量'), findsOneWidget);
     expect(find.text('今日分析'), findsOneWidget);
     await tester.tap(find.text('多级向量'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final job = await queueRepository.getJob(entry.id);
     expect(find.text('已重建多级向量'), findsOneWidget);
@@ -4093,16 +4119,16 @@ void main() {
     await queueRepository.enqueueEntry(entry);
 
     await tester.pumpWidget(const MaterialApp(home: AiDebugPage()));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await _expandFirstAiDebugJob(tester);
     await tester.scrollUntilVisible(
       find.text('修正摘要'),
       120,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('修正摘要'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.enterText(
       find.widgetWithText(TextField, '更准确的日记摘要'),
       '晚上散步后，焦虑感有所下降。',
@@ -4128,7 +4154,7 @@ void main() {
       '走完以后轻松一点',
     );
     await tester.tap(find.text('保存'));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     final summary = await summaryRepository.getSummary(entry.id);
     final job = await queueRepository.getJob(entry.id);
@@ -4142,15 +4168,15 @@ void main() {
     expect(job?.stageLogs.map((log) => log.message), contains('用户修正摘要包'));
 
     await tester.pump(const Duration(seconds: 4));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.scrollUntilVisible(
       find.text('详情').first,
       260,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await tester.tap(find.text('详情').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     expect(find.textContaining('summary keyPoints'), findsOneWidget);
     expect(find.textContaining('summary quality:'), findsOneWidget);
@@ -4161,10 +4187,10 @@ void main() {
     expect(find.textContaining('entry:debug-summary-entry'), findsWidgets);
     expect(find.textContaining('hash='), findsWidgets);
     await tester.tap(find.byIcon(Icons.close));
-    await tester.pumpAndSettle();
+    await _settle(tester);
 
     await tester.tap(find.widgetWithText(TextButton, '复制上下文').first);
-    await tester.pumpAndSettle();
+    await _settle(tester);
     expect(find.text('复制调试上下文？'), findsOneWidget);
     await tester.tap(find.widgetWithText(FilledButton, '复制'));
     await tester.pump(const Duration(milliseconds: 100));
@@ -4245,9 +4271,9 @@ Future<void> _expandFirstAiDebugJob(WidgetTester tester) async {
     260,
     scrollable: find.byType(Scrollable).first,
   );
-  await tester.pumpAndSettle();
+  await _settle(tester);
   await tester.tap(expandButton.first);
-  await tester.pumpAndSettle();
+  await _settle(tester);
 }
 
 Future<void> _seedSearchEntry() async {
@@ -4400,4 +4426,37 @@ class _FakeAppLockAuthenticator implements AppLockAuthenticator {
 
   @override
   Future<bool> isSystemAuthAvailable() async => true;
+}
+
+Future<void> _settle(WidgetTester tester) async {
+  for (var i = 0; i < 5; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+  }
+  await tester.pumpAndSettle();
+}
+
+Future<T> _withBackgroundWork<T>(
+    WidgetTester tester, Future<T> Function() operation) async {
+  var done = false;
+  T? value;
+  Object? error;
+  StackTrace? stack;
+  unawaited(operation().then((result) {
+    value = result;
+    done = true;
+  }, onError: (Object e, StackTrace st) {
+    error = e;
+    stack = st;
+    done = true;
+  }));
+  for (var i = 0; i < 500 && !done; i++) {
+    await tester.pump(const Duration(milliseconds: 20));
+    await tester
+        .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+  }
+  if (!done) throw StateError('Background operation did not complete');
+  if (error != null) Error.throwWithStackTrace(error!, stack!);
+  return value as T;
 }

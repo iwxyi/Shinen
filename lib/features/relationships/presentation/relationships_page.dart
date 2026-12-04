@@ -816,6 +816,8 @@ class _RelationshipCard extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             ExpansionTile(
+              key: PageStorageKey(
+                  'relationship-interactions-${profile.personName}'),
               tilePadding: EdgeInsets.zero,
               title: const Text('最近互动'),
               children: [

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/diary_entry.dart';
+import '../../../data/services/diary_background.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/stone_task.dart';
 import '../../../data/repositories/diary_repository.dart';
@@ -25,7 +26,7 @@ class _ShapingStonePageState extends State<ShapingStonePage> {
   Future<_StonePageData> _loadData() async {
     final insights = await _repository.listInsights();
     final tasks = await _taskRepository.listTasks();
-    final entries = await _diaryRepository.listEntries();
+    final progressHints = await _loadProgressHints(tasks);
     final taskSourceIds = tasks.map((task) => task.sourceEntryId).toSet();
     final candidates = [
       for (final insight in insights)
@@ -38,37 +39,53 @@ class _ShapingStonePageState extends State<ShapingStonePage> {
     return _StonePageData(
       tasks: tasks,
       candidates: candidates,
-      progressHints: {
-        for (final task in tasks) task.id: _progressHints(task, entries),
-      },
+      progressHints: progressHints,
     );
   }
 
-  List<_StoneProgressHint> _progressHints(
-    StoneTask task,
-    List<DiaryEntry> entries,
-  ) {
-    if (task.isCompleted) return const [];
-    final taskTokens = _tokens([
-      task.title,
-      task.description,
-      ...task.tags,
-    ].join(' '));
-    if (taskTokens.isEmpty) return const [];
-    final hints = <_StoneProgressHint>[];
-    for (final entry in entries) {
-      if (entry.id == task.sourceEntryId) continue;
-      if (entry.date.isBefore(task.createdAt)) continue;
-      final entryTokens = _tokens(entry.content);
-      final matched = taskTokens.where(entryTokens.contains).take(5).toList();
-      if (matched.length < 2) continue;
-      hints.add(_StoneProgressHint(
-        entry: entry,
-        matchedTokens: matched,
-      ));
+  Future<Map<String, List<_StoneProgressHint>>> _loadProgressHints(
+      List<StoneTask> tasks) async {
+    final active = tasks.where((task) => !task.isCompleted).toList();
+    final hints = {for (final task in tasks) task.id: <_StoneProgressHint>[]};
+    if (active.isEmpty) return hints;
+    final taskTokens = await tokenizeInBackground(active
+        .map((task) => [task.title, task.description, ...task.tags].join(' '))
+        .toList());
+    final dates = (await _diaryRepository.listEntryDates()).entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    for (var offset = 0; offset < dates.length; offset += 32) {
+      final pending =
+          active.where((task) => hints[task.id]!.length < 2).toList();
+      if (pending.isEmpty) break;
+      final ids = dates
+          .skip(offset)
+          .take(32)
+          .where((day) => pending.any((task) =>
+              day.key != task.sourceEntryId &&
+              day.value.compareTo(DiaryEntry.dateKey(task.createdAt)) >= 0))
+          .map((day) => day.key);
+      final entries = await _diaryRepository.getEntriesByIds(ids);
+      entries.sort((a, b) => b.date.compareTo(a.date));
+      final tokens = await tokenizeInBackground(
+          entries.map((entry) => entry.content).toList());
+      for (var i = 0; i < entries.length; i++) {
+        final entry = entries[i];
+        final entryTokens = tokens[i].toSet();
+        for (var j = 0; j < active.length; j++) {
+          final task = active[j];
+          if (hints[task.id]!.length >= 2 ||
+              entry.id == task.sourceEntryId ||
+              entry.date.isBefore(task.createdAt)) continue;
+          final matched =
+              taskTokens[j].where(entryTokens.contains).take(5).toList();
+          if (matched.length >= 2)
+            hints[task.id]!
+                .add(_StoneProgressHint(entry: entry, matchedTokens: matched));
+        }
+      }
+      await Future<void>.delayed(Duration.zero);
     }
-    hints.sort((a, b) => b.entry.date.compareTo(a.entry.date));
-    return hints.take(2).toList(growable: false);
+    return hints;
   }
 
   Future<void> _refresh() async {
@@ -696,22 +713,4 @@ class _StoneProgressHint {
 
   final DiaryEntry entry;
   final List<String> matchedTokens;
-}
-
-Set<String> _tokens(String text) {
-  final cleaned = text
-      .replaceAll(
-          RegExp(r'[\s\n\r\t，。！？；：、“”‘’（）《》【】,.!?;:#>*_`\[\](){}/\\-]+'), ' ')
-      .trim();
-  final tokens = <String>{};
-  for (final part in cleaned.split(' ')) {
-    final value = part.trim();
-    if (value.length >= 2) tokens.add(value);
-    if (value.length >= 4) {
-      for (var i = 0; i <= value.length - 2; i++) {
-        tokens.add(value.substring(i, i + 2));
-      }
-    }
-  }
-  return tokens;
 }

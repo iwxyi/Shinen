@@ -186,12 +186,7 @@ class _AccountPageState extends State<AccountPage> {
                         ? const Center(child: Text('没有匹配的模型'))
                         : LayoutBuilder(
                             builder: (context, constraints) => ListView(
-                              padding: EdgeInsets.symmetric(
-                                vertical: current == null
-                                    ? 0
-                                    : ((constraints.maxHeight - 44) / 2)
-                                        .clamp(0.0, double.infinity),
-                              ),
+                              padding: EdgeInsets.zero,
                               children: rows.map((row) {
                                 if (row is String) {
                                   final expanded = query.isNotEmpty ||
@@ -409,12 +404,12 @@ class _AccountPageState extends State<AccountPage> {
                       builder: (context, snapshot) => ListTile(
                         leading: const Icon(Icons.auto_awesome_outlined),
                         title: const Text('AI 点数'),
-                        subtitle: Text(
-                            snapshot.connectionState != ConnectionState.done
-                                ? '正在读取余额'
-                                : snapshot.hasError
-                                    ? '暂时无法读取余额'
-                                    : '可用余额 ${_aiPointsFormat.format(snapshot.data!)} 点'),
+                        subtitle: Text(snapshot.connectionState !=
+                                ConnectionState.done
+                            ? '正在读取余额'
+                            : snapshot.hasError
+                                ? '暂时无法读取余额'
+                                : '可用余额 ${_aiPointsFormat.format(snapshot.data!)} 点'),
                         trailing: const Icon(Icons.chevron_right),
                         onTap: () => Navigator.of(context).push<void>(
                           MaterialPageRoute<void>(
@@ -601,7 +596,8 @@ class _AiPointsHistoryState extends State<_AiPointsHistory> {
                     ? null
                     : Text(localizations.formatMediumDate(date)),
                 trailing: delta is num && delta.isFinite
-                    ? Text('${delta > 0 ? '+' : ''}${_aiPointsFormat.format(delta)} 点')
+                    ? Text(
+                        '${delta > 0 ? '+' : ''}${_aiPointsFormat.format(delta)} 点')
                     : null,
               );
             },

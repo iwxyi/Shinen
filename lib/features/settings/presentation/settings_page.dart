@@ -413,19 +413,24 @@ class _ThemeModeSection extends StatelessWidget {
   }
 }
 
-class _PaletteSection extends StatelessWidget {
+class _PaletteSection extends StatefulWidget {
   const _PaletteSection();
+
+  @override
+  State<_PaletteSection> createState() => _PaletteSectionState();
+}
+
+class _PaletteSectionState extends State<_PaletteSection> {
+  late final _palettes = <ThemePalette>[
+    themeController.palette,
+    ...AppTheme.palettes.where((p) => p.name != themeController.palette.name),
+  ].take(3).toList();
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: themeController,
       builder: (context, _) {
-        final palettes = <ThemePalette>[
-          themeController.palette,
-          ...AppTheme.palettes.where((p) => p.name != themeController.palette.name),
-        ].take(3);
-
         return Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -436,7 +441,7 @@ class _PaletteSection extends StatelessWidget {
                     style:
                         TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 12),
-                for (final palette in palettes)
+                for (final palette in _palettes)
                   _PaletteTile(
                     palette: palette,
                     selected: palette.name == themeController.palette.name,
@@ -448,7 +453,8 @@ class _PaletteSection extends StatelessWidget {
                   title: const Text('主题设置'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(builder: (_) => const _ThemeSettingsPage()),
+                    MaterialPageRoute<void>(
+                        builder: (_) => const _ThemeSettingsPage()),
                   ),
                 ),
               ],
@@ -477,7 +483,8 @@ class _ThemeSettingsPage extends StatelessWidget {
                 builder: (context, constraints) => Column(
                   children: [
                     ConstrainedBox(
-                      constraints: BoxConstraints(maxHeight: constraints.maxHeight * 0.48),
+                      constraints: BoxConstraints(
+                          maxHeight: constraints.maxHeight * 0.48),
                       child: SingleChildScrollView(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
                         child: _ThemePreview(palette: themeController.palette),
@@ -493,7 +500,8 @@ class _ThemeSettingsPage extends StatelessWidget {
                           final palette = AppTheme.palettes[index];
                           return _PaletteTile(
                             palette: palette,
-                            selected: palette.name == themeController.palette.name,
+                            selected:
+                                palette.name == themeController.palette.name,
                           );
                         },
                       ),

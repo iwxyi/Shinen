@@ -39,14 +39,14 @@ class _TraceStoneAppState extends State<TraceStoneApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    DiaryChangeBus.version.addListener(WebDavAutoSync.schedule);
+    DiaryChangeBus.syncVersion.addListener(WebDavAutoSync.schedule);
     unawaited(WebDavAutoSync.initialize());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    DiaryChangeBus.version.removeListener(WebDavAutoSync.schedule);
+    DiaryChangeBus.syncVersion.removeListener(WebDavAutoSync.schedule);
     WebDavAutoSync.cancel();
     super.dispose();
   }
@@ -84,11 +84,11 @@ class _TraceStoneAppState extends State<TraceStoneApp>
           navigatorObservers: [appRouteObserver],
           initialRoute: AppRoutes.home,
           builder: (context, child) {
-            return AppErrorOverlay(
-              child: AppLockGate(
-                key: _lockGateKey,
-                repository: widget.appLockRepository,
-                authenticator: widget.appLockAuthenticator,
+            return AppLockGate(
+              key: _lockGateKey,
+              repository: widget.appLockRepository,
+              authenticator: widget.appLockAuthenticator,
+              child: AppErrorOverlay(
                 child: child ?? const SizedBox.shrink(),
               ),
             );

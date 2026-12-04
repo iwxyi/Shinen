@@ -61,7 +61,7 @@ class AppRoutes {
       }
       return MaterialPageRoute(
         settings: settings,
-        builder: (_) => const DiaryEditPage(),
+        builder: (_) => DiaryEditPage(focusTitle: arguments == true),
       );
     }
     final builder = routes[settings.name];

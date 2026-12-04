@@ -1,3 +1,4 @@
+import 'diary_background.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -12,6 +13,7 @@ import '../models/webdav_config.dart';
 import '../repositories/diary_media_repository.dart';
 import '../repositories/diary_media_store.dart';
 import '../repositories/diary_repository.dart';
+import '../repositories/diary_change_bus.dart';
 import '../repositories/entry_summary_repository.dart';
 import '../repositories/insight_repository.dart';
 import '../repositories/webdav_config_repository.dart';
@@ -20,6 +22,8 @@ import 'webdav_client_factory.dart';
 import 'webdav_client_port.dart';
 import 'webdav_encrypted_client.dart';
 import 'webdav_diary_merge.dart';
+
+part 'webdav_incremental_sync.dart';
 
 class WebDavSyncService {
   static bool _syncing = false;
@@ -32,121 +36,7 @@ class WebDavSyncService {
     if (_syncing) throw const WebDavSyncException('同步正在进行');
     _syncing = true;
     try {
-      final root = await _configRepository.loadConfig();
-      _requireConfigured(root);
-      final client = _backupClient(root);
-      final transport = client.client;
-      if (transport is! WebDavConditionalClient) {
-        throw const WebDavSyncException('当前连接不支持条件同步');
-      }
-      await client.mkdirAll(root.normalizedRoot);
-      final revision = await (transport as WebDavConditionalClient)
-          .readVersion(_manifestPath(root));
-      final preview = await previewRestore();
-      if (preview.invalidFiles.isNotEmpty) {
-        throw const WebDavSyncException('云端日记文件损坏');
-      }
-      final local = {
-        for (final item in await _diaryRepository.listEntries()) item.id: item
-      };
-      final remote = {
-        for (final item in preview.allRemoteEntries) item.id: item
-      };
-      String digest(DiaryEntry item) =>
-          sha256.convert(utf8.encode(jsonEncode(item.toJson()))).toString();
-      final prefs = await SharedPreferences.getInstance();
-      final scope = sha256.convert(utf8.encode(jsonEncode(
-          [root.normalizedUrl, root.username, root.normalizedRoot])));
-      final key = 'webdav.baseline.$scope';
-      final baseline = Map<String, String>.from(
-          jsonDecode(prefs.getString(key) ?? '{}') as Map);
-      final plan = planWebDavDiaryMerge(
-          baseline: baseline, local: local, remote: remote, revision: digest);
-      final unresolved = plan.conflicts
-          .where((item) =>
-              !choices.containsKey(item.id) ||
-              reviewed[item.id] != conflictRevision(item))
-          .toList();
-      if (unresolved.isNotEmpty) return plan.conflicts;
-      final merged = Map.of(plan.entries);
-      final remoteSources = <String, DiaryEntry>{};
-      for (final item in plan.conflicts) {
-        final choice = choices[item.id]!;
-        final selected =
-            choice == WebDavConflictChoice.remote ? item.remote : item.local;
-        if (selected != null) merged[item.id] = selected;
-        if (choice == WebDavConflictChoice.both && item.remote != null) {
-          final id = const Uuid().v4();
-          final original = item.remote!;
-          final attachments = original.attachments.map((attachment) {
-            final name = attachment.relativePath.split('/').last;
-            return {
-              ...attachment.toJson(),
-              'entryId': id,
-              'relativePath': 'media/$id/$name'
-            };
-          }).toList();
-          merged[id] = DiaryEntry.fromJson(
-              {...original.toJson(), 'id': id, 'attachments': attachments});
-          remoteSources[id] = original;
-        }
-      }
-      final media = <String, Uint8List>{};
-      final updates = <DiaryEntry>[];
-      for (final item in merged.values) {
-        if (local[item.id] != null && digest(local[item.id]!) == digest(item))
-          continue;
-        updates.add(item);
-        final original = remoteSources[item.id] ?? remote[item.id]!;
-        for (var index = 0; index < original.attachments.length; index++) {
-          final source = original.attachments[index];
-          final bytes = await client
-              .read(_remoteMediaPath(preview.config, source.relativePath));
-          if (bytes.isEmpty) throw const WebDavSyncException('云端备份缺少附件');
-          media[item.attachments[index].relativePath] =
-              Uint8List.fromList(bytes);
-        }
-      }
-      final current = {
-        for (final item in await _diaryRepository.listEntries())
-          item.id: digest(item)
-      };
-      if (current.length != local.length ||
-          local.entries
-              .any((item) => current[item.key] != digest(item.value))) {
-        throw const WebDavSyncException('同步期间本机日记已更改，请重试');
-      }
-      final remoteChanged = merged.length != remote.length ||
-          merged.entries.any((item) =>
-              remote[item.key] == null ||
-              digest(remote[item.key]!) != digest(item.value));
-      if (remoteChanged) {
-        await _backupAll(
-            entriesOverride: merged.values.toList(),
-            mediaOverride: media,
-            expected: (root: root, etag: revision?.etag));
-      }
-      for (final item in updates) {
-        final live = await _diaryRepository.getEntryById(item.id);
-        if ((live == null ? null : digest(live)) != current[item.id]) {
-          throw const WebDavSyncException('同步期间本机日记已更改，请重试');
-        }
-        for (final attachment in item.attachments) {
-          await _mediaRepository.saveAttachmentBytes(
-              attachment: attachment, bytes: media[attachment.relativePath]!);
-        }
-        await _diaryRepository.saveImportedEntries([item]);
-      }
-      for (final item in local.values) {
-        if (merged.containsKey(item.id)) continue;
-        final live = await _diaryRepository.getEntryById(item.id);
-        if (live != null && digest(live) == digest(item)) {
-          await _diaryRepository.moveToTrash(item.id);
-        }
-      }
-      await prefs.setString(key,
-          jsonEncode(merged.map((id, item) => MapEntry(id, digest(item)))));
-      return [];
+      return await _synchronizeIncrementally(choices, reviewed);
     } finally {
       _syncing = false;
     }
@@ -179,7 +69,8 @@ class WebDavSyncService {
     final oldRoot = snapshotConfig.normalizedRoot;
     final newRoot = '${config.normalizedRoot}-password-${const Uuid().v4()}';
     final manifestPath = _manifestPath(snapshotConfig);
-    final manifest = jsonDecode(utf8.decode(await source.read(manifestPath)));
+    final manifest = await decodeJsonInBackground(
+        utf8.decode(await source.read(manifestPath)));
     if (manifest is! Map<String, dynamic> || manifest['entries'] is! List) {
       throw const WebDavSyncException('云端备份清单无效');
     }
@@ -190,7 +81,7 @@ class WebDavSyncService {
           path is String ? _manifestEntryPath(snapshotConfig, path) : null;
       if (entryPath == null) throw const WebDavSyncException('云端日记路径无效');
       final bytes = await source.read(entryPath);
-      final entry = _decodeEntry(bytes);
+      final entry = await _decodeEntry(bytes);
       if (entry == null) throw const WebDavSyncException('云端日记文件无效');
       paths.add(entryPath);
       item['path'] = entryPath.substring(oldRoot.length + 1);
@@ -250,7 +141,7 @@ class WebDavSyncService {
       return config;
     }
     if (bytes.isEmpty) return config;
-    final manifest = jsonDecode(utf8.decode(bytes));
+    final manifest = await decodeJsonInBackground(utf8.decode(bytes));
     if (manifest is! Map || !manifest.containsKey('snapshot')) return config;
     final snapshot = manifest['snapshot'];
     if (snapshot is! String || !RegExp(r'^[0-9a-f-]{36}$').hasMatch(snapshot)) {
@@ -484,7 +375,7 @@ class WebDavSyncService {
     for (final file in entryFiles) {
       final bytes = await client.read(file.path);
       scanned++;
-      final entry = _decodeEntry(bytes);
+      final entry = await _decodeEntry(bytes);
       if (entry == null) {
         invalidFiles.add(file.name);
       } else {
@@ -731,7 +622,7 @@ class WebDavSyncService {
     try {
       final bytes = await client.read(_manifestPath(config));
       if (bytes.isEmpty) return null;
-      final decoded = jsonDecode(utf8.decode(bytes));
+      final decoded = await decodeJsonInBackground(utf8.decode(bytes));
       if (decoded is! Map<String, dynamic>) return null;
       final rawEntries = decoded['entries'];
       if (rawEntries is! List) return null;
@@ -813,9 +704,12 @@ class WebDavSyncService {
 
   Future<Map<String, Object?>> _recoverablePreferencesSnapshot() async {
     final prefs = await SharedPreferences.getInstance();
-    final items = <String, Object?>{};
+    final items = <String, Object?>{
+      ...await _diaryRepository.exportAuxiliaryRecords(),
+    };
     for (final key in prefs.getKeys()) {
-      if (!_isRecoverablePreferenceKey(key)) continue;
+      if (!_isRecoverablePreferenceKey(key) || _isDiaryAuxiliaryKey(key))
+        continue;
       final value = prefs.get(key);
       if (value is String ||
           value is bool ||
@@ -834,7 +728,7 @@ class WebDavSyncService {
     final bytes = await client.read(_recoverablePreferencesPath(config));
     if (bytes.isEmpty) return 0;
     try {
-      final decoded = jsonDecode(utf8.decode(bytes));
+      final decoded = await decodeJsonInBackground(utf8.decode(bytes));
       if (decoded is! Map<String, dynamic>) return 0;
       final rawItems = decoded['items'];
       if (rawItems is! Map) return 0;
@@ -842,15 +736,23 @@ class WebDavSyncService {
       final remoteKeys = rawItems.keys.map((key) => key.toString()).toSet();
       if (replaceExisting) {
         for (final key in prefs.getKeys().where(_isRecoverablePreferenceKey)) {
-          if (!remoteKeys.contains(key)) {
+          if (!remoteKeys.contains(key) && !_isDiaryAuxiliaryKey(key)) {
             await prefs.remove(key);
           }
         }
       }
-      var restored = 0;
+      final diaryRecords = <String, String>{
+        for (final item in rawItems.entries)
+          if (_isDiaryAuxiliaryKey(item.key.toString()) && item.value is String)
+            item.key.toString(): item.value as String,
+      };
+      await _diaryRepository.restoreAuxiliaryRecords(diaryRecords,
+          replaceExisting: replaceExisting);
+      var restored = diaryRecords.length;
       for (final item in rawItems.entries) {
         final key = item.key.toString();
-        if (!_isRecoverablePreferenceKey(key)) continue;
+        if (!_isRecoverablePreferenceKey(key) || _isDiaryAuxiliaryKey(key))
+          continue;
         final value = item.value;
         if (value is String) {
           await prefs.setString(key, value);
@@ -883,7 +785,7 @@ class WebDavSyncService {
     final rows = <String>['日记 · ${files.length} 篇'];
     final bytes = await client.read(_manifestPath(config));
     if (bytes.isEmpty) return rows;
-    final manifest = jsonDecode(utf8.decode(bytes));
+    final manifest = await decodeJsonInBackground(utf8.decode(bytes));
     if (manifest is! Map) return rows;
     if (manifest['mediaCount'] is int) {
       rows.add('附件 · ${manifest['mediaCount']} 个');
@@ -906,7 +808,7 @@ class WebDavSyncService {
     final bytes = await client.read(_recoverablePreferencesPath(config));
     if (bytes.isEmpty) return 0;
     try {
-      final decoded = jsonDecode(utf8.decode(bytes));
+      final decoded = await decodeJsonInBackground(utf8.decode(bytes));
       if (decoded is! Map<String, dynamic>) return 0;
       final rawItems = decoded['items'];
       if (rawItems is! Map) return 0;
@@ -919,7 +821,12 @@ class WebDavSyncService {
     }
   }
 
+  bool _isDiaryAuxiliaryKey(String key) =>
+      (key.startsWith('diary.trash.') && key != 'diary.trash.index') ||
+      key.startsWith('diary.recovery.');
+
   bool _isRecoverablePreferenceKey(String key) {
+    if (_isDiaryAuxiliaryKey(key)) return true;
     const exactKeys = {
       'memory.entries.index',
       'calendar.memories.index',
@@ -950,9 +857,9 @@ class WebDavSyncService {
     return prefixes.any(key.startsWith);
   }
 
-  DiaryEntry? _decodeEntry(List<int> bytes) {
+  Future<DiaryEntry?> _decodeEntry(List<int> bytes) async {
     try {
-      final decoded = jsonDecode(utf8.decode(bytes));
+      final decoded = await decodeJsonInBackground(utf8.decode(bytes));
       if (decoded is! Map<String, dynamic>) return null;
       final entryJson = decoded['entry'];
       if (entryJson is Map<String, dynamic>) {

@@ -171,10 +171,10 @@ class AiAnalysisQueueRepository {
     final monthBatchLabel =
         batchLabel ?? '年度总结前置月度总结 ${_dateTimeLabel(DateTime.now())}';
     if (includeMonthSummaries) {
-      final entries = await _diaryRepository.listEntries();
-      final monthsWithEntries = entries
-          .where((entry) => entry.date.year == year)
-          .map((entry) => entry.date.month)
+      final dates = await _diaryRepository.listEntryDates();
+      final monthsWithEntries = dates.values.map(DateTime.parse)
+          .where((date) => date.year == year)
+          .map((date) => date.month)
           .toSet()
           .toList()
         ..sort();
@@ -273,10 +273,11 @@ class AiAnalysisQueueRepository {
       if (job.type == AiAnalysisJobType.yearSummary) {
         final year = _yearFromId(job.targetId);
         if (year == null) continue;
-        final months = (await _diaryRepository.listEntries())
-            .where((entry) =>
-                entry.date.year == year && entry.content.trim().isNotEmpty)
-            .map((entry) => entry.date.month)
+        final months = (await _diaryRepository.listEntryDates())
+            .values
+            .map(DateTime.parse)
+            .where((date) => date.year == year)
+            .map((date) => date.month)
             .toSet()
             .toList()
           ..sort();
@@ -313,7 +314,7 @@ class AiAnalysisQueueRepository {
     required String batchLabel,
     int limit = 200,
   }) async {
-    final entries = await _diaryRepository.listEntries();
+    final entries = await _diaryRepository.listEntriesForMonth(month);
     final scoped = entries.where((entry) {
       return entry.date.year == month.year &&
           entry.date.month == month.month &&
@@ -451,10 +452,21 @@ class AiAnalysisQueueRepository {
     return jobs;
   }
 
-  Future<AiAnalysisQueueSnapshot> snapshot() async {
+  Future<AiAnalysisQueueSnapshot> snapshot({bool liveDisplay = false}) async {
     await markStaleRunningIncomplete();
     final jobs = await listJobs();
     final paused = await isPaused();
+    final runningJob = jobs
+        .where((job) => job.state == AiAnalysisJobState.running)
+        .firstOrNull;
+    if (liveDisplay && runningJob != null) {
+      return AiAnalysisQueueSnapshot(
+        jobs: jobs,
+        currentJob: runningJob,
+        isPaused: paused,
+        dependencyReasons: const {},
+      );
+    }
     final dependencyReasons = await _dependencyReasons(jobs);
     final currentJob = paused
         ? jobs
@@ -498,6 +510,8 @@ class AiAnalysisQueueRepository {
     await markStaleRunningIncomplete();
     if (await isPaused()) return null;
     final jobs = await listJobs();
+    final first = jobs.where((job) => job.canRun).firstOrNull;
+    if (first == null || first.type == AiAnalysisJobType.diary) return first;
     final dependencyReasons = await _dependencyReasons(jobs);
     return jobs
         .where((job) => job.canRun && !dependencyReasons.containsKey(job.id))
@@ -621,9 +635,7 @@ class AiAnalysisQueueRepository {
             job.type == AiAnalysisJobType.yearSummary));
     if (periodJobs.isEmpty) return const {};
     final reasons = <String, String>{};
-    final entries = {
-      for (final entry in await _diaryRepository.listEntries()) entry.id: entry,
-    };
+    final dates = await _diaryRepository.listEntryDates();
     final monthJobs = <String, AiAnalysisJob>{
       for (final job
           in jobs.where((job) => job.type == AiAnalysisJobType.monthSummary))
@@ -640,8 +652,8 @@ class AiAnalysisQueueRepository {
         if (month == null) continue;
         var blockedEntries = 0;
         final failedEntries = <AiAnalysisJob>[];
-        for (final entry in entries.values.where((entry) =>
-            entry.date.year == month.year && entry.date.month == month.month)) {
+        final monthEntries = await _diaryRepository.listEntriesForMonth(month);
+        for (final entry in monthEntries) {
           final summary = await _summaryRepository.getSummary(entry.id);
           if (summary == null ||
               !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)) {
@@ -669,9 +681,10 @@ class AiAnalysisQueueRepository {
       } else if (job.type == AiAnalysisJobType.yearSummary) {
         final year = _yearFromId(job.targetId);
         if (year == null) continue;
-        final monthIndexes = entries.values
-            .where((entry) => entry.date.year == year)
-            .map((entry) => entry.date.month)
+        final monthIndexes = dates.values
+            .map(DateTime.parse)
+            .where((date) => date.year == year)
+            .map((date) => date.month)
             .toSet()
             .toList()
           ..sort();

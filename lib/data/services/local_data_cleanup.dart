@@ -73,15 +73,7 @@ Future<Map<LocalDataKind, String>> loadLocalDataCounts() async {
   int count(String prefix, {Set<String> exclude = const {}}) => keys
       .where((key) => key.startsWith(prefix) && !exclude.contains(key))
       .length;
-  Set<String> diaryIdsFor(List<String> prefixes) => {
-        for (final prefix in prefixes)
-          for (final key in keys)
-            if (key.startsWith(prefix) && key != '${prefix}index')
-              key.substring(prefix.length),
-      };
-  final trashIds = diaryIdsFor(['diary.trash.']);
-  final diaryIds = diaryIdsFor(['diary.entries.', 'diary.recovery.'])
-    ..removeAll(trashIds);
+  final diaryCounts = await const DiaryRepository().recordCounts();
   final summaries = await const PeriodSummaryRepository().listSummaries();
   int countPeriods(String prefix) => summaries
       .map((summary) => summary.id)
@@ -105,8 +97,8 @@ Future<Map<LocalDataKind, String>> loadLocalDataCounts() async {
         key.substring('diary.insights.'.length),
   };
   return {
-    LocalDataKind.diaries: '${diaryIds.length} 篇',
-    LocalDataKind.trash: '${trashIds.length} 篇',
+    LocalDataKind.diaries: '${diaryCounts['diaries']} 篇',
+    LocalDataKind.trash: '${diaryCounts['trash']} 篇',
     LocalDataKind.daily: '${dailyIds.length} 篇日记',
     LocalDataKind.embeddings:
         '${vectors.fold<int>(0, (sum, items) => sum + items.length)} 条',
@@ -177,8 +169,25 @@ Future<List<String>> loadLocalDataPreview(LocalDataKind kind) async {
         ? ['用户画像']
         : [];
   }
+  if (kind == LocalDataKind.diaries) {
+    final items = <String, DiaryEntry>{};
+    final trashIds =
+        (await diaries.listTrashEntries()).map((item) => item.entry.id).toSet();
+    await for (final page in diaries.scanEntries()) {
+      for (final entry in page) {
+        items[entry.id] = entry;
+        if (items.length >= 100)
+          return items.values.map(_diaryPreview).toList();
+      }
+    }
+    for (final draft in await diaries.listRecoverySnapshots()) {
+      if (!trashIds.contains(draft.id))
+        items.putIfAbsent(draft.id, () => draft);
+      if (items.length >= 100) break;
+    }
+    return items.values.map(_diaryPreview).toList();
+  }
   final prefixes = switch (kind) {
-    LocalDataKind.diaries => ['diary.entries.', 'diary.recovery.'],
     LocalDataKind.daily => [
         'diary.insights.status.',
         'diary.insights.',
@@ -194,8 +203,6 @@ Future<List<String>> loadLocalDataPreview(LocalDataKind kind) async {
       if (!key.startsWith(prefix)) continue;
       final id = key.substring(prefix.length);
       if (const {'index', 'last', 'latest'}.contains(id)) break;
-      if (kind == LocalDataKind.diaries && keys.contains('diary.trash.$id'))
-        break;
       if (items.containsKey(id)) break;
       final diary = kind == LocalDataKind.diaries || kind == LocalDataKind.daily
           ? await diaries.getEntryById(id)

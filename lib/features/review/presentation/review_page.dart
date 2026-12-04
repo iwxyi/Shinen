@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -43,19 +44,51 @@ bool _isVisibleLocation(String value) {
 }
 
 class ReviewPage extends StatefulWidget {
-  const ReviewPage({super.key});
+  const ReviewPage({super.key, this.active = true, this.activity});
+
+  final bool active;
+  final ValueListenable<bool>? activity;
 
   @override
   State<ReviewPage> createState() => _ReviewPageState();
 }
 
 class _ReviewPageState extends State<ReviewPage> {
+  bool _routeCurrent = true;
+  bool _entriesDirty = false;
+
+  bool get _visible =>
+      (widget.activity?.value ?? widget.active) && _routeCurrent;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    _flushRefresh();
+  }
+
+  @override
+  void didUpdateWidget(covariant ReviewPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activity != widget.activity) {
+      oldWidget.activity?.removeListener(_flushRefresh);
+      widget.activity?.addListener(_flushRefresh);
+    }
+    _flushRefresh();
+  }
+
+  void _flushRefresh() {
+    if (!_visible) return;
+    if (_entriesDirty) _refreshEntries();
+  }
+
   final _repository = const DiaryRepository();
   int _selectedIndex = 2;
 
   @override
   void initState() {
     super.initState();
+    widget.activity?.addListener(_flushRefresh);
     DiaryChangeBus.version.addListener(_refreshEntries);
     _loadViewPreference();
     _loadEntries(showLoading: true);
@@ -66,6 +99,7 @@ class _ReviewPageState extends State<ReviewPage> {
     final selectedIndex = _safeGetInt(prefs, 'review.selectedIndex');
     if (selectedIndex == null || !mounted) return;
     setState(() => _selectedIndex = selectedIndex.clamp(0, 2));
+    _loadEntries();
   }
 
   Future<void> _saveViewPreference(int index) async {
@@ -84,11 +118,17 @@ class _ReviewPageState extends State<ReviewPage> {
 
   @override
   void dispose() {
+    widget.activity?.removeListener(_flushRefresh);
     DiaryChangeBus.version.removeListener(_refreshEntries);
     super.dispose();
   }
 
   void _refreshEntries() {
+    if (!_visible) {
+      _entriesDirty = true;
+      return;
+    }
+    _entriesDirty = false;
     _loadEntries();
   }
 
@@ -98,6 +138,23 @@ class _ReviewPageState extends State<ReviewPage> {
       DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
   final Set<String> _selectedIds = <String>{};
   List<DiaryEntry> _entries = const [];
+  Map<String, String> _entryDates = const {};
+  Map<String, int> _dayCounts = const {};
+  int _loadedDayCount = 14;
+  bool _loadingMore = false;
+
+  Future<void> _loadMoreEntries() async {
+    if (_loadingMore || _selectedIndex != 2) return;
+    if (_loadedDayCount >= _dayCounts.length) return;
+    _loadingMore = true;
+    _loadedDayCount += 14;
+    try {
+      await _loadEntries();
+    } finally {
+      _loadingMore = false;
+    }
+  }
+
   Object? _entriesError;
   bool _isLoadingEntries = true;
   int _entriesLoadGeneration = 0;
@@ -128,18 +185,14 @@ class _ReviewPageState extends State<ReviewPage> {
       _toggleSelection(id);
       return;
     }
-    Navigator.of(context)
-        .pushNamed(AppRoutes.diaryEditPath(id),
-            arguments: DiaryReadingSequence(id, [
-              for (final entry in _entries)
-                if (_selectedIndex != 0 || entry.date.year == _selectedYear || entry.id == id)
-                  entry.id,
-            ]))
-        .then((_) {
-      if (mounted) {
-        _loadEntries();
-      }
-    });
+    Navigator.of(context).pushNamed(AppRoutes.diaryEditPath(id),
+        arguments: DiaryReadingSequence(id, [
+          for (final item in _entryDates.entries)
+            if (_selectedIndex != 0 ||
+                item.value.startsWith('$_selectedYear-') ||
+                item.key == id)
+              item.key,
+        ]));
   }
 
   void _startSelection(String id) => _toggleSelection(id);
@@ -156,14 +209,46 @@ class _ReviewPageState extends State<ReviewPage> {
       });
     }
     try {
-      final entries = await _repository.listEntries();
+      final dates = _selectedIndex == 1
+          ? await _repository.entryDatesForMonth(_selectedMonth)
+          : await _repository.listEntryDates();
+      final counts = <String, int>{};
+      for (final day in dates.values) {
+        counts.update(day, (count) => count + 1, ifAbsent: () => 1);
+      }
+      final days = counts.keys.toList()..sort((a, b) => b.compareTo(a));
+      final List<DiaryEntry> entries;
+      if (_selectedIndex == 0 || days.isEmpty) {
+        entries = [];
+      } else {
+        final wantedDays = _selectedIndex == 1
+            ? {DiaryEntry.dateKey(_selectedDay)}
+            : days.take(_loadedDayCount).toSet();
+        final wantedIds = dates.entries
+            .where((item) => wantedDays.contains(item.value))
+            .map((item) => item.key)
+            .toSet();
+        final reusable = <String, DiaryEntry>{
+          if (!showLoading && _loadingMore)
+            for (final entry in _entries)
+              if (wantedIds.contains(entry.id)) entry.id: entry,
+        };
+        final loaded = await _repository
+            .getEntriesByIds(wantedIds.difference(reusable.keys.toSet()));
+        entries = [...reusable.values, ...loaded]..sort((a, b) {
+            final date = b.date.compareTo(a.date);
+            return date == 0 ? b.createdAt.compareTo(a.createdAt) : date;
+          });
+      }
       if (!mounted || generation != _entriesLoadGeneration) return;
       setState(() {
         _entries = entries;
+        _entryDates = dates;
+        _dayCounts = counts;
         _entriesError = null;
         _isLoadingEntries = false;
         if (_selectedIds.isNotEmpty) {
-          final ids = entries.map((entry) => entry.id).toSet();
+          final ids = dates.keys.toSet();
           _selectedIds.removeWhere((id) => !ids.contains(id));
         }
       });
@@ -202,6 +287,7 @@ class _ReviewPageState extends State<ReviewPage> {
                 onChanged: (index) {
                   setState(() => _selectedIndex = index);
                   _saveViewPreference(index);
+                  _loadEntries(showLoading: true);
                 },
               ),
         actionsPadding: const EdgeInsets.only(right: 12),
@@ -241,10 +327,10 @@ class _ReviewPageState extends State<ReviewPage> {
         ),
       );
     }
-    if (_isLoadingEntries && _entries.isEmpty) {
+    if (_isLoadingEntries && _dayCounts.isEmpty) {
       return _ReviewLoadingPlaceholder(selectedIndex: _selectedIndex);
     }
-    if (_entries.isEmpty) {
+    if (_dayCounts.isEmpty && _selectedIndex != 1) {
       final theme = Theme.of(context);
       return Center(
         child: Padding(
@@ -262,6 +348,7 @@ class _ReviewPageState extends State<ReviewPage> {
     if (_selectedIndex == 2) {
       return _DayTimeline(
         key: const PageStorageKey('review-day-timeline'),
+        onLoadMore: _loadMoreEntries,
         entries: _entries,
         onOpenEntry: _openEntry,
         onLongSelectEntry: _startSelection,
@@ -269,9 +356,13 @@ class _ReviewPageState extends State<ReviewPage> {
       );
     }
 
-    final availableYears = _entries.map((e) => e.date.year).toSet().toList()
+    final availableYears = _dayCounts.keys
+        .map((day) => DateTime.parse(day).year)
+        .toSet()
+        .toList()
       ..sort((a, b) => b.compareTo(a));
-    if (_selectedYear == null || !availableYears.contains(_selectedYear)) {
+    if (availableYears.isNotEmpty &&
+        (_selectedYear == null || !availableYears.contains(_selectedYear))) {
       _selectedYear = availableYears.first;
     }
     return CustomScrollView(
@@ -281,23 +372,31 @@ class _ReviewPageState extends State<ReviewPage> {
           sliver: SliverToBoxAdapter(
             child: _selectedIndex == 0
                 ? _YearList(
-                    entries: _entries,
+                    dayCounts: _dayCounts,
                     selectedYear: _selectedYear!,
                     onSelectYear: (year) =>
                         setState(() => _selectedYear = year),
                     onOpenEntry: _openEntry,
                     onLongSelectEntry: _startSelection,
-                    selectedIds: _selectedIds,
+                    selectedIds: {
+                      for (final id in _selectedIds)
+                        if (_entryDates[id] case final day?) day,
+                    },
                   )
                 : _MonthCalendar(
+                    dayCounts: _dayCounts,
                     entries: _entries,
                     selectedMonth: _selectedMonth,
                     selectedDay: _selectedDay,
                     onChangeMonth: (month) => setState(() {
                       _selectedMonth = month;
                       _selectedDay = DateTime(month.year, month.month, 1);
+                      _loadEntries();
                     }),
-                    onSelectDay: (day) => setState(() => _selectedDay = day),
+                    onSelectDay: (day) {
+                      setState(() => _selectedDay = day);
+                      _loadEntries();
+                    },
                     onOpenEntry: _openEntry,
                     onLongSelectEntry: _startSelection,
                     selectedIds: _selectedIds,
@@ -820,7 +919,7 @@ class _EntryPreviewPage extends StatelessWidget {
                   onPressed: onPrevious,
                 ),
                 const SizedBox(width: 10),
-                Expanded(
+                Flexible(
                   child: FilledButton.icon(
                     onPressed: onOpenEntry,
                     icon: const Icon(Icons.open_in_new),
@@ -1058,14 +1157,14 @@ enum _YearHeatmapMode { months, continuous }
 
 class _YearList extends StatefulWidget {
   const _YearList(
-      {required this.entries,
+      {required this.dayCounts,
       required this.selectedYear,
       required this.onSelectYear,
       required this.onOpenEntry,
       required this.onLongSelectEntry,
       required this.selectedIds});
 
-  final List<DiaryEntry> entries;
+  final Map<String, int> dayCounts;
   final int selectedYear;
   final ValueChanged<int> onSelectYear;
   final ValueChanged<String> onOpenEntry;
@@ -1079,8 +1178,9 @@ class _YearList extends StatefulWidget {
 class _YearListState extends State<_YearList> {
   _YearHeatmapMode? _mode;
 
-  Future<void> _openEntryPreview(List<DiaryEntry> entries) async {
-    if (entries.isEmpty) return;
+  Future<void> _openEntryPreview(DateTime date) async {
+    final entries = await const DiaryRepository().getEntriesForDate(date);
+    if (entries.isEmpty || !mounted) return;
     await showDialog<void>(
       context: context,
       builder: (context) => _EntryPreviewDialog(
@@ -1093,29 +1193,22 @@ class _YearListState extends State<_YearList> {
   @override
   Widget build(BuildContext context) {
     final counts = <int, int>{};
-    for (final entry in widget.entries) {
-      counts.update(entry.date.year, (value) => value + 1, ifAbsent: () => 1);
+    for (final day in widget.dayCounts.entries) {
+      counts.update(DateTime.parse(day.key).year, (value) => value + day.value,
+          ifAbsent: () => day.value);
     }
     final years = counts.keys.toList()..sort((a, b) => b.compareTo(a));
-    final yearEntries = widget.entries
-        .where((e) => e.date.year == widget.selectedYear)
-        .toList()
-      ..sort((a, b) => b.date.compareTo(a.date));
-    final dayGroups = <String, List<DiaryEntry>>{};
-    for (final entry in yearEntries) {
-      dayGroups.putIfAbsent(entry.dayKey, () => []).add(entry);
-    }
-    for (final dayEntries in dayGroups.values) {
-      dayEntries.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    }
-
+    final dayGroups = <String, int>{
+      for (final day in widget.dayCounts.entries)
+        if (day.key.startsWith('${widget.selectedYear}-')) day.key: day.value,
+    };
     final activeDays = dayGroups.length;
     final longestStreak = _longestYearStreak(dayGroups.keys);
     final busiestDay = dayGroups.entries.toList()
-      ..sort((a, b) => b.value.length.compareTo(a.value.length));
+      ..sort((a, b) => b.value.compareTo(a.value));
     final busiestLabel = busiestDay.isEmpty
         ? '无'
-        : '${DateTime.parse(busiestDay.first.key).month}月${DateTime.parse(busiestDay.first.key).day}日 · ${busiestDay.first.value.length}篇';
+        : '${DateTime.parse(busiestDay.first.key).month}月${DateTime.parse(busiestDay.first.key).day}日 · ${busiestDay.first.value}篇';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1134,7 +1227,7 @@ class _YearListState extends State<_YearList> {
         ),
         const SizedBox(height: 16),
         _YearStats(
-          entryCount: yearEntries.length,
+          entryCount: counts[widget.selectedYear] ?? 0,
           activeDays: activeDays,
           longestStreak: longestStreak,
           busiestLabel: busiestLabel,
@@ -1144,7 +1237,7 @@ class _YearListState extends State<_YearList> {
           summaryKey: PeriodSummaryRepository.yearId(widget.selectedYear),
           type: PeriodSummaryType.year,
           period: DateTime(widget.selectedYear),
-          entries: widget.entries,
+          entries: const [],
         ),
         const SizedBox(height: 16),
         LayoutBuilder(
@@ -1165,9 +1258,11 @@ class _YearListState extends State<_YearList> {
                 ),
                 segments: const [
                   ButtonSegment(
-                      value: _YearHeatmapMode.months, label: Text('月份')),
+                      value: _YearHeatmapMode.months,
+                      label: Text('月份', softWrap: false)),
                   ButtonSegment(
-                      value: _YearHeatmapMode.continuous, label: Text('全年')),
+                      value: _YearHeatmapMode.continuous,
+                      label: Text('全年', softWrap: false)),
                 ],
                 selected: {effectiveMode},
                 onSelectionChanged: (value) =>
@@ -1323,9 +1418,9 @@ class _YearMonthHeatmap extends StatelessWidget {
 
   final int year;
   final int month;
-  final Map<String, List<DiaryEntry>> dayGroups;
+  final Map<String, int> dayGroups;
   final Set<String> selectedIds;
-  final ValueChanged<List<DiaryEntry>> onOpenEntries;
+  final ValueChanged<DateTime> onOpenEntries;
   final ValueChanged<String> onLongSelectEntry;
 
   @override
@@ -1334,9 +1429,8 @@ class _YearMonthHeatmap extends StatelessWidget {
     final metrics = _MonthHeatmapMetrics(year: year, month: month);
     final monthEntryCount = [
       for (var day = 1; day <= metrics.daysInMonth; day++)
-        ...dayGroups[DiaryEntry.dateKey(DateTime(year, month, day))] ??
-            const <DiaryEntry>[],
-    ].length;
+        dayGroups[DiaryEntry.dateKey(DateTime(year, month, day))] ?? 0,
+    ].fold<int>(0, (sum, count) => sum + count);
 
     return Card(
       elevation: 0,
@@ -1362,32 +1456,21 @@ class _YearMonthHeatmap extends StatelessWidget {
             LayoutBuilder(
               builder: (context, constraints) {
                 final size = metrics.sizeForWidth(constraints.maxWidth);
-                return GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTapDown: (details) {
-                    final day = metrics.dayAt(details.localPosition, size);
-                    if (day == null) return;
-                    final entries = dayGroups[
-                        DiaryEntry.dateKey(DateTime(year, month, day))];
-                    if (entries == null || entries.isEmpty) return;
-                    onOpenEntries(entries);
-                  },
-                  onLongPressStart: (details) {
-                    final day = metrics.dayAt(details.localPosition, size);
-                    if (day == null) return;
-                    final entries = dayGroups[
-                        DiaryEntry.dateKey(DateTime(year, month, day))];
-                    if (entries == null || entries.isEmpty) return;
-                    onLongSelectEntry(entries.first.id);
-                  },
-                  child: CustomPaint(
-                    size: size,
-                    painter: _MonthHeatmapPainter(
-                      metrics: metrics,
-                      dayGroups: dayGroups,
-                      selectedIds: selectedIds,
-                      colorScheme: colorScheme,
-                    ),
+                return _HeatmapGrid(
+                  size: size,
+                  dates: [
+                    for (var day = 1; day <= metrics.daysInMonth; day++)
+                      DateTime(year, month, day),
+                  ],
+                  rectForDate: (date) => metrics.rectForDay(date.day, size),
+                  dayGroups: dayGroups,
+                  onOpenEntries: onOpenEntries,
+                  onLongSelectEntry: onLongSelectEntry,
+                  painter: _MonthHeatmapPainter(
+                    metrics: metrics,
+                    dayGroups: dayGroups,
+                    selectedIds: selectedIds,
+                    colorScheme: colorScheme,
                   ),
                 );
               },
@@ -1408,9 +1491,9 @@ class _YearContinuousHeatmap extends StatelessWidget {
       required this.onLongSelectEntry});
 
   final int year;
-  final Map<String, List<DiaryEntry>> dayGroups;
+  final Map<String, int> dayGroups;
   final Set<String> selectedIds;
-  final ValueChanged<List<DiaryEntry>> onOpenEntries;
+  final ValueChanged<DateTime> onOpenEntries;
   final ValueChanged<String> onLongSelectEntry;
 
   @override
@@ -1429,34 +1512,88 @@ class _YearContinuousHeatmap extends StatelessWidget {
             final size = metrics.sizeForWidth(paintWidth);
             return SingleChildScrollView(
               scrollDirection: Axis.horizontal,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTapDown: (details) {
-                  final date = metrics.dateAt(details.localPosition, size);
-                  if (date == null) return;
-                  final entries = dayGroups[DiaryEntry.dateKey(date)];
-                  if (entries == null || entries.isEmpty) return;
-                  onOpenEntries(entries);
-                },
-                onLongPressStart: (details) {
-                  final date = metrics.dateAt(details.localPosition, size);
-                  if (date == null) return;
-                  final entries = dayGroups[DiaryEntry.dateKey(date)];
-                  if (entries == null || entries.isEmpty) return;
-                  onLongSelectEntry(entries.first.id);
-                },
-                child: CustomPaint(
-                  size: size,
-                  painter: _ContinuousHeatmapPainter(
-                    metrics: metrics,
-                    dayGroups: dayGroups,
-                    selectedIds: selectedIds,
-                    colorScheme: colorScheme,
-                  ),
+              child: _HeatmapGrid(
+                size: size,
+                dates: [
+                  for (var day = 1; day <= metrics.daysInYear; day++)
+                    DateTime(year, 1, day),
+                ],
+                rectForDate: (date) => metrics.rectForDate(date, size),
+                dayGroups: dayGroups,
+                onOpenEntries: onOpenEntries,
+                onLongSelectEntry: onLongSelectEntry,
+                painter: _ContinuousHeatmapPainter(
+                  metrics: metrics,
+                  dayGroups: dayGroups,
+                  selectedIds: selectedIds,
+                  colorScheme: colorScheme,
                 ),
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+class _HeatmapGrid extends StatelessWidget {
+  const _HeatmapGrid({
+    required this.size,
+    required this.dates,
+    required this.rectForDate,
+    required this.dayGroups,
+    required this.onOpenEntries,
+    required this.onLongSelectEntry,
+    required this.painter,
+  });
+
+  final Size size;
+  final List<DateTime> dates;
+  final Rect Function(DateTime) rectForDate;
+  final Map<String, int> dayGroups;
+  final ValueChanged<DateTime> onOpenEntries;
+  final ValueChanged<String> onLongSelectEntry;
+  final CustomPainter painter;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return SizedBox.fromSize(
+      size: size,
+      child: Stack(
+        children: [
+          Positioned.fill(child: CustomPaint(painter: painter)),
+          for (final date in dates)
+            Positioned.fromRect(
+              rect: rectForDate(date),
+              child: _buildCell(date, colors),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCell(DateTime date, ColorScheme colors) {
+    final key = DiaryEntry.dateKey(date);
+    final count = dayGroups[key] ?? 0;
+    return Tooltip(
+      message: '$key · $count 篇日记',
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(4),
+          hoverColor: colors.onSurface.withValues(alpha: 0.22),
+          splashColor: colors.onSurface.withValues(alpha: 0.30),
+          onTap: count == 0 ? null : () => onOpenEntries(date),
+          onLongPress: count == 0
+              ? null
+              : () async {
+                  final entries =
+                      await const DiaryRepository().getEntriesForDate(date);
+                  if (entries.isNotEmpty) onLongSelectEntry(entries.first.id);
+                },
+          child: const SizedBox.expand(),
         ),
       ),
     );
@@ -1559,7 +1696,7 @@ class _MonthHeatmapPainter extends CustomPainter {
       required this.colorScheme});
 
   final _MonthHeatmapMetrics metrics;
-  final Map<String, List<DiaryEntry>> dayGroups;
+  final Map<String, int> dayGroups;
   final Set<String> selectedIds;
   final ColorScheme colorScheme;
 
@@ -1567,13 +1704,12 @@ class _MonthHeatmapPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     for (var day = 1; day <= metrics.daysInMonth; day++) {
       final date = DateTime(metrics.year, metrics.month, day);
-      final entries =
-          dayGroups[DiaryEntry.dateKey(date)] ?? const <DiaryEntry>[];
-      final selected = entries.any((entry) => selectedIds.contains(entry.id));
+      final count = dayGroups[DiaryEntry.dateKey(date)] ?? 0;
+      final selected = selectedIds.contains(DiaryEntry.dateKey(date));
       _paintHeatmapCell(
         canvas: canvas,
         rect: metrics.rectForDay(day, size),
-        count: entries.length,
+        count: count,
         selected: selected,
         colorScheme: colorScheme,
         label: '$day',
@@ -1597,7 +1733,7 @@ class _ContinuousHeatmapPainter extends CustomPainter {
       required this.colorScheme});
 
   final _ContinuousHeatmapMetrics metrics;
-  final Map<String, List<DiaryEntry>> dayGroups;
+  final Map<String, int> dayGroups;
   final Set<String> selectedIds;
   final ColorScheme colorScheme;
 
@@ -1622,13 +1758,12 @@ class _ContinuousHeatmapPainter extends CustomPainter {
 
     for (var i = 0; i < metrics.daysInYear; i++) {
       final date = DateTime(metrics.year).add(Duration(days: i));
-      final entries =
-          dayGroups[DiaryEntry.dateKey(date)] ?? const <DiaryEntry>[];
-      final selected = entries.any((entry) => selectedIds.contains(entry.id));
+      final count = dayGroups[DiaryEntry.dateKey(date)] ?? 0;
+      final selected = selectedIds.contains(DiaryEntry.dateKey(date));
       _paintHeatmapCell(
         canvas: canvas,
         rect: metrics.rectForDate(date, size),
-        count: entries.length,
+        count: count,
         selected: selected,
         colorScheme: colorScheme,
       );
@@ -1651,16 +1786,10 @@ void _paintHeatmapCell({
   required ColorScheme colorScheme,
   String? label,
 }) {
-  final alpha = switch (count) {
-    0 => 0.0,
-    1 => 0.18,
-    2 => 0.32,
-    3 || 4 => 0.48,
-    _ => 0.66,
-  };
-  final fill = count == 0
-      ? colorScheme.surfaceContainerHighest.withValues(alpha: 0.45)
-      : colorScheme.primary.withValues(alpha: alpha);
+  const light = [0xffebedf0, 0xff9be9a8, 0xff40c463, 0xff30a14e, 0xff216e39];
+  const dark = [0xff21262d, 0xff0e4429, 0xff006d32, 0xff26a641, 0xff39d353];
+  final palette = colorScheme.brightness == Brightness.dark ? dark : light;
+  final fill = Color(palette[math.min(count, 4)]);
   final radius = Radius.circular(rect.width < 12 ? 3 : 5);
   final rrect = RRect.fromRectAndRadius(rect, radius);
   canvas.drawRRect(rrect, Paint()..color = fill);
@@ -1678,8 +1807,11 @@ void _paintHeatmapCell({
     text: TextSpan(
       text: label,
       style: TextStyle(
-        color:
-            count == 0 ? colorScheme.onSurfaceVariant : colorScheme.onSurface,
+        color: count == 0
+            ? colorScheme.onSurfaceVariant
+            : fill.computeLuminance() > 0.18
+                ? Colors.black
+                : Colors.white,
         fontSize: rect.width < 28 ? 9 : 10,
       ),
     ),
@@ -1698,6 +1830,7 @@ void _paintHeatmapCell({
 class _MonthCalendar extends StatelessWidget {
   const _MonthCalendar(
       {required this.entries,
+      required this.dayCounts,
       required this.selectedMonth,
       required this.selectedDay,
       required this.onChangeMonth,
@@ -1707,6 +1840,7 @@ class _MonthCalendar extends StatelessWidget {
       required this.selectedIds});
 
   final List<DiaryEntry> entries;
+  final Map<String, int> dayCounts;
   final DateTime selectedMonth;
   final DateTime selectedDay;
   final ValueChanged<DateTime> onChangeMonth;
@@ -1721,15 +1855,12 @@ class _MonthCalendar extends StatelessWidget {
     final daysInMonth =
         DateTime(selectedMonth.year, selectedMonth.month + 1, 0).day;
     final leading = firstDay.weekday - 1;
-    final entriesInMonth = entries
-        .where((e) =>
-            e.date.year == selectedMonth.year &&
-            e.date.month == selectedMonth.month)
-        .toList();
-    final counts = <int, int>{};
-    for (final entry in entriesInMonth) {
-      counts.update(entry.date.day, (value) => value + 1, ifAbsent: () => 1);
-    }
+    final counts = <int, int>{
+      for (final item in dayCounts.entries)
+        if (item.key
+            .startsWith('${DiaryEntry.dateKey(firstDay).substring(0, 7)}-'))
+          DateTime.parse(item.key).day: item.value,
+    };
     final dayEntries = entries
         .where((e) =>
             DiaryEntry.dateKey(e.date) == DiaryEntry.dateKey(selectedDay))
@@ -1903,7 +2034,7 @@ class _ReviewEntryCard extends StatelessWidget {
                   children: [
                     Text(
                       entry.title ?? entry.bodyPreview,
-                      maxLines: entry.title == null ? 2 : 1,
+                      maxLines: entry.title == null ? 5 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleMedium?.copyWith(
                         height: 1.28,
@@ -1914,7 +2045,7 @@ class _ReviewEntryCard extends StatelessWidget {
                       const SizedBox(height: 6),
                       Text(
                         entry.bodyPreview,
-                        maxLines: AppConstants.diaryPreviewMaxLines,
+                        maxLines: 5,
                         overflow: TextOverflow.ellipsis,
                         style: theme.textTheme.bodyMedium?.copyWith(
                           height: 1.4,
@@ -2042,7 +2173,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
   final _runner = const AiAnalysisQueueRunner();
   late Future<_PeriodSummaryCardData> _future;
   bool _isRegenerating = false;
-  bool _autoQueued = false;
   bool _collapsed = false;
 
   @override
@@ -2050,9 +2180,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     super.initState();
     _future = _load();
     AiAnalysisQueueBus.version.addListener(_refreshFromQueue);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_enqueueIfMissing());
-    });
   }
 
   @override
@@ -2067,10 +2194,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     if (oldWidget.summaryKey != widget.summaryKey) {
       _future = _load();
       _isRegenerating = false;
-      _autoQueued = false;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) unawaited(_enqueueIfMissing());
-      });
     }
   }
 
@@ -2090,17 +2213,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     setState(() {
       _future = _load();
     });
-  }
-
-  Future<void> _enqueueIfMissing() async {
-    if (_autoQueued) return;
-    final data = await _load();
-    if (data.isActive) return;
-    final shouldAutoUpdate =
-        data.summary == null || (data.status?.shouldAutoUpdate() ?? false);
-    if (!shouldAutoUpdate) return;
-    _autoQueued = true;
-    await _enqueue(regenerate: false);
   }
 
   Future<void> _regenerate() async {
@@ -2176,18 +2288,20 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
           final title =
               widget.type == PeriodSummaryType.month ? '月度总结' : '年度总结';
           final message = data?.status?.message ??
-              (data?.isActive ?? false ? '已加入后台整理' : '等待生成$title');
+              (data?.isActive ?? false ? '${title}正在等待后台整理' : '等待生成$title');
           return Card(
             elevation: 0,
             child: Padding(
               padding: const EdgeInsets.all(16),
               child: Row(
                 children: [
-                  const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
+                  if (data?.isActive ?? false)
+                    const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                  else
+                    const Icon(Icons.insights_outlined, size: 18),
                   const SizedBox(width: 10),
                   Expanded(child: Text(message)),
                   IconButton(
@@ -2437,11 +2551,13 @@ class _DayTimeline extends StatefulWidget {
   const _DayTimeline(
       {super.key,
       required this.entries,
+      required this.onLoadMore,
       required this.onOpenEntry,
       required this.onLongSelectEntry,
       required this.selectedIds});
 
   final List<DiaryEntry> entries;
+  final VoidCallback onLoadMore;
   final ValueChanged<String> onOpenEntry;
   final ValueChanged<String> onLongSelectEntry;
   final Set<String> selectedIds;
@@ -2499,7 +2615,10 @@ class _DayTimelineState extends State<_DayTimeline> {
 
   void _loadMoreMonths() {
     final bucketCount = _monthBuckets.length;
-    if (_visibleMonthCount >= bucketCount) return;
+    if (_visibleMonthCount >= bucketCount) {
+      widget.onLoadMore();
+      return;
+    }
     setState(() {
       _visibleMonthCount =
           (_visibleMonthCount + _monthPageSize).clamp(0, bucketCount);
@@ -2510,7 +2629,15 @@ class _DayTimelineState extends State<_DayTimeline> {
   void _ensureFilled() {
     if (!mounted) return;
     final bucketCount = _monthBuckets.length;
-    if (bucketCount == 0 || _visibleMonthCount >= bucketCount) return;
+    if (bucketCount == 0) return;
+    if (_visibleMonthCount >= bucketCount) {
+      if (_scrollController.hasClients &&
+          _scrollController.position.hasContentDimensions &&
+          _scrollController.position.extentAfter < _loadAheadExtent) {
+        widget.onLoadMore();
+      }
+      return;
+    }
 
     final canPreload = !_scrollController.hasClients ||
         !_scrollController.position.hasContentDimensions ||
@@ -2522,7 +2649,12 @@ class _DayTimelineState extends State<_DayTimeline> {
     }
   }
 
+  List<DiaryEntry>? _bucketEntries;
+  List<_TimelineMonthBucket> _cachedBuckets = const [];
+
   List<_TimelineMonthBucket> get _monthBuckets {
+    if (identical(_bucketEntries, widget.entries)) return _cachedBuckets;
+    _bucketEntries = widget.entries;
     final sorted = [...widget.entries]..sort((a, b) {
         final byDate = b.date.compareTo(a.date);
         if (byDate != 0) return byDate;
@@ -2535,7 +2667,7 @@ class _DayTimelineState extends State<_DayTimeline> {
       months.putIfAbsent(key, () => []).add(entry);
     }
 
-    return [
+    return _cachedBuckets = [
       for (final monthEntries in months.values)
         _TimelineMonthBucket(monthEntries),
     ];
@@ -3154,7 +3286,9 @@ class _TimelineEntry extends StatelessWidget {
                   children: [
                     Text(
                       entry.title ?? entry.bodyPreview,
-                      maxLines: entry.title == null ? 2 : 1,
+                      maxLines: entry.title == null
+                          ? AppConstants.diaryPreviewMaxLines
+                          : 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleMedium?.copyWith(
                         fontSize: isPaper ? 17 : 16,

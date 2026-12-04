@@ -291,22 +291,34 @@ class _CompanionPageState extends State<CompanionPage> {
     await _saveChat();
     if (!mounted) return;
     try {
-      final answer = await _service.answer(
-        text,
-        onProgress: (step) {
-          if (!mounted) return;
-          researchSteps.add(step);
-          setState(() {
-            _messages[progressIndex] = _ChatMessage.assistant(
-              text: _publicStatusFor(step),
-              isPending: true,
-              thinkingHints: _publicHintsFor(step),
-              researchSteps: List.unmodifiable(researchSteps),
+      void onProgress(CompanionResearchStep step) {
+        if (!mounted) return;
+        researchSteps.add(step);
+        setState(() {
+          _messages[progressIndex] = _ChatMessage.assistant(
+            text: _publicStatusFor(step),
+            isPending: true,
+            thinkingHints: _publicHintsFor(step),
+            researchSteps: List.unmodifiable(researchSteps),
+          );
+        });
+        _scrollWithUserAnchor(userIndex: userIndex);
+      }
+
+      final answer = widget.answerService != null
+          ? await _service.answer(text, onProgress: onProgress)
+          : await _service.answerInConversation(
+              text,
+              history: [
+                for (final message in _messages.getRange(1, userIndex))
+                  if (!message.isError)
+                    (
+                      role: message.isUser ? 'user' : 'assistant',
+                      text: message.text,
+                    ),
+              ],
+              onProgress: onProgress,
             );
-          });
-          _scrollWithUserAnchor(userIndex: userIndex);
-        },
-      );
       if (!mounted) return;
       setState(() {
         _messages[progressIndex] = _ChatMessage.assistant(
@@ -412,8 +424,10 @@ class _CompanionPageState extends State<CompanionPage> {
         if (_autoScrollCancelledByUser && !passedTop) return;
         if (pinnedAtTop) return;
       }
-      _scrollController.animateTo(
-        _scrollController.position.maxScrollExtent,
+      final position = _scrollController.position;
+      if (!position.hasContentDimensions || !position.hasPixels) return;
+      position.animateTo(
+        position.maxScrollExtent,
         duration: const Duration(milliseconds: 260),
         curve: Curves.easeOutQuart,
       );
@@ -423,6 +437,7 @@ class _CompanionPageState extends State<CompanionPage> {
   bool _isNearBottom() {
     if (!_scrollController.hasClients) return true;
     final position = _scrollController.position;
+    if (!position.hasContentDimensions || !position.hasPixels) return true;
     return (position.maxScrollExtent - position.pixels) <= 28;
   }
 

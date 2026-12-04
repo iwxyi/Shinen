@@ -37,8 +37,7 @@ class AiUserProfileService {
   }
 
   Future<AiUserProfileState> currentState() async {
-    final entries = await _diaryRepository.listEntries();
-    final entryIds = entries.map((entry) => entry.id).toSet();
+    final entryIds = (await _diaryRepository.listEntryDates()).keys.toSet();
     final memories = await _memoryRepository.listMemories();
     for (final memory in memories) {
       if (memory.id != profileMemoryId || memory.archived) continue;
@@ -49,7 +48,7 @@ class AiUserProfileService {
       final changedCount = newEntryCount + removedSourceCount;
       return AiUserProfileState(
         profile: memory,
-        totalEntryCount: entries.length,
+        totalEntryCount: entryIds.length,
         sourceEntryCount: activeSourceCount,
         changedEntryCount: changedCount,
         freshness: _freshnessFor(
@@ -60,9 +59,9 @@ class AiUserProfileService {
     }
     return AiUserProfileState(
       profile: null,
-      totalEntryCount: entries.length,
+      totalEntryCount: entryIds.length,
       sourceEntryCount: 0,
-      changedEntryCount: entries.length,
+      changedEntryCount: entryIds.length,
       freshness: AiUserProfileFreshness.missing,
     );
   }

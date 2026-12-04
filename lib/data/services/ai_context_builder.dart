@@ -254,7 +254,8 @@ class AiContextBuilder {
     required DateTime start,
     required DateTime end,
   }) async {
-    final allEntries = await _diaryRepository.listEntries();
+    final allEntries = await _diaryRepository.entriesBetween(
+        start, DateTime(end.year, end.month, end.day + 1));
     final periodEntries = allEntries
         .where(
             (entry) => !entry.date.isBefore(start) && !entry.date.isAfter(end))
@@ -442,11 +443,7 @@ class AiContextBuilder {
   }
 
   Future<List<DiaryEntry>> _recentEntries(DiaryEntry entry) async {
-    final entries = await _diaryRepository.listEntries();
-    return entries
-        .where((item) => item.id != entry.id)
-        .take(5)
-        .toList(growable: false);
+    return _diaryRepository.recentEntries(limit: 5, excludingId: entry.id);
   }
 
   Future<List<EntrySummary>> _recentSummaries(List<DiaryEntry> entries) async {
@@ -459,7 +456,17 @@ class AiContextBuilder {
   }
 
   Future<List<AiCalendarMatch>> _calendarMatches(DiaryEntry entry) async {
-    final entries = await _diaryRepository.listEntries();
+    final dates = await _diaryRepository.listEntryDates();
+    final entries = dates.entries.map((item) => DiaryEntry(
+          id: item.key,
+          date: DateTime.parse(item.value),
+          createdAt: DateTime.parse(item.value),
+          updatedAt: DateTime.parse(item.value),
+          content: '',
+          location: '',
+          weather: '',
+          temperature: null,
+        ));
     final calendarMemories = await _calendarMemoryRepository.listMemories();
     final matches = <AiCalendarMatch>[];
     final currentSolarFestival = _fixedSolarFestival(entry.date);
@@ -571,7 +578,25 @@ class AiContextBuilder {
       if (byOffset != 0) return byOffset;
       return b.entry.date.compareTo(a.entry.date);
     });
-    return matches.take(8).toList(growable: false);
+    final selected = matches.take(8).toList(growable: false);
+    final bodies = {
+      for (final item in await _diaryRepository
+          .getEntriesByIds(selected.map((match) => match.entry.id)))
+        item.id: item
+    };
+    return [
+      for (final match in selected)
+        if (bodies[match.entry.id] case final body?)
+          AiCalendarMatch(
+              entry: body,
+              reason: match.reason,
+              score: match.score,
+              dayOffset: match.dayOffset,
+              yearDistance: match.yearDistance,
+              label: match.label,
+              calendarType: match.calendarType,
+              summary: match.summary),
+    ];
   }
 
   _CalendarMemoryMatch? _matchingCalendarMemory(

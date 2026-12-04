@@ -36,6 +36,9 @@ dependencies:
   http: ^1.6.0
   intl: ^0.20.1
   web: ^1.1.1
+  sqflite: ^2.4.6
+  sqflite_common_ffi: ^2.4.7
+  idb_shim: ^2.11.3
 
 dev_dependencies:
   flutter_test:
@@ -46,6 +49,10 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  fonts:
+    - family: ShinenUICJK
+      fonts:
+        - asset: assets/fonts/ShinenUICJK-Regular.otf
   assets:
     - assets/dev/diary_seed_dataset.json
     - assets/dev/retrieval_evaluation_cases.json

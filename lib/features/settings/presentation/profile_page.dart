@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../../../core/constants/app_constants.dart';
@@ -8,15 +9,19 @@ import '../../../core/routing/app_routes.dart';
 import '../../../data/models/app_auth_session.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
-import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
+import '../../../data/services/app_auth_service.dart';
+import '../../../data/services/app_account_service.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/services/ai_user_profile_service.dart';
 
 class ProfilePage extends StatefulWidget {
-  const ProfilePage({super.key});
+  const ProfilePage({super.key, this.active = true, this.activity});
+
+  final bool active;
+  final ValueListenable<bool>? activity;
 
   @override
   State<ProfilePage> createState() => _ProfilePageState();
@@ -24,12 +29,15 @@ class ProfilePage extends StatefulWidget {
 
 class _ProfilePageState extends State<ProfilePage> with RouteAware {
   final _developerSettings = const DeveloperSettingsRepository();
-  final _authRepository = const AppAuthRepository();
   final _userProfileService = const AiUserProfileService();
   final _queueRepository = const AiAnalysisQueueRepository();
   final _queueRunner = const AiAnalysisQueueRunner();
   Timer? _refreshDebounce;
   bool _routeSubscribed = false;
+  bool _dirty = false;
+  bool _routeCurrent = true;
+  bool get _visible =>
+      (widget.activity?.value ?? widget.active) && _routeCurrent;
   _ProfilePageData _data = const _ProfilePageData();
   Future<_ProfilePageData>? _loadingFuture;
   bool _loadingInitial = true;
@@ -38,6 +46,7 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
   @override
   void initState() {
     super.initState();
+    widget.activity?.addListener(_activityChanged);
     AiAnalysisQueueBus.version.addListener(_scheduleDynamicRefresh);
     DiaryChangeBus.version.addListener(_scheduleDynamicRefresh);
     _refreshNow();
@@ -46,6 +55,8 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
+    if (_visible && _dirty) _refreshNow();
     if (_routeSubscribed) return;
     final route = ModalRoute.of(context);
     if (route is PageRoute) {
@@ -55,7 +66,18 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
   }
 
   @override
+  void didUpdateWidget(covariant ProfilePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activity != widget.activity) {
+      oldWidget.activity?.removeListener(_activityChanged);
+      widget.activity?.addListener(_activityChanged);
+    }
+    if (_visible && _dirty) _refreshNow();
+  }
+
+  @override
   void dispose() {
+    widget.activity?.removeListener(_activityChanged);
     _refreshDebounce?.cancel();
     AiAnalysisQueueBus.version.removeListener(_scheduleDynamicRefresh);
     DiaryChangeBus.version.removeListener(_scheduleDynamicRefresh);
@@ -65,17 +87,30 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
 
   @override
   void didPopNext() {
-    _refreshNow();
+    _scheduleDynamicRefresh();
+  }
+
+  void _activityChanged() {
+    if (_visible && _dirty) _refreshNow();
   }
 
   void _scheduleDynamicRefresh() {
     if (!mounted) return;
+    if (!_visible) {
+      _dirty = true;
+      return;
+    }
     _refreshDebounce?.cancel();
     _refreshDebounce = Timer(const Duration(milliseconds: 350), _refreshNow);
   }
 
   void _refreshNow() {
     if (!mounted) return;
+    if (!_visible) {
+      _dirty = true;
+      return;
+    }
+    _dirty = false;
     final future = _loadData();
     _loadingFuture = future;
     if (_data.isEmpty) setState(() => _loadingInitial = true);
@@ -92,8 +127,14 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
   }
 
   Future<_ProfilePageData> _loadData() async {
+    final session = await const AppAuthService().restoreSession();
     return _ProfilePageData(
-      authSession: await _authRepository.loadSession(),
+      authSession: session,
+      nickname: session == null
+          ? ''
+          : (await const AppAccountService().cachedProfile(session))
+                  ?.nickname ??
+              '',
       profileState: await _userProfileService.currentState(),
       developerMode: await _developerSettings.isDeveloperModeEnabled(),
     );
@@ -143,16 +184,6 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
 
   Future<void> _openAccount() async {
     await Navigator.of(context).pushNamed(AppRoutes.account);
-    _refreshNow();
-  }
-
-  Future<void> _logout() async {
-    await _authRepository.clearSession();
-    if (!mounted) return;
-    _refreshNow();
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已退出登录')),
-    );
   }
 
   @override
@@ -191,7 +222,6 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
           onRebuildProfile: _rebuildUserProfile,
           onOpenAccount: _openAccount,
           onLogin: _openLogin,
-          onLogout: _logout,
         ),
       ),
     );
@@ -206,7 +236,6 @@ class _ProfileContent extends StatelessWidget {
     required this.onRebuildProfile,
     required this.onOpenAccount,
     required this.onLogin,
-    required this.onLogout,
   });
 
   final _ProfilePageData data;
@@ -215,7 +244,6 @@ class _ProfileContent extends StatelessWidget {
   final VoidCallback onRebuildProfile;
   final VoidCallback onOpenAccount;
   final VoidCallback onLogin;
-  final VoidCallback onLogout;
 
   @override
   Widget build(BuildContext context) {
@@ -226,9 +254,9 @@ class _ProfileContent extends StatelessWidget {
       children: [
         _ProfileHeader(
           session: data.authSession,
+          nickname: data.nickname,
           onLogin: onLogin,
           onOpenAccount: onOpenAccount,
-          onLogout: onLogout,
         ),
         const SizedBox(height: 16),
         const _ProfileAiToolsCard(),
@@ -255,11 +283,13 @@ class _ProfileContent extends StatelessWidget {
 class _ProfilePageData {
   const _ProfilePageData({
     this.authSession,
+    this.nickname = '',
     this.profileState,
     this.developerMode = false,
   });
 
   final AppAuthSession? authSession;
+  final String nickname;
   final AiUserProfileState? profileState;
   final bool developerMode;
 
@@ -269,21 +299,21 @@ class _ProfilePageData {
 class _ProfileHeader extends StatelessWidget {
   const _ProfileHeader({
     required this.session,
+    required this.nickname,
     required this.onLogin,
     required this.onOpenAccount,
-    required this.onLogout,
   });
 
   final AppAuthSession? session;
+  final String nickname;
   final VoidCallback onLogin;
   final VoidCallback onOpenAccount;
-  final VoidCallback onLogout;
 
   @override
   Widget build(BuildContext context) {
     final loggedIn = session?.isValid ?? false;
-    final title = loggedIn ? _maskMobile(session!.mobile) : '未登录用户';
-    final subtitle = loggedIn ? '账号信息与会员状态' : '登录后可查看账号与会员状态';
+    final mobile = loggedIn ? _maskMobile(session!.mobile) : '未登录用户';
+    final name = loggedIn ? nickname.trim() : '';
     return InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: loggedIn ? onOpenAccount : onLogin,
@@ -300,21 +330,24 @@ class _ProfileHeader extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      title,
+                      name.isEmpty ? mobile : name,
                       style: const TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(subtitle),
+                    if (name.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(mobile,
+                          style: Theme.of(context).textTheme.bodySmall),
+                    ],
                   ],
                 ),
               ),
-              TextButton(
-                onPressed: loggedIn ? onLogout : onLogin,
-                child: Text(loggedIn ? '退出' : '登录'),
-              ),
+              if (loggedIn)
+                const Icon(Icons.chevron_right)
+              else
+                TextButton(onPressed: onLogin, child: const Text('登录')),
             ],
           ),
         ),

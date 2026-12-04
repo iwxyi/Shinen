@@ -64,14 +64,15 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
   bool _hasHeader = true;
   int _skipLines = 0;
 
-  DiaryCsvImportData _inspectTable(String text) =>
-      _service.inspectCsv(text, delimiter: _delimiter, hasHeader: _hasHeader);
+  Future<DiaryCsvImportData> _inspectTable(String text) =>
+      _service.inspectCsvInBackground(text,
+          delimiter: _delimiter, hasHeader: _hasHeader);
 
-  void _refreshTable() {
+  Future<void> _refreshTable() async {
     _csvData = null;
     if (_rawText.isNotEmpty) {
       try {
-        final data = _inspectTable(_rawText);
+        final data = await _inspectTable(_rawText);
         _csvData = data;
         _csvMapping = data.mapping;
       } catch (error) {
@@ -147,7 +148,7 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
         setState(() => _recognizing = true);
         await _detectFormat(text, file.name);
       } else if (_mode == DiaryImportMode.csv) {
-        _csvData = _inspectTable(text);
+        _csvData = await _inspectTable(text);
         if (_csvData != null) {
           _csvMapping = _csvData!.mapping;
         }
@@ -233,7 +234,7 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
           _delimiter = delimiter;
         }
         _hasHeader = plan['hasHeader'] != false;
-        final data = _inspectTable(text);
+        final data = await _inspectTable(text);
         String? column(String key) {
           final value = plan[key];
           return value is String && data.headers.contains(value) ? value : null;
@@ -271,7 +272,11 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
     return utf8.decode(bytes, allowMalformed: true);
   }
 
-  void _buildPreview() {
+  int _previewGeneration = 0;
+  bool _previewing = false;
+
+  Future<void> _buildPreview() async {
+    final generation = ++_previewGeneration;
     if (_rawText.trim().isEmpty) {
       setState(() {
         _preview = null;
@@ -279,11 +284,13 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
       });
       return;
     }
+    setState(() => _previewing = true);
     try {
+      await Future<void>.delayed(Duration.zero);
       final preview = switch (_mode) {
         DiaryImportMode.ai => null,
-        DiaryImportMode.text => _previewText(),
-        DiaryImportMode.json => _service.previewJson(
+        DiaryImportMode.text => await _previewText(),
+        DiaryImportMode.json => await _service.previewJsonInBackground(
             _rawText,
             lines: _jsonLines,
             recordsPath: _jsonFields[0].text.trim(),
@@ -291,34 +298,39 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
             titleField: _jsonFields[2].text.trim(),
             contentField: _jsonFields[3].text.trim(),
           ),
-        DiaryImportMode.csv => _previewCsv(),
+        DiaryImportMode.csv => await _previewCsv(),
       };
+      if (!mounted || generation != _previewGeneration) return;
       setState(() {
         _preview = preview;
         _error = '';
       });
     } on Object catch (error) {
-      _showError(error);
+      if (mounted && generation == _previewGeneration) _showError(error);
+    } finally {
+      if (mounted && generation == _previewGeneration)
+        setState(() => _previewing = false);
     }
   }
 
-  DiaryImportPreview _previewText() {
+  Future<DiaryImportPreview> _previewText() async {
     final startYear = _template.requiresStartYear
         ? int.tryParse(_startYearController.text.trim())
         : null;
     if (_template.requiresStartYear && startYear == null) {
       throw const DiaryImportException('请填写起始年份');
     }
-    return _service.previewLines(
-      lines: const LineSplitter().convert(_rawText).skip(_skipLines),
+    return _service.previewTextInBackground(
+      text: _rawText,
+      skipLines: _skipLines,
       pattern: _patternController.text.trim(),
       startYear: startYear,
     );
   }
 
-  DiaryImportPreview _previewCsv() {
-    final data = _csvData ??= _inspectTable(_rawText);
-    return _service.previewCsv(data, _csvMapping);
+  Future<DiaryImportPreview> _previewCsv() async {
+    final data = _csvData ??= await _inspectTable(_rawText);
+    return _service.previewCsvAsync(data, _csvMapping);
   }
 
   Future<void> _confirmImport() async {
@@ -371,17 +383,30 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
     _buildPreview();
   }
 
-  void _setMode(DiaryImportMode mode) {
+  Future<void> _setMode(DiaryImportMode mode) async {
+    ++_previewGeneration;
     setState(() {
       _mode = mode;
+      _previewing = false;
       _preview = null;
       _error = '';
-      _csvData = mode == DiaryImportMode.csv && _rawText.isNotEmpty
-          ? _inspectTable(_rawText)
-          : null;
-      if (_csvData != null) _csvMapping = _csvData!.mapping;
+      _csvData = null;
     });
-    if (_rawText.isNotEmpty && mode != DiaryImportMode.ai) _buildPreview();
+    if (mode == DiaryImportMode.csv && _rawText.isNotEmpty) {
+      try {
+        final data = await _inspectTable(_rawText);
+        if (!mounted || _mode != mode) return;
+        setState(() {
+          _csvData = data;
+          _csvMapping = data.mapping;
+        });
+      } catch (error) {
+        if (mounted) _showError(error);
+        return;
+      }
+    }
+    if (_rawText.isNotEmpty && mode != DiaryImportMode.ai)
+      await _buildPreview();
   }
 
   void _setCsvMapping(DiaryCsvMapping mapping) {
@@ -562,7 +587,11 @@ class _DiaryImportTabState extends State<_DiaryImportTab> {
           const SizedBox(height: 12),
           _ErrorCard(message: _error),
         ],
-        if (preview != null) ...[
+        if (_previewing)
+          const Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(child: CircularProgressIndicator())),
+        if (preview != null && !_previewing) ...[
           const SizedBox(height: 16),
           _ImportPreviewCard(
             preview: preview,
@@ -868,17 +897,31 @@ class _TemplateExample extends StatelessWidget {
   }
 }
 
-class _ImportPreviewCard extends StatelessWidget {
+class _ImportPreviewCard extends StatefulWidget {
   const _ImportPreviewCard({
     required this.preview,
     required this.onOpen,
   });
 
+  @override
+  State<_ImportPreviewCard> createState() => _ImportPreviewCardState();
+
   final DiaryImportPreview preview;
   final ValueChanged<DiaryImportDraft> onOpen;
+}
+
+class _ImportPreviewCardState extends State<_ImportPreviewCard> {
+  final _scrollController = ScrollController();
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
+    final preview = widget.preview;
     return Card(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -892,7 +935,10 @@ class _ImportPreviewCard extends StatelessWidget {
           SizedBox(
             height: 420,
             child: Scrollbar(
+              controller: _scrollController,
               child: ListView.builder(
+                controller: _scrollController,
+                primary: false,
                 itemCount: preview.drafts.length,
                 itemBuilder: (context, index) {
                   final draft = preview.drafts[index];
@@ -906,7 +952,7 @@ class _ImportPreviewCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                     trailing: const Icon(Icons.open_in_new_outlined),
-                    onTap: () => onOpen(draft),
+                    onTap: () => widget.onOpen(draft),
                   );
                 },
               ),

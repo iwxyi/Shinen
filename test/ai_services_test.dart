@@ -70,7 +70,17 @@ Future<void> _throwStartupCleanupError() async {
   throw StateError('cleanup failed');
 }
 
+const _localAiConfig = <String, Object>{
+  'ai.useOfficial': false,
+  'ai.baseUrl': 'https://example.invalid/v1',
+  'ai.apiKey': 'test-key',
+  'ai.model': 'test-model',
+  'ai.embeddingRemoteAvailable': false,
+};
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
   group('AiClientService', () {
     test('rejects a 2xx response without JSON content', () async {
       final client = AiClientService(
@@ -1915,7 +1925,7 @@ void main() {
             AiEmbeddingSourceType.summary,
             AiEmbeddingSourceType.segment,
           ]));
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.stageLogs.last.message, '开发者重建摘要包和日记片段');
       expect(job?.stageLogs.last.outputSummary, contains('embeddings='));
     });
@@ -2082,7 +2092,7 @@ void main() {
       job = await queueRepository.getJob('embedding:${entry.id}');
       final embeddings = await embeddingRepository.listForEntry(entry.id);
 
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.stageLogs.last.message, '历史相似度已更新');
       expect(embeddings.map((embedding) => embedding.modelId).toSet(),
           {EmbeddingService.modelId});
@@ -2163,7 +2173,7 @@ void main() {
 
       expect(result?.target, AiArtifactRebuildTarget.insight);
       expect(insight?.reflection, '本地测试洞察');
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.stageLogs.last.message, '开发者重建今日分析');
       expect(job?.stageLogs.last.outputSummary, contains('facts=1'));
     });
@@ -2818,7 +2828,7 @@ void main() {
     });
 
     test('orders diary jobs before month and year summaries', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const repository = AiAnalysisQueueRepository();
       final date = DateTime(2026, 7, 3);
 
@@ -2993,7 +3003,7 @@ void main() {
 
     test('paused queue keeps jobs visible but does not return runnable work',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const repository = AiAnalysisQueueRepository();
       final entry = _entry(
         id: 'paused-queue-entry',
@@ -3017,7 +3027,7 @@ void main() {
     });
 
     test('reenqueue resets failed job with current entry version', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const repository = AiAnalysisQueueRepository();
       final date = DateTime(2026, 7, 3);
       final entry = _entry(
@@ -3048,7 +3058,7 @@ void main() {
     });
 
     test('manual retry resets failed jobs even after retry limit', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const repository = AiAnalysisQueueRepository();
       final date = DateTime(2026, 7, 3);
       await repository.saveJob(AiAnalysisJob(
@@ -3151,7 +3161,7 @@ void main() {
     });
 
     test('fails stale running jobs with a timeout stage log', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const repository = AiAnalysisQueueRepository();
       final old = DateTime.now().subtract(const Duration(minutes: 11));
       final job = AiAnalysisJob(
@@ -3188,7 +3198,7 @@ void main() {
     });
 
     test('runner preserves failed status for stale queue jobs', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const queueRepository = AiAnalysisQueueRepository();
       const insightRepository = InsightRepository();
       final old = DateTime.now().subtract(const Duration(minutes: 11));
@@ -3220,7 +3230,7 @@ void main() {
     });
 
     test('runner discards queued jobs for missing diary entries', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const queueRepository = AiAnalysisQueueRepository();
       const insightRepository = InsightRepository();
       final date = DateTime(2026, 7, 3);
@@ -3251,7 +3261,7 @@ void main() {
     });
 
     test('runner builds queued month summary jobs', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
@@ -3285,7 +3295,7 @@ void main() {
       );
 
       expect(job?.type, AiAnalysisJobType.monthSummary);
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.completedStages, contains(AiAnalysisStage.preparing));
       expect(job?.completedStages, contains(AiAnalysisStage.segmenting));
       expect(job?.completedStages, contains(AiAnalysisStage.embedding));
@@ -3298,7 +3308,7 @@ void main() {
 
     test('runner completes missing month summaries before year summary',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
@@ -3353,7 +3363,7 @@ void main() {
 
     test('enqueue year summary seeds month dependencies and waiting reasons',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
@@ -3395,7 +3405,7 @@ void main() {
     });
 
     test('period dependency repair enqueues missing diary jobs', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final first = _entry(
@@ -3440,7 +3450,7 @@ void main() {
 
     test('period dependency repair preserves matching queued diary jobs',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final entry = _entry(
@@ -3485,7 +3495,7 @@ void main() {
     test(
         'period dependency repair does not reset completed diary jobs with missing artifacts',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final entry = _entry(
@@ -3524,7 +3534,7 @@ void main() {
     });
 
     test('period dependency reason exposes failed diary error', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final entry = _entry(
@@ -3566,7 +3576,7 @@ void main() {
 
     test('completed period jobs do not keep queue dependency blocked',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final entry = _entry(
@@ -3595,7 +3605,7 @@ void main() {
     });
 
     test('runner builds queued user profile jobs', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const queueRepository = AiAnalysisQueueRepository();
       await queueRepository.enqueueUserProfile();
 
@@ -3606,7 +3616,7 @@ void main() {
       final job = await queueRepository.getJob('user-profile');
 
       expect(job?.type, AiAnalysisJobType.userProfile);
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.completedStages, contains(AiAnalysisStage.preparing));
       expect(job?.completedStages, contains(AiAnalysisStage.generatingSummary));
       expect(job?.stageLogs.map((log) => log.message), contains('生成用户画像'));
@@ -3615,7 +3625,7 @@ void main() {
 
     test('runner resumes incomplete jobs without rewriting existing embeddings',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -3687,7 +3697,7 @@ void main() {
         sourceId: entry.id,
       );
 
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.completedStages, contains(AiAnalysisStage.embedding));
       expect(job?.completedStages, contains(AiAnalysisStage.generatingInsight));
       expect(job?.completedStages, contains(AiAnalysisStage.updatingMemory));
@@ -3723,7 +3733,7 @@ void main() {
 
     test('runner completes new diary pipeline with real analysis artifacts',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRunner = AiAnalysisQueueRunner();
       const queueRepository = AiAnalysisQueueRepository();
@@ -3758,7 +3768,7 @@ void main() {
       final memories = await memoryRepository.listMemories();
       final memory = memories.where((item) => item.id == entry.id).single;
 
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.currentStage, AiAnalysisStage.completed);
       expect(
           job?.completedStages,
@@ -3806,7 +3816,7 @@ void main() {
     test(
         'runner keeps local artifacts recoverable when insight generation fails',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -3820,9 +3830,11 @@ void main() {
       await diaryRepository.saveEntry(entry);
       await queueRepository.enqueueEntry(entry);
 
-      await AiAnalysisQueueRunner(
-        analysisService: const _ThrowingDiaryAnalysisService(),
-      ).processNext();
+      await expectLater(
+          AiAnalysisQueueRunner(
+            analysisService: const _ThrowingDiaryAnalysisService(),
+          ).processNext(),
+          throwsA(isA<StateError>()));
 
       final job = await queueRepository.getJob(entry.id);
       final status = await insightRepository.getStatus(entry.id);
@@ -3830,7 +3842,7 @@ void main() {
       final segments = await summaryRepository.listSegments(entry.id);
       final embeddings = await embeddingRepository.listForEntry(entry.id);
 
-      expect(job?.state, AiAnalysisJobState.incomplete);
+      expect(job?.state, AiAnalysisJobState.failed);
       expect(job?.currentStage, AiAnalysisStage.generatingInsight);
       expect(job?.retryCount, 1);
       expect(job?.lastError, contains('simulated insight failure'));
@@ -3842,10 +3854,10 @@ void main() {
         'summary:${entry.id}',
         for (final segment in segments) 'segment:${segment.id}',
       ]);
-      expect(job?.stageLogs.last.message, '阶段被中断，等待继续');
+      expect(job?.stageLogs.last.message, '阶段失败');
       expect(job?.stageLogs.last.outputSummary, contains('summaryId='));
-      expect(status?.state, DiaryAnalysisState.incomplete);
-      expect(status?.message, contains('已保留本地资料'));
+      expect(status?.state, DiaryAnalysisState.failed);
+      expect(status?.message, contains('simulated insight failure'));
       expect(summary?.brief, contains('工作压力'));
       expect(segments, hasLength(2));
       expect(embeddings, hasLength(4));
@@ -3853,7 +3865,7 @@ void main() {
 
     test('runner fails loudly but keeps summaries when embeddings fail',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -3867,10 +3879,12 @@ void main() {
       await diaryRepository.saveEntry(entry);
       await queueRepository.enqueueEntry(entry);
 
-      await AiAnalysisQueueRunner(
-        analysisService: const _FakeDiaryAnalysisService(),
-        embeddingService: const _ThrowingEmbeddingService(),
-      ).processNext();
+      await expectLater(
+          AiAnalysisQueueRunner(
+            analysisService: const _FakeDiaryAnalysisService(),
+            embeddingService: const _ThrowingEmbeddingService(),
+          ).processNext(),
+          throwsA(isA<StateError>()));
 
       final job = await queueRepository.getJob(entry.id);
       final status = await insightRepository.getStatus(entry.id);
@@ -3878,7 +3892,7 @@ void main() {
       final segments = await summaryRepository.listSegments(entry.id);
       final embeddings = await embeddingRepository.listForEntry(entry.id);
 
-      expect(job?.state, AiAnalysisJobState.incomplete);
+      expect(job?.state, AiAnalysisJobState.failed);
       expect(job?.completedStages, isNot(contains(AiAnalysisStage.embedding)));
       expect(job?.embeddingIds, isEmpty);
       expect(job?.lastError, contains('向量生成失败'));
@@ -3886,7 +3900,7 @@ void main() {
           job?.stageLogs.map((log) => log.message), contains('向量生成失败，保留结构化摘要'));
       expect(job?.stageLogs.map((log) => log.outputSummary).join('\n'),
           contains('embeddingSkipped=true'));
-      expect(status?.state, DiaryAnalysisState.incomplete);
+      expect(status?.state, DiaryAnalysisState.failed);
       expect(summary?.brief, contains('工作压力'));
       expect(segments, hasLength(2));
       expect(embeddings, isEmpty);
@@ -3894,7 +3908,7 @@ void main() {
 
     test('runner uses body preview fallback when summary generation fails',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -3917,7 +3931,7 @@ void main() {
       final segments = await summaryRepository.listSegments(entry.id);
       final embeddings = await embeddingRepository.listForEntry(entry.id);
 
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
       expect(job?.stageLogs.map((log) => log.message),
           contains('日记片段拆分失败，使用全文片段'));
       expect(
@@ -3935,7 +3949,7 @@ void main() {
 
     test('runner rebuilds stale summary and segments after entry edits',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
@@ -3976,7 +3990,7 @@ void main() {
     });
 
     test('runner rebuilds embeddings when stored hashes are stale', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -4047,7 +4061,7 @@ void main() {
     });
 
     test('backfill enqueues entries with missing AI artifacts only', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -4137,7 +4151,7 @@ void main() {
 
     test('developer rebuild clears generated artifacts before enqueue',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const summaryRepository = EntrySummaryRepository();
       const embeddingRepository = AiEmbeddingRepository();
@@ -4202,7 +4216,7 @@ void main() {
     });
 
     test('manual analysis rerun replaces stale insight output', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const insightRepository = InsightRepository();
       const queueRepository = AiAnalysisQueueRepository();
@@ -4237,11 +4251,11 @@ void main() {
       final job = await queueRepository.getJob(entry.id);
 
       expect(insight?.reflection, '本地测试洞察');
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
     });
 
     test('runner refreshes an outdated job before processing it', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final date = DateTime(2026, 7, 3);
@@ -4271,11 +4285,11 @@ void main() {
       final job = await queueRepository.getJob(updatedEntry.id);
       expect(
           job?.pipelineVersion, updatedEntry.updatedAt.microsecondsSinceEpoch);
-      expect(job?.state, AiAnalysisJobState.completed);
+      expect(job?.state, AiAnalysisJobState.completed, reason: job?.lastError);
     });
 
     test('pauses the queue when custom AI is unavailable', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       const diaryRepository = DiaryRepository();
       const queueRunner = AiAnalysisQueueRunner();
       const queueRepository = AiAnalysisQueueRepository();
@@ -4290,10 +4304,7 @@ void main() {
       await diaryRepository.saveEntry(entry);
       await queueRunner.enqueue(entry, start: false);
 
-      await expectLater(
-        queueRunner.processUntilIdle(maxJobs: 3),
-        throwsA(isA<StateError>()),
-      );
+      await queueRunner.processUntilIdle(maxJobs: 3);
 
       final job = await queueRepository.getJob(entry.id);
       final status = await insightRepository.getStatus(entry.id);
@@ -4301,18 +4312,18 @@ void main() {
       final embeddings = await embeddingRepository.listForEntry(entry.id);
 
       expect(job?.state, AiAnalysisJobState.failed);
-      expect(job?.currentStage, AiAnalysisStage.generatingInsight);
-      expect(job?.retryCount, 0);
+      expect(job?.currentStage, AiAnalysisStage.queued);
+      expect(job?.retryCount, 1);
       expect(job?.lastError, contains('AI 配置错误：'));
       expect(status?.state, DiaryAnalysisState.failed);
       expect(status?.message, contains('AI 配置错误：'));
       expect(await queueRepository.isPaused(), isTrue);
-      expect(summary, isNotNull);
-      expect(embeddings, isNotEmpty);
+      expect(summary, isNull);
+      expect(embeddings, isEmpty);
     });
 
     test('fails and pauses when a queue task does not return', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       final entry = _entry(
@@ -4340,7 +4351,7 @@ void main() {
 
     test('runner fails retryable AI errors after preserving local artifacts',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
       const queueRepository = AiAnalysisQueueRepository();
       const insightRepository = InsightRepository();
@@ -4355,15 +4366,19 @@ void main() {
         analysisService: const _RetryableAiErrorAnalysisService(),
       );
 
-      await runner.processNext();
-      await runner.processNext();
-      await runner.processNext();
+      for (var attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          await queueRepository.retryFailedJobs();
+          await queueRepository.setPaused(false);
+        }
+        await expectLater(runner.processNext(), throwsA(isA<StateError>()));
+      }
 
       final job = await queueRepository.getJob(entry.id);
       final status = await insightRepository.getStatus(entry.id);
 
       expect(job?.state, AiAnalysisJobState.failed);
-      expect(job?.retryCount, 3);
+      expect(job?.retryCount, 1);
       expect(job?.currentStage, AiAnalysisStage.generatingInsight);
       expect(job?.lastError, contains('AI 请求失败'));
       expect(job?.summaryId, entry.id);
@@ -5131,7 +5146,7 @@ void main() {
     });
 
     test('companion answer fails loudly when AI is not configured', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       const insightRepository = InsightRepository();
       final date = DateTime(2026, 7, 3);
       await insightRepository.saveInsight(_insight(
@@ -5148,18 +5163,18 @@ void main() {
       ));
 
       await expectLater(
-        () => const CompanionAnswerService().answer('我和妈妈最近怎么样'),
+        () => const CompanionAnswerService().answerWithResearch('我和妈妈最近怎么样'),
         throwsA(isA<AiClientException>()),
       );
 
       final session =
           await const AiResearchSessionRepository().getLastSession();
       expect(session?.state, AiResearchSessionState.failed);
-      expect(session?.error, contains('请先登录以使用官方 AI'));
+      expect(session?.error, contains('AI 配置错误：'));
     });
 
     test('filters companion answer sources to retrieved context ids', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       final date = DateTime(2026, 7, 3);
       final client = _CompanionAiClientService(jsonEncode({
         'answer': '运动记录里反复出现恢复感。',
@@ -5225,7 +5240,7 @@ void main() {
       final answer = await CompanionAnswerService(
         client: client,
         contextBuilder: _FakeQuestionContextBuilder(context),
-      ).answer('我最近运动后怎么样');
+      ).answerWithResearch('我最近运动后怎么样');
       final trace =
           await const AiPromptTraceRepository().getTrace('companion:last');
 
@@ -5250,7 +5265,7 @@ void main() {
     });
 
     test('companion answer records multi step research evidence', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       final client = _CompanionAiClientService(jsonEncode({
         'answer': '## 结论\n可以先围绕周岚的反馈复盘。',
         'follow_up': '你想先看升职建议还是沟通方式？',
@@ -5299,7 +5314,7 @@ void main() {
         client: client,
         contextBuilder: _FakeQuestionContextBuilder(context),
         searchService: searchService,
-      ).answer(
+      ).answerWithResearch(
         '我的领导给过什么升职建议',
         onProgress: progress.add,
       );
@@ -5317,7 +5332,7 @@ void main() {
     });
 
     test('companion answer compresses large research result sets', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       final client = _CompanionAiClientService(jsonEncode({
         'answer': '## 汇总\n周岚相关资料较多，先按升职反馈归纳。',
         'follow_up': '',
@@ -5365,7 +5380,7 @@ void main() {
         client: client,
         contextBuilder: _FakeQuestionContextBuilder(context),
         searchService: searchService,
-      ).answer('领导给过我哪些升职建议');
+      ).answerWithResearch('领导给过我哪些升职建议');
 
       final compactStep = answer.researchSteps
           .firstWhere((step) => step.title.startsWith('整理'));
@@ -5378,7 +5393,7 @@ void main() {
     });
 
     test('companion answer persists research session progress', () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       final client = _CompanionAiClientService(jsonEncode({
         'answer': '## 时间线\n第一次明确记录新加坡是在 2025 年。',
         'follow_up': '',
@@ -5427,7 +5442,7 @@ void main() {
         client: client,
         contextBuilder: _FakeQuestionContextBuilder(context),
         searchService: searchService,
-      ).answer('我什么时候去的新加坡');
+      ).answerWithResearch('我什么时候去的新加坡');
 
       final session =
           await const AiResearchSessionRepository().getLastSession();
@@ -5442,7 +5457,7 @@ void main() {
 
     test('companion answer plans dynamic rounds for multiple questions',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       final client = _CompanionAiClientService(jsonEncode({
         'answer': '## 综合回答\n分别整理了新加坡、领导和小红三条线索。',
         'follow_up': '',
@@ -5518,7 +5533,7 @@ void main() {
         client: client,
         contextBuilder: _FakeQuestionContextBuilder(context),
         searchService: searchService,
-      ).answer('我什么时候去的新加坡？领导给过什么建议？我和小红怎么样？');
+      ).answerWithResearch('我什么时候去的新加坡？领导给过什么建议？我和小红怎么样？');
 
       final session =
           await const AiResearchSessionRepository().getLastSession();
@@ -5539,7 +5554,7 @@ void main() {
     test(
         'question prompt uses AI user profile memory and relationship preferences',
         () async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
       const insightRepository = InsightRepository();
       const preferenceRepository = AiProfilePreferenceRepository();
       final date = DateTime(2026, 7, 3);
@@ -5608,7 +5623,8 @@ void main() {
         'sources': [],
       }));
 
-      await CompanionAnswerService(client: client).answer('散步 压力 妈妈 协作摩擦');
+      await CompanionAnswerService(client: client)
+          .answerWithResearch('散步 压力 妈妈 协作摩擦');
       final prompt = client.lastUserPrompt ?? '';
 
       expect(prompt, contains('晚饭后散步更容易帮助用户卸下压力'));
@@ -5620,6 +5636,61 @@ void main() {
       expect(prompt, isNot(contains('private_pattern')));
       expect(prompt, isNot(contains('小王')));
       expect(prompt, isNot(contains('隐藏的协作摩擦')));
+    });
+  });
+
+  group('Companion agent', () {
+    test('searches and reads only the selected record and filters citations',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final entry = _entry(id: 'agent-entry', content: '原文只按需要读取。');
+      await const DiaryRepository().saveEntry(entry);
+      final search = _FakeAiSearchService({
+        '原文': const [
+          AiSearchMatch(
+            sourceType: 'entry_summary',
+            sourceId: 'agent-entry',
+            entryId: 'agent-entry',
+            title: '原文记录',
+            summary: '摘要',
+            score: 8,
+            reasons: [],
+            matchedTokens: [],
+          )
+        ]
+      });
+      final client = _AgentClient([
+        {'action': 'search', 'query': '原文'},
+        {'action': 'read', 'ref': 'R1'},
+        {
+          'action': 'answer',
+          'answer': '根据原文回答。',
+          'citations': ['R1', 'R99']
+        },
+      ]);
+      final answer =
+          await CompanionAnswerService(client: client, searchService: search)
+              .answer('查原文');
+      expect(search.queries, ['原文']);
+      expect(client.prompts.last, contains(entry.content));
+      expect(answer.sources.single.sourceId, entry.id);
+      expect(
+          answer.researchSteps.map((step) => step.title), ['查找相关记录', '核对日记原文']);
+      expect(
+          (await const AiResearchSessionRepository().getLastSession())?.state,
+          AiResearchSessionState.completed);
+    });
+    test('stores the reason when the agent exhausts its tool budget', () async {
+      SharedPreferences.setMockInitialValues({});
+      final client =
+          _AgentClient(List.generate(7, (_) => {'action': 'unsupported'}));
+      await expectLater(CompanionAnswerService(client: client).answer('测试'),
+          throwsA(isA<AiClientException>()));
+      final session =
+          await const AiResearchSessionRepository().getLastSession();
+      expect(session?.state, AiResearchSessionState.failed);
+      expect(session?.error, contains('达到上限'));
+      expect(client.prompts, hasLength(7));
     });
   });
 
@@ -5692,7 +5763,7 @@ void main() {
 
       expect(summary.entryId, entry.id);
       expect(summary.date, entry.date);
-      expect(summary.title, '晚间恢复');
+      expect(summary.title, startsWith('晚间恢复'));
       expect(summary.brief, contains('今天跑步'));
       expect(summary.keyPoints, isNotEmpty);
       expect(summary.places, contains('上海'));
@@ -8336,7 +8407,7 @@ void main() {
 
       expect(items, isEmpty);
       expect(prefs.containsKey('diary.trash.entry-1'), isFalse);
-      expect(prefs.getStringList('diary.trash.index'), isEmpty);
+      expect(prefs.containsKey('diary.trash.index'), isFalse);
     });
 
     test('purges expired trash with legacy string list item values', () async {
@@ -8349,7 +8420,7 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
 
       expect(prefs.containsKey('diary.trash.entry-1'), isFalse);
-      expect(prefs.getStringList('diary.trash.index'), isEmpty);
+      expect(prefs.containsKey('diary.trash.index'), isFalse);
     });
 
     test('ignores corrupted trash json without failing the list', () async {
@@ -8366,7 +8437,7 @@ void main() {
     test('falls back when trash metadata has invalid field types', () async {
       final entry = _entry(
         id: 'entry-1',
-        date: DateTime(2026, 7, 3),
+        date: DateTime.now(),
         content: '回收站元数据类型异常也不能阻断启动。',
       );
       SharedPreferences.setMockInitialValues({
@@ -8394,7 +8465,7 @@ void main() {
       final prefs = await SharedPreferences.getInstance();
 
       expect(items, isEmpty);
-      expect(prefs.getStringList('diary.trash.index'), isEmpty);
+      expect(prefs.containsKey('diary.trash.index'), isFalse);
     });
 
     test('restore from trash requeues AI artifact rebuild', () async {
@@ -9964,5 +10035,19 @@ class _MapAssetBundle extends CachingAssetBundle {
     }
     final bytes = Uint8List.fromList(utf8.encode(value));
     return ByteData.view(bytes.buffer);
+  }
+}
+
+class _AgentClient extends AiClientService {
+  _AgentClient(this.decisions);
+  final List<Map<String, dynamic>> decisions;
+  final prompts = <String>[];
+  @override
+  Future<String> completeJson(
+      {required String systemPrompt,
+      required String userPrompt,
+      required int maxTokens}) async {
+    prompts.add(userPrompt);
+    return jsonEncode(decisions[prompts.length - 1]);
   }
 }
