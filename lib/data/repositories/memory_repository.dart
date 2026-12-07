@@ -1,6 +1,6 @@
 import 'dart:convert';
 
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/ai_embedding.dart';
 import '../models/ai_feedback.dart';
@@ -90,7 +90,9 @@ class MemoryRepository {
   }
 
   Future<int> countMemories() async {
-    return (await listMemories()).length;
+    final prefs = await SharedPreferences.getInstance();
+    final ids = (_safeGetStringList(prefs, _indexKey) ?? []).toSet();
+    return ids.where((id) => prefs.containsKey('$_prefix$id')).length;
   }
 
   Future<void> deleteMemory(String id) async {

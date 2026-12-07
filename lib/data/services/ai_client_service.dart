@@ -3,7 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import 'ai_backend_preference.dart';
 import 'official_ai_service.dart';

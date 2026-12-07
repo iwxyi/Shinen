@@ -99,7 +99,7 @@ class WebHttpDavClient implements WebDavClient, WebDavConditionalClient {
         },
         body: data);
     if (response.statusCode == 412) {
-      throw const WebDavWebException('云端备份已更新，请重试');
+      throw WebDavWebException('云端备份已更新，请重试\n${_responseDiagnostic(response)}');
     }
     _expect(response, const [200, 201, 204], '提交云端版本失败');
   }
@@ -123,10 +123,10 @@ class WebHttpDavClient implements WebDavClient, WebDavConditionalClient {
       final streamed = await _httpClient.send(request).timeout(_timeout);
       return await http.Response.fromStream(streamed).timeout(_timeout);
     } on TimeoutException {
-      throw WebDavWebException('WebDAV 请求超时：$method ${_normalizePath(path)}');
+      throw WebDavWebException('WebDAV 请求超时\n${_requestDiagnostic(request)}');
     } on http.ClientException catch (error) {
       throw WebDavWebException(
-        'WebDAV 网络请求失败（$method ${_normalizePath(path)}）：$error。Web 端需允许对应方法和请求头跨域访问。',
+        'WebDAV 网络请求失败\n${_requestDiagnostic(request)}\nHTTP 状态：不可读取（未获得可读取的 HTTP 响应）\n原始错误：${_redact(error.toString())}\n浏览器可能因跨域策略或网络故障隐藏响应；具体拦截原因请查看开发者工具 Console 和 Network 中的 OPTIONS 请求。',
       );
     }
   }
@@ -150,7 +150,49 @@ class WebHttpDavClient implements WebDavClient, WebDavConditionalClient {
         response.reasonPhrase == null || response.reasonPhrase!.isEmpty
             ? ''
             : ' ${response.reasonPhrase}';
-    throw WebDavWebException('$message：HTTP ${response.statusCode}$reason');
+    throw WebDavWebException(
+        '$message：HTTP ${response.statusCode}$reason\n${_responseDiagnostic(response)}');
+  }
+
+  String _redact(String value) {
+    final credentials = base64Encode(
+        utf8.encode('${_config.username.trim()}:${_config.password}'));
+    var result = value.replaceAll('Basic $credentials', '[已隐藏凭证]');
+    if (_config.password.isNotEmpty)
+      result = result.replaceAll(_config.password, '[已隐藏密码]');
+    return result;
+  }
+
+  String _requestDiagnostic(http.BaseRequest request) {
+    final uri = request.url.replace(userInfo: '', query: '', fragment: '');
+    final names = request.headers.keys.toList()..sort();
+    final conditions = request.headers.entries
+        .where(
+            (e) => ['if-match', 'if-none-match'].contains(e.key.toLowerCase()))
+        .map((e) => '${e.key}: ${e.value}')
+        .join(', ');
+    return _redact('请求：${request.method} $uri\n请求头名称：${names.join(', ')}'
+        '${conditions.isEmpty ? '' : '\n提交条件：$conditions'}'
+        '\n请求大小：${request.contentLength ?? 0} 字节');
+  }
+
+  String _responseDiagnostic(http.Response response) {
+    final request = response.request;
+    final headers = response.headers.entries
+        .where((e) => [
+              'content-type',
+              'x-request-id',
+              'x-correlation-id',
+              'server',
+              'etag'
+            ].contains(e.key.toLowerCase()))
+        .map((e) => '${e.key}: ${e.value}')
+        .join('\n');
+    final raw = utf8.decode(response.bodyBytes, allowMalformed: true);
+    final excerpt = raw.length > 1200 ? '${raw.substring(0, 1200)}…' : raw;
+    return _redact(
+        '${request == null ? '' : '${_requestDiagnostic(request)}\n'}'
+        'HTTP 状态：${response.statusCode}\n$headers\n响应摘要：$excerpt');
   }
 
   List<WebDavRemoteFile> _parseFiles(String directoryPath, String source) {

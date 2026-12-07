@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:trace_stone/data/repositories/sync_preferences.dart' as journal;
 import 'package:image_picker/image_picker.dart';
 import 'package:trace_stone/data/models/diary_attachment.dart';
 import 'package:trace_stone/data/models/diary_entry.dart';
@@ -19,6 +20,212 @@ import 'package:trace_stone/data/repositories/diary_storage_io.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+      'auxiliary sync batches, resumes, deletes, rejects conflicts and downloads without uploading',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    sqfliteFfiInit();
+    Future<SqliteDiaryStorage> database() async {
+      final db = await databaseFactoryFfi.openDatabase(inMemoryDatabasePath,
+          options: OpenDatabaseOptions(
+              singleInstance: false,
+              version: 2,
+              onCreate: (db, _) async {
+                await db.execute(
+                    'CREATE TABLE records (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+                await db.execute(
+                    'CREATE TABLE dates (id TEXT PRIMARY KEY, day TEXT NOT NULL)');
+                await db.execute('CREATE INDEX dates_day ON dates(day)');
+              }));
+      addTearDown(db.close);
+      return SqliteDiaryStorage(db);
+    }
+
+    final a = await database(), b = await database();
+    final remote = _ConditionalFake();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    final saved = <String, Map<String, Object>>{};
+    String? active;
+    Future<void> activate(String name, SqliteDiaryStorage storage) async {
+      await journal.SharedPreferences.flush();
+      if (active != null) {
+        final prefs = await SharedPreferences.getInstance();
+        saved[active!] = {
+          for (final key in prefs.getKeys()) key: prefs.get(key)!
+        };
+      }
+      SharedPreferences.setMockInitialValues(saved[name] ?? {});
+      DiaryRepository.useStorageForTesting(storage);
+      active = name;
+      await config.saveConfig(_config());
+    }
+
+    WebDavSyncService service(SqliteDiaryStorage storage) => WebDavSyncService(
+        diaryRepository: DiaryRepository(storage: storage),
+        configRepository: config,
+        mediaRepository: _FakeDiaryMediaStore(),
+        clientFactory: _FakeWebDavClientFactory(remote));
+    final first = service(a), second = service(b);
+    await activate('a', a);
+    await DiaryRepository(storage: a).saveImportedEntries([
+      _entry(id: 'entry', content: 'diary', updatedAt: DateTime(2026, 1, 1))
+    ]);
+    var prefs = await journal.SharedPreferences.getInstance();
+    for (var i = 0; i < 75; i++) {
+      await prefs.setString('ai.entrySummaries.$i', 'summary-$i');
+    }
+    await prefs.setString(
+        'ai.embeddings.vector',
+        jsonEncode({
+          'modelId': 'model',
+          'modelVersion': 'v1',
+          'dimensions': 3,
+          'vector': [0.1, 0.2, 0.3]
+        }));
+    await prefs.setString('calendar.memories.birthday', 'birthday');
+    await prefs.setStringList('calendar.memories.index', ['birthday']);
+    await prefs.setString('memory.entries.memory', 'remember');
+    var inspection = await first.inspectBackup();
+    expect(inspection.first.items, contains(('摘要与总结', '0 / 75 项')));
+    expect(inspection.first.items, contains(('搜索数据', '0 / 1 项')));
+    await first.synchronize(automatic: true);
+    inspection = await first.inspectBackup();
+    final partial =
+        inspection.first.items.firstWhere((row) => row.$1 == '摘要与总结').$2;
+    expect(partial, isNot('75 / 75 项'));
+    expect(partial, isNot('0 / 75 项'));
+    await first.synchronize(automatic: true);
+    final beforeInspection = Map.of(remote.files);
+    remote.reads.clear();
+    inspection = await first.inspectBackup();
+    expect(inspection.first.items, contains(('摘要与总结', '75 / 75 项')));
+    expect(inspection.first.items, contains(('搜索数据', '1 / 1 项')));
+    expect(inspection.first.items, contains(('纪念日', '1 / 1 项')));
+    expect(inspection.first.items, contains(('记忆', '1 / 1 项')));
+    expect(remote.files, beforeInspection);
+    expect(remote.reads.any((path) => path.contains("/objects/")), isFalse);
+
+    final stableFiles = remote.files.length;
+    await first.synchronize();
+    expect(remote.files.length, stableFiles);
+    await activate('b', b);
+    await second.synchronize(automatic: true);
+    await second.synchronize(automatic: true);
+    prefs = await journal.SharedPreferences.getInstance();
+    expect(prefs.getString('ai.entrySummaries.74'), 'summary-74');
+    expect(prefs.getStringList('calendar.memories.index'), ['birthday']);
+    expect(prefs.getString('ai.embeddings.vector'), contains('dimensions'));
+    expect(prefs.getString('memory.entries.memory'), 'remember');
+    await activate('a', a);
+    prefs = await journal.SharedPreferences.getInstance();
+    await prefs.setString('ai.entrySummaries.0', 'changed-A');
+    await prefs.remove('memory.entries.memory');
+    inspection = await first.inspectBackup();
+    expect(inspection.first.items, contains(('摘要与总结', '74 / 75 项')));
+    await first.synchronize();
+    await activate('b', b);
+    inspection = await second.inspectBackup();
+    expect(inspection.first.items, contains(('摘要与总结', '74 / 75 项')));
+    await second.synchronize();
+    inspection = await second.inspectBackup();
+    expect(inspection.first.items, contains(('摘要与总结', '75 / 75 项')));
+    expect(inspection.first.items.any((row) => row.$1 == '记忆'), isFalse);
+
+    prefs = await journal.SharedPreferences.getInstance();
+    expect(prefs.getString('ai.entrySummaries.0'), 'changed-A');
+    expect(prefs.getString('memory.entries.memory'), isNull);
+    await prefs.setString('ai.entrySummaries.0', 'offline-B');
+    await activate('a', a);
+    await (await journal.SharedPreferences.getInstance())
+        .setString('ai.entrySummaries.0', 'changed-again-A');
+    await first.synchronize();
+    await activate('b', b);
+    await expectLater(
+        second.synchronize(), throwsA(isA<WebDavSyncException>()));
+    final before =
+        remote.files.map((key, value) => MapEntry(key, base64Encode(value)));
+    await second.synchronize(downloadOnly: true);
+    expect(
+        (await journal.SharedPreferences.getInstance())
+            .getString('ai.entrySummaries.0'),
+        'changed-again-A');
+    expect(remote.files.map((key, value) => MapEntry(key, base64Encode(value))),
+        before);
+    await second.synchronize();
+    expect(remote.files.map((key, value) => MapEntry(key, base64Encode(value))),
+        before);
+  });
+
+  test(
+      'restoring older content uploads when cloud is unchanged and conflicts when cloud changed',
+      () {
+    final restored = planWebDavDiaryMerge<String>(
+        baseline: {'entry': 'current'},
+        local: {'entry': 'old backup'},
+        remote: {'entry': 'current'},
+        revision: (value) => value);
+    expect(restored.entries['entry'], 'old backup');
+    expect(restored.conflicts, isEmpty);
+    final conflict = planWebDavDiaryMerge<String>(
+        baseline: {'entry': 'current'},
+        local: {'entry': 'old backup'},
+        remote: {'entry': 'other device edit'},
+        revision: (value) => value);
+    expect(conflict.conflicts.single.local, 'old backup');
+    expect(conflict.conflicts.single.remote, 'other device edit');
+    final removed = planWebDavDiaryMerge<String>(
+        baseline: {'entry': 'current'},
+        local: {},
+        remote: {'entry': 'current'},
+        revision: (value) => value);
+    expect(removed.entries, isEmpty);
+    expect(removed.conflicts, isEmpty);
+  });
+
+  test('inspection compares incremental diaries separately from old snapshots',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    final remote = _ConditionalFake();
+    const diaries = DiaryRepository();
+    final service = WebDavSyncService(
+        diaryRepository: diaries,
+        configRepository: config,
+        mediaRepository: _FakeDiaryMediaStore(),
+        clientFactory: _FakeWebDavClientFactory(remote));
+    final entries = List.generate(
+        356,
+        (i) => _entry(
+            id: 'sample-$i',
+            content: '日记 $i',
+            updatedAt: DateTime(2026, 1, 1)));
+    await diaries.saveImportedEntries(entries.take(3).toList());
+    await service.backupAll();
+    await diaries.saveImportedEntries(entries);
+    await service.synchronize();
+    var report = await service.inspectBackup();
+    expect(report.first.items, contains(('日记', '356 / 356 篇')));
+    expect(report.last.items, contains(('日记', '3 / 356 篇')));
+    await diaries.saveImportedEntries([
+      _entry(
+          id: 'sample-0', content: 'updated', updatedAt: DateTime(2026, 1, 2))
+    ]);
+    report = await service.inspectBackup();
+    expect(report.first.items, contains(('日记', '355 / 356 篇')));
+    await service.synchronize();
+    await diaries.moveToTrash('sample-0');
+    await service.synchronize();
+    report = await service.inspectBackup();
+    expect(report.first.items, contains(('日记', '355 / 355 篇')));
+    await diaries.restoreFromTrash('sample-0');
+    await service.synchronize();
+    report = await service.inspectBackup();
+    expect(report.first.items, contains(('日记', '356 / 356 篇')));
+  });
+
   test(
       'incremental two-device changes, deletion, restore and reviewed conflicts',
       () async {
@@ -64,6 +271,15 @@ void main() {
     expect(remote.files.length, initialFiles);
     expect(await second.synchronize(), isEmpty);
     expect((await b.getEntryById('shared'))!.content, 'original');
+    await b.saveImportedEntries([entry('wrong restored backup')]);
+    final filesBeforeDownload =
+        remote.files.map((key, value) => MapEntry(key, base64Encode(value)));
+    await second.synchronize(downloadOnly: true);
+    expect((await b.getEntryById('shared'))!.content, 'original');
+    expect(remote.files.map((key, value) => MapEntry(key, base64Encode(value))),
+        filesBeforeDownload);
+    expect(await second.synchronize(), isEmpty);
+
     await a.saveImportedEntries([entry('device A')]);
     await b.saveImportedEntries([entry('device B')]);
     expect(await first.synchronize(), isEmpty);
@@ -109,6 +325,22 @@ void main() {
     expect(await first.synchronize(), isEmpty);
     expect(await second.synchronize(), isEmpty);
     expect((await b.getEntryById('shared'))!.content, 'concurrent edit');
+    // A deletion and an offline edit must ask the user instead of discarding
+    // either side. Choosing the remote deletion keeps a recoverable trash copy.
+    await a.moveToTrash('shared');
+    await b
+        .saveImportedEntries([entry('offline edited before deletion arrived')]);
+    await first.synchronize();
+    final deletedConflict = (await second.synchronize()).single;
+    expect(deletedConflict.remote, isNull);
+    expect(deletedConflict.local?.content,
+        'offline edited before deletion arrived');
+    await second.synchronize(choices: {
+      'shared': WebDavConflictChoice.remote
+    }, reviewed: {
+      'shared': WebDavSyncService.conflictRevision(deletedConflict)
+    });
+    expect(await b.getEntryById('shared'), isNull);
   });
 }
 
@@ -166,6 +398,7 @@ class _FakeWebDavClientFactory implements WebDavClientFactory {
 class _FakeWebDavClient implements WebDavClient {
   final directories = <String>{};
   final files = <String, Uint8List>{};
+  final reads = <String>[];
   bool failReadDir = false;
 
   void seedEntry(DiaryEntry entry) {
@@ -208,7 +441,10 @@ class _FakeWebDavClient implements WebDavClient {
   }
 
   @override
-  Future<List<int>> read(String path) async => files[path] ?? Uint8List(0);
+  Future<List<int>> read(String path) async {
+    reads.add(path);
+    return files[path] ?? Uint8List(0);
+  }
 
   @override
   Future<void> write(String path, Uint8List data) async {

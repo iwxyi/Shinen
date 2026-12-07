@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -14,8 +15,92 @@ import 'package:trace_stone/data/services/webdav_client_port.dart';
 import 'package:trace_stone/data/services/webdav_encrypted_client.dart';
 import 'package:trace_stone/data/services/webdav_sync_service.dart';
 import 'package:trace_stone/data/services/webdav_diary_merge.dart';
+import 'package:trace_stone/data/services/webdav_auto_sync.dart';
 
 void main() {
+  test('backup waits for sync commit and reserves priority over new sync',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    WebDavAutoSync.enabled.value = false;
+    final remote = _ConditionalFake();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    final service = WebDavSyncService(
+        diaryRepository: const DiaryRepository(),
+        configRepository: config,
+        mediaRepository: _FakeDiaryMediaStore(),
+        clientFactory: _FakeWebDavClientFactory(remote));
+    final entered = Completer<void>(), release = Completer<void>();
+    remote.beforeReadVersion = (path) async {
+      if (path.endsWith('/sync/head.json') && !entered.isCompleted) {
+        entered.complete();
+        await release.future;
+      }
+    };
+    final sync = service.synchronize(automatic: true);
+    await entered.future;
+    final backup = service.backupAll();
+    expect(WebDavSyncService.backupStatus.value, '等待当前同步完成');
+    expect(WebDavSyncService.isBackingUp, isTrue);
+    expect(remote.files.keys.any((p) => p.contains('/snapshots/')), isFalse);
+    await expectLater(
+        service.synchronize(), throwsA(isA<WebDavSyncException>()));
+    await expectLater(service.backupAll(), throwsA(isA<WebDavSyncException>()));
+    release.complete();
+    await sync;
+    await backup;
+    expect(WebDavSyncService.backupStatus.value, '手动备份完成');
+    expect(
+        WebDavSyncService.synchronizationStatus.value, isNot(contains('备份')));
+    expect(WebDavSyncService.isSyncing, isFalse);
+    await service.synchronize();
+    expect(WebDavSyncService.synchronizationStatus.value, '同步完成');
+  });
+
+  test(
+      'historical snapshots remain restorable and restore disables automatic sync',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final remote = _FakeWebDavClient();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    const diaries = DiaryRepository();
+    final service = WebDavSyncService(
+        diaryRepository: diaries,
+        configRepository: config,
+        mediaRepository: _FakeDiaryMediaStore(),
+        clientFactory: _FakeWebDavClientFactory(remote));
+    await diaries.saveImportedEntries([
+      _entry(
+          id: 'old', content: 'first snapshot', updatedAt: DateTime(2026, 1, 1))
+    ]);
+    await service.backupAll();
+    final pointer =
+        jsonDecode(utf8.decode(remote.files['/Shinen/manifest.json']!));
+    final id = pointer['snapshot'] as String;
+    await diaries.saveImportedEntries([
+      _entry(
+          id: 'old',
+          content: 'second snapshot',
+          updatedAt: DateTime(2026, 1, 2))
+    ]);
+    await service.backupAll();
+    final history = await service.listBackupHistory();
+    expect(history, hasLength(2));
+    expect(history.map((item) => item.id), contains(id));
+    final preview = await service.previewRestore(snapshotId: id);
+    WebDavAutoSync.enabled.value = true;
+    await (await SharedPreferences.getInstance())
+        .setBool('webdav.autoSync', true);
+    await service.restorePreview(preview, selectedEntryIds: {'old'});
+    expect((await diaries.getEntryById('old'))?.content, 'first snapshot');
+    expect(WebDavAutoSync.enabled.value, false);
+    expect((await SharedPreferences.getInstance()).getBool('webdav.autoSync'),
+        false);
+  });
+
   test(
       'promotes legacy snapshots into incremental sync and keeps manual backup immutable',
       () async {
@@ -126,6 +211,86 @@ void main() {
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  test('packs 356 diaries into 4 requests and restores each container once',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final remote = _FakeWebDavClient();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    const diaries = DiaryRepository();
+    final service = WebDavSyncService(
+        diaryRepository: diaries,
+        configRepository: config,
+        mediaRepository: _FakeDiaryMediaStore(),
+        clientFactory: _FakeWebDavClientFactory(remote));
+    await diaries.saveImportedEntries(List.generate(
+        356,
+        (i) => _entry(
+            id: 'sample-$i',
+            content: '日记内容 $i',
+            updatedAt: DateTime(2026, 1, 1))));
+    final states = <String>[];
+    void changed() => states.add(WebDavSyncService.backupStatus.value);
+    WebDavSyncService.backupStatus.addListener(changed);
+    addTearDown(() => WebDavSyncService.backupStatus.removeListener(changed));
+    await service.backupAll();
+    final containers =
+        remote.files.keys.where((p) => p.contains('/entries/')).toList();
+    expect(containers, hasLength(4));
+    expect(states, contains('备份日记 100/356'));
+    expect(states.last, '手动备份完成');
+    expect(WebDavSyncService.isSyncing, isFalse);
+    remote.reads.clear();
+    final preview = await service.previewRestore();
+    expect(preview.scannedCount, 356);
+    expect(preview.allRemoteEntries, hasLength(356));
+    expect(remote.reads.where((p) => p.contains('/entries/')), hasLength(4));
+    expect(preview.invalidFiles, isEmpty);
+  });
+
+  test('splits batches by UTF8 size and preserves oversized diaries', () async {
+    SharedPreferences.setMockInitialValues({});
+    final remote = _FakeWebDavClient();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    const diaries = DiaryRepository();
+    final service = WebDavSyncService(
+        diaryRepository: diaries,
+        configRepository: config,
+        mediaRepository: _FakeDiaryMediaStore(),
+        clientFactory: _FakeWebDavClientFactory(remote));
+    final contents = ['短篇', '长' * 100000, '文' * 100000, '超长' * 200000, '结尾'];
+    await diaries.saveImportedEntries(List.generate(
+        contents.length,
+        (i) => _entry(
+            id: 'length-$i',
+            content: contents[i],
+            updatedAt: DateTime(2026, 1, 1))));
+    await service.backupAll();
+    final containers =
+        remote.files.entries.where((p) => p.key.contains('/entries/')).toList();
+    expect(containers, hasLength(4));
+    for (final file in containers) {
+      final data = jsonDecode(utf8.decode(file.value)) as Map;
+      if (data['entries'] != null)
+        expect(file.value.length, lessThanOrEqualTo(512 * 1024));
+    }
+    final preview = await service.previewRestore();
+    expect(preview.allRemoteEntries.map((e) => e.content),
+        unorderedEquals(contents));
+    await diaries.saveImportedEntries(List.generate(
+        contents.length,
+        (i) => _entry(
+            id: 'length-$i',
+            content: '本地改动',
+            updatedAt: DateTime(2026, 1, 2))));
+    await service.restorePreview(preview, overwriteLocal: true);
+    expect((await diaries.listEntries()).map((e) => e.content),
+        unorderedEquals(contents));
   });
 
   test('backs up diary entries as per-entry json files and manifest', () async {
@@ -476,6 +641,7 @@ class _FakeWebDavClientFactory implements WebDavClientFactory {
 class _FakeWebDavClient implements WebDavClient {
   final directories = <String>{};
   final files = <String, Uint8List>{};
+  final reads = <String>[];
   bool failReadDir = false;
 
   void seedEntry(DiaryEntry entry) {
@@ -497,6 +663,10 @@ class _FakeWebDavClient implements WebDavClient {
   @override
   Future<void> mkdirAll(String path) async {
     directories.add(path);
+    final parts = path.split('/').where((part) => part.isNotEmpty).toList();
+    for (var i = 1; i < parts.length; i++) {
+      directories.add('/${parts.take(i).join('/')}');
+    }
   }
 
   @override
@@ -505,20 +675,33 @@ class _FakeWebDavClient implements WebDavClient {
       throw StateError('directory listing should not be used');
     }
     final prefix = path.endsWith('/') ? path : '$path/';
-    return files.keys
-        .where((key) => key.startsWith(prefix))
-        .map(
-          (key) => WebDavRemoteFile(
-            path: key,
-            name: key.substring(prefix.length),
-            isDir: false,
-          ),
-        )
-        .toList(growable: false);
+    return [
+      if (path.endsWith('/snapshots'))
+        for (final directory in directories.where((dir) =>
+            dir.startsWith(prefix) &&
+            RegExp(r'^[0-9a-f-]{36}$').hasMatch(dir.substring(prefix.length))))
+          WebDavRemoteFile(
+              path: directory,
+              name: directory.substring(prefix.length),
+              isDir: true),
+      ...files.keys
+          .where((key) => key.startsWith(prefix))
+          .map(
+            (key) => WebDavRemoteFile(
+              path: key,
+              name: key.substring(prefix.length),
+              isDir: false,
+            ),
+          )
+          .toList(growable: false)
+    ];
   }
 
   @override
-  Future<List<int>> read(String path) async => files[path] ?? Uint8List(0);
+  Future<List<int>> read(String path) async {
+    reads.add(path);
+    return files[path] ?? Uint8List(0);
+  }
 
   @override
   Future<void> write(String path, Uint8List data) async {
@@ -529,10 +712,15 @@ class _FakeWebDavClient implements WebDavClient {
 class _ConditionalFake extends _FakeWebDavClient
     implements WebDavConditionalClient {
   int _version = 0;
+  Future<void> Function(String)? beforeReadVersion;
 
   @override
-  Future<({List<int> bytes, String? etag})?> readVersion(String path) async =>
-      files[path] == null ? null : (bytes: files[path]!, etag: '"$_version"');
+  Future<({List<int> bytes, String? etag})?> readVersion(String path) async {
+    await beforeReadVersion?.call(path);
+    return files[path] == null
+        ? null
+        : (bytes: files[path]!, etag: '"$_version"');
+  }
 
   @override
   Future<void> writeVersion(String path, Uint8List data,

@@ -11,11 +11,15 @@ import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_change_bus.dart';
+import '../../../data/repositories/memory_repository.dart';
+import '../../../data/repositories/webdav_config_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../../data/services/app_auth_service.dart';
 import '../../../data/services/app_account_service.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/services/ai_user_profile_service.dart';
+import '../../../data/services/webdav_auto_sync.dart';
+import '../../../data/services/webdav_sync_service.dart';
 
 class ProfilePage extends StatefulWidget {
   const ProfilePage({super.key, this.active = true, this.activity});
@@ -137,6 +141,9 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
               '',
       profileState: await _userProfileService.currentState(),
       developerMode: await _developerSettings.isDeveloperModeEnabled(),
+      memoryCount: await const MemoryRepository().countMemories(),
+      webdavConfigured:
+          (await const WebDavConfigRepository().loadConfig()).isConfigured,
     );
   }
 
@@ -259,7 +266,9 @@ class _ProfileContent extends StatelessWidget {
           onOpenAccount: onOpenAccount,
         ),
         const SizedBox(height: 16),
-        const _ProfileAiToolsCard(),
+        _ProfileAiToolsCard(
+            memoryCount: loadingInitial ? null : data.memoryCount,
+            webdavConfigured: data.webdavConfigured),
         const SizedBox(height: 24),
         if (loadingInitial)
           const Center(
@@ -284,12 +293,16 @@ class _ProfilePageData {
   const _ProfilePageData({
     this.authSession,
     this.nickname = '',
+    this.memoryCount = 0,
+    this.webdavConfigured = false,
     this.profileState,
     this.developerMode = false,
   });
 
   final AppAuthSession? authSession;
   final String nickname;
+  final int memoryCount;
+  final bool webdavConfigured;
   final AiUserProfileState? profileState;
   final bool developerMode;
 
@@ -362,7 +375,11 @@ class _ProfileHeader extends StatelessWidget {
 }
 
 class _ProfileAiToolsCard extends StatelessWidget {
-  const _ProfileAiToolsCard();
+  const _ProfileAiToolsCard({this.memoryCount, this.webdavConfigured = false});
+
+  final bool webdavConfigured;
+
+  final int? memoryCount;
 
   @override
   Widget build(BuildContext context) {
@@ -380,7 +397,15 @@ class _ProfileAiToolsCard extends StatelessWidget {
           ListTile(
             leading: const Icon(Icons.psychology_alt_outlined),
             title: const Text('AI 记忆'),
-            trailing: const Icon(Icons.chevron_right),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              if (memoryCount != null) ...[
+                Text('$memoryCount 条',
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                const SizedBox(width: 8),
+              ],
+              const Icon(Icons.chevron_right),
+            ]),
             onTap: () =>
                 Navigator.of(context).pushNamed(AppRoutes.memoryManagement),
           ),
@@ -391,6 +416,43 @@ class _ProfileAiToolsCard extends StatelessWidget {
             trailing: const Icon(Icons.chevron_right),
             onTap: () =>
                 Navigator.of(context).pushNamed(AppRoutes.calendarMemory),
+          ),
+          ValueListenableBuilder<bool>(
+            valueListenable: WebDavAutoSync.enabled,
+            builder: (context, enabled, _) => !enabled && !webdavConfigured
+                ? const SizedBox.shrink()
+                : Column(children: [
+                    const Divider(height: 1, indent: 56, endIndent: 16),
+                    ListenableBuilder(
+                      listenable: Listenable.merge([
+                        WebDavAutoSync.status,
+                        WebDavSyncService.backupStatus,
+                      ]),
+                      builder: (context, _) {
+                        final status = WebDavSyncService.isBackingUp ||
+                                WebDavAutoSync.status.value.isEmpty
+                            ? WebDavSyncService.backupStatus.value
+                            : WebDavAutoSync.status.value;
+                        return ListTile(
+                          leading: const Icon(Icons.cloud_sync_outlined),
+                          title: const Text('WebDAV 云同步'),
+                          subtitle: Text(
+                              status.contains('失败')
+                                  ? '备份或同步失败，点击查看详情'
+                                  : status.isEmpty
+                                      ? (enabled ? '等待同步' : '自动同步已关闭')
+                                      : status,
+                              style: TextStyle(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => Navigator.of(context)
+                              .pushNamed(AppRoutes.webDavSync),
+                        );
+                      },
+                    ),
+                  ]),
           ),
         ],
       ),

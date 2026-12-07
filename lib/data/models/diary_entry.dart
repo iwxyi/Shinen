@@ -86,8 +86,9 @@ class DiaryEntry {
       weather: json['weather'] as String? ?? '天气',
       temperature: json['temperature'] as String?,
       updatedAt: updatedAt,
-      locationDetails:
-          json['locationDetails'] as Map<String, dynamic>? ?? const {},
+      locationDetails: json['locationDetails'] is Map
+          ? Map<String, dynamic>.from(json['locationDetails'] as Map)
+          : const {},
       attachments: (json['attachments'] as List? ?? const [])
           .whereType<Map>()
           .map((item) => DiaryAttachment.fromJson(

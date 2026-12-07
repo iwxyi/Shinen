@@ -27,6 +27,17 @@ Map<String, String?> diaryDateChanges(Map<String, String?> changes) {
 Map<String, String?> diaryRecordChanges(Map<String, String?> changes) {
   final result = Map<String, String?>.of(changes);
   for (final change in changes.entries) {
+    if (!change.key.startsWith('diary.trash.') &&
+        !change.key.startsWith('diary.recovery.')) continue;
+    final id = base64Url.encode(utf8.encode(change.key));
+    // Cloud replay supplies its own mirror to avoid echoing remote writes.
+    if (changes.containsKey('sync.aux.value.$id')) continue;
+    result['sync.aux.value.$id'] = jsonEncode(change.value);
+    result['sync.aux.pending.$id'] = const Uuid().v4();
+    result['sync.aux.native.$id'] = result['sync.aux.pending.$id'];
+  }
+
+  for (final change in changes.entries) {
     if (!change.key.startsWith('diary.entries.')) continue;
     final id = change.key.substring('diary.entries.'.length);
     final marker = jsonEncode({

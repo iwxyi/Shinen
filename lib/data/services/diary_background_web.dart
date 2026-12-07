@@ -62,8 +62,8 @@ Future<Object?> _run(String operation, List<String> records,
 Future<List<Map<String, dynamic>>> decodeDiaryRecords(
     List<String> records) async {
   if (records.isEmpty) return [];
-  final result = await _run('decode', records) as List;
-  return result.map((row) => Map<String, dynamic>.from(row as Map)).toList();
+  final result = await _typedJson(await _run('decode', records)) as List;
+  return result.cast<Map<String, dynamic>>();
 }
 
 Future<String> encodeDiaryExport(
@@ -72,7 +72,12 @@ Future<String> encodeDiaryExport(
         as String;
 
 Future<Object?> decodeJsonInBackground(String source) async {
-  final raw = await _run('json', [source]);
+  return _typedJson(await _run('json', [source]));
+}
+
+// Structured cloning from a Worker produces untyped maps at every depth.
+// Reconstruct the complete tree before passing records to model parsers.
+Future<Object?> _typedJson(Object? raw) async {
   final pending = <(Object, Object)>[];
   Object? typed(Object? value) {
     if (value is Map) {

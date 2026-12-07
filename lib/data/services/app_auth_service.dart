@@ -18,12 +18,14 @@ class AppAuthService {
 
   static Future<AppAuthSession?>? _restoring;
 
-  Future<AppAuthSession?> restoreSession() => _restoring ??=
-      _restoreSession().whenComplete(() => _restoring = null);
+  Future<AppAuthSession?> restoreSession({bool forceRefresh = false}) =>
+      _restoring ??= _restoreSession(forceRefresh: forceRefresh)
+          .whenComplete(() => _restoring = null);
 
-  Future<AppAuthSession?> _restoreSession() async {
+  Future<AppAuthSession?> _restoreSession({bool forceRefresh = false}) async {
     final saved = await _repository.loadSession(allowExpired: true);
-    if (saved == null || !saved.isExpired) return saved;
+    if (saved == null || (!forceRefresh && !saved.isExpired)) return saved;
+    if (saved.refreshToken.isEmpty) return null;
     try {
       final data = await _post('/api/auth/refresh', {
         'refreshToken': saved.refreshToken,

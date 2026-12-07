@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/webdav_config.dart';
@@ -27,8 +28,10 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   WebDavConfig _config = WebDavConfig.empty;
   WebDavSyncProgress? _progress;
   String _status = '';
+  String? _errorDiagnostic;
   bool _loading = true;
-  bool _working = false;
+  bool _localWorking = false;
+  bool get _working => _localWorking || WebDavSyncService.isBackingUp;
 
   @override
   void initState() {
@@ -167,6 +170,63 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
     });
   }
 
+  Future<void> _downloadCloud() async {
+    final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+                title: const Text('从云端下载？'),
+                content: const Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('日记和整理数据将恢复为云端版本。本地独有的日记会移入回收站。'),
+                      SizedBox(height: 16),
+                      Text('自动同步将关闭，需要手动重新开启。',
+                          style: TextStyle(color: Colors.grey)),
+                    ]),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('取消')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('使用云端'))
+                ]));
+    if (confirmed != true || !mounted) return;
+    await _run('下载云端', () async {
+      await WebDavAutoSync.setEnabled(false);
+      await _repository.saveConfig(_currentConfig());
+      WebDavSyncService.sessionPassword = _syncPasswordController.text;
+      await _service.synchronize(downloadOnly: true);
+      return '已恢复云端数据';
+    });
+  }
+
+  Future<void> _backupHistory() async {
+    WebDavSyncService.sessionPassword = _syncPasswordController.text;
+    await _run('读取历史备份', () async {
+      final history = await _service.listBackupHistory();
+      if (!mounted) return '';
+      final id = await showDialog<String>(
+          context: context,
+          builder: (context) =>
+              SimpleDialog(title: const Text('历史备份'), children: [
+                if (history.isEmpty)
+                  const Padding(
+                      padding: EdgeInsets.all(24), child: Text('暂无历史备份')),
+                for (final item in history)
+                  SimpleDialogOption(
+                      onPressed: () => Navigator.pop(context, item.id),
+                      child: Text(
+                          '${_timeLabel(item.date?.toLocal())} · ${item.count} 篇')),
+              ]));
+      if (id != null && mounted)
+        await Navigator.of(context).push<bool>(MaterialPageRoute(
+            builder: (_) => WebDavRestorePage(snapshotId: id)));
+      return '历史备份已读取';
+    });
+  }
+
   Future<void> _changeBackupPassword() async {
     final config = _currentConfig();
     final oldPassword = WebDavSyncService.sessionPassword;
@@ -195,38 +255,10 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   }
 
   void _inspectBackup() {
-    final request = _service.inspectBackup();
     showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('云端数据'),
-        content: SizedBox(
-          width: 420,
-          height: 300,
-          child: FutureBuilder<List<String>>(
-            future: request,
-            builder: (context, snapshot) {
-              if (snapshot.hasError)
-                return Center(child: Text('${snapshot.error}'));
-              final rows = snapshot.data;
-              if (rows == null)
-                return const Center(child: CircularProgressIndicator());
-              return ListView.builder(
-                itemCount: rows.length,
-                itemBuilder: (context, index) => ListTile(
-                  dense: true,
-                  title: Text(rows[index]),
-                ),
-              );
-            },
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context), child: const Text('关闭')),
-        ],
-      ),
-    );
+        context: context,
+        builder: (_) =>
+            WebDavInspectionDialog(request: _service.inspectBackup()));
   }
 
   void _setProgress(WebDavSyncProgress progress) {
@@ -240,8 +272,9 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   ) async {
     if (_working) return;
     setState(() {
-      _working = true;
+      _localWorking = true;
       _status = '$stage中';
+      _errorDiagnostic = null;
       _progress = null;
     });
     try {
@@ -254,19 +287,29 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(message)),
       );
-    } on Object catch (error) {
+    } on Object catch (error, stack) {
       if (!mounted) return;
       setState(() {
         _status = '$stage失败：$error';
+        _errorDiagnostic =
+            'Shinen WebDAV error\ntime=${DateTime.now().toIso8601String()}\noperation=$stage\nerror=$error\nstackTrace=\n$stack';
         _progress = null;
       });
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted) setState(() => _localWorking = false);
     }
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: Listenable.merge([
+          WebDavSyncService.backupStatus,
+          WebDavSyncService.backupProgress,
+        ]),
+        builder: (context, _) => _buildPage(context),
+      );
+
+  Widget _buildPage(BuildContext context) {
     if (_loading) {
       return Scaffold(
         appBar: AppBar(title: const Text('WebDAV 备份')),
@@ -275,206 +318,239 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
     }
     return Scaffold(
       appBar: AppBar(title: const Text('WebDAV 备份')),
-      body: ListView(
-        padding: const EdgeInsets.all(20),
-        children: [
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    controller: _urlController,
-                    enabled: !_working,
-                    keyboardType: TextInputType.url,
-                    decoration: const InputDecoration(
-                      labelText: '服务器地址',
-                      hintText: 'https://example.com/dav',
-                      border: OutlineInputBorder(),
+      body: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+            children: [
+              _WebDavCard(
+                title: '服务器连接',
+                icon: Icons.dns_outlined,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TextField(
+                      controller: _urlController,
+                      enabled: !_working,
+                      keyboardType: TextInputType.url,
+                      decoration: const InputDecoration(
+                        labelText: '服务器地址',
+                        hintText: 'https://example.com/dav',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _usernameController,
-                    enabled: !_working,
-                    decoration: const InputDecoration(
-                      labelText: '账号',
-                      border: OutlineInputBorder(),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _usernameController,
+                      enabled: !_working,
+                      decoration: const InputDecoration(
+                        labelText: '账号',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _passwordController,
-                    enabled: !_working,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: '密码或应用密码',
-                      border: OutlineInputBorder(),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _passwordController,
+                      enabled: !_working,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: '密码或应用密码',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _remoteRootController,
-                    enabled: !_working,
-                    decoration: const InputDecoration(
-                      labelText: '远端目录',
-                      hintText: '/Shinen',
-                      border: OutlineInputBorder(),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _remoteRootController,
+                      enabled: !_working,
+                      decoration: const InputDecoration(
+                        labelText: '远端目录',
+                        hintText: '/Shinen',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  SizedBox(
-                    width: double.infinity,
-                    child: Wrap(
-                      alignment: WrapAlignment.spaceBetween,
-                      runAlignment: WrapAlignment.end,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 8,
-                      runSpacing: 4,
-                      children: [
-                        Wrap(
-                          spacing: 8,
-                          children: [
-                            FilledButton(
-                                onPressed: _working ? null : _save,
-                                child: const Text('保存')),
-                            OutlinedButton(
-                                onPressed: _working ? null : _testConnection,
-                                child: const Text('测试')),
-                          ],
-                        ),
-                        ValueListenableBuilder<bool>(
-                          valueListenable: WebDavAutoSync.enabled,
-                          builder: (context, enabled, _) => Row(
-                            mainAxisSize: MainAxisSize.min,
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      width: double.infinity,
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        runAlignment: WrapAlignment.end,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        runSpacing: 4,
+                        children: [
+                          Wrap(
+                            spacing: 8,
                             children: [
-                              const Text('自动同步'),
-                              const SizedBox(width: 4),
-                              Semantics(
-                                label: '自动同步',
-                                child: Switch(
-                                  value: enabled,
-                                  onChanged: _working || !_config.isConfigured
-                                      ? null
-                                      : WebDavAutoSync.setEnabled,
-                                ),
-                              ),
+                              FilledButton(
+                                  onPressed: _working ? null : _save,
+                                  child: const Text('保存')),
+                              OutlinedButton(
+                                  onPressed: _working ? null : _testConnection,
+                                  child: const Text('测试')),
                             ],
                           ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              _WebDavCard(
+                  title: '自动同步',
+                  icon: Icons.sync_rounded,
+                  trailing: ValueListenableBuilder<bool>(
+                      valueListenable: WebDavAutoSync.enabled,
+                      builder: (context, enabled, _) => Switch(
+                          value: enabled,
+                          onChanged: _working || !_config.isConfigured
+                              ? null
+                              : (value) async {
+                                  WebDavSyncService.sessionPassword =
+                                      _syncPasswordController.text;
+                                  await _repository
+                                      .saveConfig(_currentConfig());
+                                  await WebDavAutoSync.setEnabled(value);
+                                })),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ValueListenableBuilder<String>(
+                            valueListenable: WebDavAutoSync.status,
+                            builder: (context, status, _) =>
+                                status.startsWith('同步失败：')
+                                    ? _CopyableSyncError(message: status)
+                                    : Text(status.isEmpty ? '自动同步已关闭' : status,
+                                        style: TextStyle(
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .onSurfaceVariant))),
+                        const SizedBox(height: 14),
+                        Wrap(spacing: 10, runSpacing: 10, children: [
+                          FilledButton.icon(
+                              onPressed: _working ? null : _syncDiaries,
+                              icon: const Icon(Icons.sync),
+                              label: const Text('立即同步')),
+                          OutlinedButton.icon(
+                              onPressed: _working ? null : _downloadCloud,
+                              icon: const Icon(Icons.cloud_download_outlined),
+                              label: const Text('从云端下载')),
+                        ]),
+                      ])),
+              const SizedBox(height: 16),
+              _WebDavCard(
+                title: '日记备份',
+                icon: Icons.inventory_2_outlined,
+                trailing: TextButton(
+                  onPressed:
+                      _working || !_config.isConfigured ? null : _inspectBackup,
+                  child: const Text('检查'),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _InfoRow(
+                      label: '最近一次手动备份',
+                      value: _timeLabel(_config.lastBackupAt),
+                    ),
+                    _InfoRow(
+                        label: '上次恢复',
+                        value: _timeLabel(_config.lastRestoreAt)),
+                    if (WebDavSyncService.backupStatus.value.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      if (WebDavSyncService.backupDiagnostic != null)
+                        _CopyableSyncError(
+                            message: WebDavSyncService.backupStatus.value,
+                            diagnostic: WebDavSyncService.backupDiagnostic)
+                      else
+                        Text(WebDavSyncService.backupStatus.value,
+                            style: TextStyle(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant)),
+                      if (WebDavSyncService.isBackingUp) ...[
+                        const SizedBox(height: 10),
+                        LinearProgressIndicator(
+                            value: WebDavSyncService
+                                .backupProgress.value?.fraction),
+                      ],
+                    ],
+                    if (_status.isNotEmpty &&
+                        !WebDavSyncService.isBackingUp &&
+                        !_status.startsWith('已备份') &&
+                        !_status.startsWith('备份失败')) ...[
+                      const SizedBox(height: 10),
+                      if (_errorDiagnostic != null)
+                        _CopyableSyncError(
+                            message: _status, diagnostic: _errorDiagnostic)
+                      else
+                        Text(_status),
+                    ],
+                    if (_progress != null &&
+                        !WebDavSyncService.isBackingUp) ...[
+                      const SizedBox(height: 10),
+                      LinearProgressIndicator(value: _progress!.fraction),
+                      const SizedBox(height: 6),
+                      Text(
+                        '${_progress!.stage} ${_progress!.completed}/${_progress!.total}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _working ? null : _backup,
+                          icon: const Icon(Icons.cloud_upload_outlined),
+                          label: const Text('立即备份'),
+                        ),
+                        OutlinedButton.icon(
+                            onPressed: _working ? null : _backupHistory,
+                            icon: const Icon(Icons.history),
+                            label: const Text('历史备份')),
+                        OutlinedButton.icon(
+                          onPressed: _working ? null : _restore,
+                          icon: const Icon(Icons.cloud_download_outlined),
+                          label: const Text('从备份恢复'),
                         ),
                       ],
                     ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Card(
-            child: ValueListenableBuilder<String>(
-              valueListenable: WebDavAutoSync.status,
-              builder: (context, status, _) => ListTile(
-                leading: const Icon(Icons.sync),
-                title: const Text('立即同步'),
-                subtitle: status.isEmpty ? null : Text(status),
-                onTap: _working ? null : _syncDiaries,
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('备份加密', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  const Text('填写密码后加密上传，留空则使用明文。'),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _syncPasswordController,
-                    enabled: !_working,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: '备份加密密码',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextButton(
-                    onPressed: _working ? null : _changeBackupPassword,
-                    child: const Text('用新密码重传备份'),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '日记备份',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      Expanded(
-                          child: _InfoRow(
-                        label: '上次备份',
-                        value: _timeLabel(_config.lastBackupAt),
-                      )),
-                      TextButton(
-                        onPressed: _working || !_config.isConfigured
-                            ? null
-                            : _inspectBackup,
-                        child: const Text('检查'),
-                      ),
-                    ],
-                  ),
-                  _InfoRow(
-                      label: '上次恢复', value: _timeLabel(_config.lastRestoreAt)),
-                  if (_status.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    Text(_status),
                   ],
-                  if (_progress != null) ...[
-                    const SizedBox(height: 10),
-                    LinearProgressIndicator(value: _progress!.fraction),
-                    const SizedBox(height: 6),
-                    Text(
-                      '${_progress!.stage} ${_progress!.completed}/${_progress!.total}',
-                      style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+              const SizedBox(height: 16),
+              _WebDavCard(
+                title: '备份加密',
+                icon: Icons.lock_outline_rounded,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('填写密码后加密上传，留空则使用明文。'),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _syncPasswordController,
+                      enabled: !_working,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: '备份加密密码',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextButton(
+                      onPressed: _working ? null : _changeBackupPassword,
+                      child: const Text('用新密码重传备份'),
                     ),
                   ],
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: _working ? null : _backup,
-                        icon: const Icon(Icons.cloud_upload_outlined),
-                        label: const Text('立即备份'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: _working ? null : _restore,
-                        icon: const Icon(Icons.cloud_download_outlined),
-                        label: const Text('从备份恢复'),
-                      ),
-                    ],
-                  ),
-                ],
+                ),
               ),
-            ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -489,8 +565,97 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   }
 }
 
+class _WebDavCard extends StatelessWidget {
+  const _WebDavCard(
+      {required this.title,
+      required this.icon,
+      required this.child,
+      this.trailing});
+
+  final String title;
+  final IconData icon;
+  final Widget child;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final shape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(20),
+      side: BorderSide(color: colors.outlineVariant.withValues(alpha: .6)),
+    );
+    final fieldBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(12),
+      borderSide: BorderSide(color: colors.outlineVariant),
+    );
+    return Card(
+      margin: EdgeInsets.zero,
+      elevation: 0,
+      color: colors.surfaceContainerLow,
+      shape: shape,
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Theme(
+          data: theme.copyWith(
+            inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+              filled: true,
+              fillColor: colors.surface,
+              enabledBorder: fieldBorder,
+              disabledBorder: fieldBorder.copyWith(
+                  borderSide: BorderSide(
+                      color: colors.outlineVariant.withValues(alpha: .5))),
+              focusedBorder: fieldBorder.copyWith(
+                  borderSide: BorderSide(color: colors.primary, width: 2)),
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+            ),
+            filledButtonTheme: FilledButtonThemeData(
+                style: FilledButton.styleFrom(
+              minimumSize: const Size(0, 44),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            )),
+            outlinedButtonTheme: OutlinedButtonThemeData(
+                style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 44),
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12)),
+            )),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: colors.primaryContainer.withValues(alpha: .55),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(icon, size: 22, color: colors.primary),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                    child: Text(title,
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w600))),
+                if (trailing != null) trailing!,
+              ]),
+              const SizedBox(height: 20),
+              child,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class WebDavRestorePage extends StatefulWidget {
-  const WebDavRestorePage({super.key});
+  const WebDavRestorePage({super.key, this.snapshotId});
+  final String? snapshotId;
 
   @override
   State<WebDavRestorePage> createState() => _WebDavRestorePageState();
@@ -520,7 +685,8 @@ class _WebDavRestorePageState extends State<WebDavRestorePage> {
       _progress = null;
     });
     try {
-      final preview = await _service.previewRestore(onProgress: _setProgress);
+      final preview = await _service.previewRestore(
+          snapshotId: widget.snapshotId, onProgress: _setProgress);
       if (!mounted) return;
       setState(() {
         _preview = preview;
@@ -548,34 +714,35 @@ class _WebDavRestorePageState extends State<WebDavRestorePage> {
 
   Future<void> _merge() => _restore(overwriteLocal: false);
 
-  Future<void> _overwriteLocal() async {
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('覆盖本地数据？'),
-        content: const Text(
-          '这会按云端备份重建本地数据，云端没有的本地日记会被彻底删除。建议只在测试还原或明确需要回滚时使用。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('覆盖本地'),
-          ),
-        ],
-      ),
-    );
-    if (accepted == true) {
-      await _restore(overwriteLocal: true);
-    }
-  }
+  Future<void> _overwriteLocal() => _restore(overwriteLocal: true);
 
   Future<void> _restore({required bool overwriteLocal}) async {
     final preview = _preview;
     if (preview == null || _working) return;
+    final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+                title: Text(overwriteLocal ? '覆盖本地日记？' : '恢复所选日记？'),
+                content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(overwriteLocal
+                          ? '所选备份将替换本地内容，本地独有日记会被删除。'
+                          : '将从备份恢复所选日记。'),
+                      const SizedBox(height: 16),
+                      const Text('自动同步将关闭，需要手动重新开启。',
+                          style: TextStyle(color: Colors.grey)),
+                    ]),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('取消')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('恢复'))
+                ]));
+    if (confirmed != true || !mounted) return;
     setState(() {
       _working = true;
       _progress = null;
@@ -925,7 +1092,7 @@ class _RestoreError extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text('读取失败：$message', textAlign: TextAlign.center),
+            _CopyableSyncError(message: '读取失败：$message'),
             const SizedBox(height: 14),
             FilledButton(onPressed: onRetry, child: const Text('重试')),
           ],
@@ -1280,13 +1447,148 @@ class _InfoRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
+      padding: const EdgeInsets.symmetric(vertical: 6),
       child: Row(
         children: [
-          SizedBox(width: 82, child: Text(label)),
+          SizedBox(
+              width: 128,
+              child: Text(label,
+                  style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant))),
           Expanded(child: Text(value)),
         ],
       ),
     );
+  }
+}
+
+class _CopyableSyncError extends StatelessWidget {
+  const _CopyableSyncError({required this.message, this.diagnostic});
+
+  final String message;
+  final String? diagnostic;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Expanded(child: SelectableText(message)),
+        IconButton(
+          tooltip: '复制错误',
+          icon: const Icon(Icons.copy_all_outlined),
+          onPressed: () async {
+            try {
+              await Clipboard.setData(
+                  ClipboardData(text: diagnostic ?? message));
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('错误信息已复制')),
+              );
+            } on Object {
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('复制失败，请选择错误文字复制')),
+              );
+            }
+          },
+        ),
+      ],
+    );
+  }
+}
+
+class WebDavInspectionDialog extends StatelessWidget {
+  const WebDavInspectionDialog({super.key, required this.request});
+  final Future<List<WebDavInspectionSection>> request;
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('云端数据'),
+        content: SizedBox(
+            width: 420,
+            height: MediaQuery.sizeOf(context).height * 0.55,
+            child: FutureBuilder<List<WebDavInspectionSection>>(
+              future: request,
+              builder: (context, snapshot) {
+                if (snapshot.hasError)
+                  return _CopyableSyncError(message: '${snapshot.error}');
+                final sections = snapshot.data;
+                if (sections == null)
+                  return const Center(child: CircularProgressIndicator());
+                return ListView.separated(
+                    padding: EdgeInsets.zero,
+                    itemCount: sections.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 24),
+                    itemBuilder: (context, index) =>
+                        _InspectionSection(section: sections[index]));
+              },
+            )),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context), child: const Text('关闭'))
+        ],
+      );
+}
+
+class _InspectionSection extends StatelessWidget {
+  const _InspectionSection({required this.section});
+  final WebDavInspectionSection section;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.textTheme.bodySmall
+        ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
+    final date = section.updatedAt;
+    final timestamp = date == null
+        ? null
+        : '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')} '
+            '${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}';
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Icon(
+            section.title == '云同步'
+                ? Icons.cloud_done_outlined
+                : Icons.inventory_2_outlined,
+            size: 20,
+            color: theme.colorScheme.primary),
+        const SizedBox(width: 8),
+        Expanded(child: Text(section.title, style: theme.textTheme.titleSmall)),
+        if (section.caption != null) Text(section.caption!, style: muted),
+      ]),
+      if (timestamp != null)
+        Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(timestamp, style: muted)),
+      const SizedBox(height: 10),
+      if (section.items.isNotEmpty)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+          decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(12)),
+          child: Column(children: [
+            for (final item in section.items)
+              Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 9),
+                  child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                            child: Text(item.$1,
+                                style: theme.textTheme.bodyMedium)),
+                        const SizedBox(width: 12),
+                        Text(item.$2,
+                            style: theme.textTheme.bodyMedium
+                                ?.copyWith(fontWeight: FontWeight.w600)),
+                      ])),
+          ]),
+        ),
+      if (section.emptyMessage != null)
+        Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(section.emptyMessage!, style: muted)),
+    ]);
   }
 }

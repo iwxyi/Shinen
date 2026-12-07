@@ -28,7 +28,7 @@ WebDavDiaryMerge<T> planWebDavDiaryMerge<T extends Object>({
     final remoteEntry = remote[id];
     final localRevision = localEntry == null ? null : revision(localEntry);
     final remoteRevision = remoteEntry == null ? null : revision(remoteEntry);
-    final commonRevision = baseline[id];
+    final commonRevision = baseline[id] == '' ? null : baseline[id];
     final T? selected;
     if (localRevision == remoteRevision || remoteRevision == commonRevision) {
       selected = localEntry;

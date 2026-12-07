@@ -1,7 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:trace_stone/data/repositories/sync_preferences.dart';
+import 'package:shared_preferences/shared_preferences.dart' as raw_preferences;
 
 import '../models/ai_embedding.dart';
 import '../models/diary_entry.dart';
@@ -55,7 +56,7 @@ class DiaryRepository {
 
   static Future<DiaryStorage> _openMigratedStorage() async {
     final storage = _testStorage ?? await openDiaryStorage();
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await raw_preferences.SharedPreferences.getInstance();
     await migrateDiaryPreferences(prefs, storage);
     await removeLegacyDiaryCopies(prefs, storage);
     return storage;

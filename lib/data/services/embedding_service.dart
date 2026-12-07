@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/ai_embedding.dart';
 import 'ai_backend_preference.dart';
+import 'official_ai_service.dart';
+import '../repositories/app_auth_repository.dart';
 import 'ai_client_service.dart';
 
 class EmbeddingService {
@@ -28,10 +30,35 @@ class EmbeddingService {
 
   Future<EmbeddingModelSignature> currentTargetSignature() async {
     final prefs = await SharedPreferences.getInstance();
+    final official = await _officialModel(prefs);
+    if (official != null) {
+      return EmbeddingModelSignature(
+          modelId: official.id, modelVersion: _officialVersion(official));
+    }
     final config = await _loadRemoteConfig(prefs);
     if (config == null) return localSignature;
     return EmbeddingModelSignature(
         modelId: config.model, modelVersion: 'remote');
+  }
+
+  String _officialVersion(OfficialAiModel model) =>
+      'official:${model.platformId}:${model.providerCode}';
+
+  Future<OfficialAiModel?> _officialModel(SharedPreferences prefs) async {
+    if (AiBackendPreference.read(prefs) != AiBackendPreference.official) {
+      return null;
+    }
+    if (await const AppAuthRepository().loadSession(allowExpired: true) ==
+        null) {
+      return null;
+    }
+    const service = OfficialAiService();
+    final models = await service.loadModels(type: 'embedding');
+    final selected = await service.resolveModel(models, type: 'embedding');
+    if (selected == null) {
+      throw const AiClientException('请在账号页面选择可用的向量模型');
+    }
+    return selected;
   }
 
   Future<({String baseUrl, String apiKey, String model})?> _loadRemoteConfig(
@@ -78,6 +105,23 @@ class EmbeddingService {
 
   Future<AiEmbeddingResult> embedForAi(String text) async {
     final prefs = await SharedPreferences.getInstance();
+    final official = await _officialModel(prefs);
+    if (official != null) {
+      final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+      try {
+        final vector =
+            await const OfficialAiService().embeddings(official, normalized);
+        _normalize(vector);
+        return AiEmbeddingResult(
+            modelId: official.id,
+            modelVersion: _officialVersion(official),
+            dimensions: vector.length,
+            vector: vector,
+            textHash: _hash(normalized).toRadixString(16));
+      } on Object catch (error) {
+        throw AiClientException('官方向量生成失败：$error');
+      }
+    }
     final config = await _loadRemoteConfig(prefs);
     if (config == null) return embed(text);
     try {

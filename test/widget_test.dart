@@ -45,6 +45,7 @@ import 'package:trace_stone/data/services/app_lock_authenticator.dart';
 import 'package:trace_stone/data/services/ai_context_builder.dart';
 import 'package:trace_stone/data/services/ai_feedback_service.dart';
 import 'package:trace_stone/data/services/app_startup_service.dart';
+import 'package:trace_stone/data/services/webdav_auto_sync.dart';
 import 'package:trace_stone/data/services/companion_answer_service.dart';
 import 'package:trace_stone/data/services/embedding_service.dart';
 import 'package:trace_stone/data/services/entry_summary_service.dart';
@@ -68,6 +69,19 @@ import 'package:trace_stone/features/search/presentation/search_page.dart';
 import 'package:trace_stone/features/shaping_stone/presentation/shaping_stone_page.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    // Secure storage has no native plugin in widget tests. Complete reads
+    // immediately so fixture creation can await embeddings before pumping.
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+      (call) async {
+        if (call.method == 'read') return null;
+        throw MissingPluginException();
+      },
+    );
+  });
   testWidgets('publishes errors reported during build after the frame',
       (tester) async {
     AppErrorReporter.clear();
@@ -109,6 +123,42 @@ void main() {
     expect(report?.diagnosticText, contains('test stack trace'));
 
     AppErrorReporter.clear();
+  });
+
+  testWidgets(
+      'profile cloud sync entry follows enabled state and live progress',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    WebDavAutoSync.enabled.value = false;
+    WebDavAutoSync.status.value = '';
+    addTearDown(() {
+      WebDavAutoSync.cancel();
+      WebDavAutoSync.enabled.value = false;
+      WebDavAutoSync.status.value = '';
+    });
+    await tester.pumpWidget(const TraceStoneApp());
+    await tester.tap(find.text('我'));
+    await _settle(tester);
+    expect(find.text('WebDAV 云同步'), findsNothing);
+    WebDavAutoSync.enabled.value = true;
+    WebDavAutoSync.status.value = '等待同步';
+    await tester.pump();
+    await tester.scrollUntilVisible(find.text('WebDAV 云同步'), 200,
+        scrollable: find.byType(Scrollable).first);
+    expect(find.text('等待同步'), findsOneWidget);
+    WebDavAutoSync.status.value = '正在同步 3/20 篇';
+    await tester.pump();
+    expect(find.text('正在同步 3/20 篇'), findsOneWidget);
+    WebDavAutoSync.status.value = '同步完成';
+    await tester.pump();
+    expect(find.text('同步完成'), findsOneWidget);
+    WebDavAutoSync.status.value = '同步失败：network details';
+    await tester.pump();
+    expect(find.text('同步失败，点击查看详情'), findsOneWidget);
+    expect(find.textContaining('network details'), findsNothing);
+    WebDavAutoSync.enabled.value = false;
+    await tester.pump();
+    expect(find.text('WebDAV 云同步'), findsNothing);
   });
 
   testWidgets('shows simplified main tabs', (tester) async {
@@ -1205,6 +1255,8 @@ void main() {
 
     expect(find.text('账号'), findsOneWidget);
     expect(find.text('账号信息'), findsOneWidget);
+    expect(find.text('文字模型'), findsOneWidget);
+    expect(find.text('向量模型'), findsOneWidget);
     expect(find.text('138****8000'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('设置密码'),

@@ -24,15 +24,8 @@ class _AccountPageState extends State<AccountPage> {
   final _authRepository = const AppAuthRepository();
   Future<AppAccountSnapshot>? _loadingFuture;
   Future<num>? _pointsFuture;
-  Future<
-      (
-        List<OfficialAiModel>,
-        ({
-          OfficialAiModel? model,
-          bool followsDefault,
-          bool selectionUnavailable
-        })
-      )>? _modelsFuture;
+  Future<Map<String, OfficialAiSelection>>? _selectionsFuture;
+  String? _loadingCatalog;
   final _officialAi = const OfficialAiService();
   bool _savingModel = false;
   String? _pointsToken;
@@ -100,31 +93,77 @@ class _AccountPageState extends State<AccountPage> {
       if (_snapshot.session != null) {
         _pointsToken = _snapshot.session!.token;
         _pointsFuture = _service.loadAiPoints(_snapshot.session!);
-        _modelsFuture = _loadModels(refresh: true);
+        _selectionsFuture = _officialAi.loadAccountSelections(refresh: true);
       }
     });
     _refreshNow();
     await _loadingFuture;
   }
 
-  Future<
-      (
-        List<OfficialAiModel>,
-        ({
-          OfficialAiModel? model,
-          bool followsDefault,
-          bool selectionUnavailable
-        })
-      )> _loadModels({bool refresh = false}) async {
-    final models = await _officialAi.loadModels(refresh: refresh);
-    return (
-      models,
-      await _officialAi.resolveSelection(models, refresh: refresh)
+  Future<void> _openModelPicker(String type) async {
+    if (_loadingCatalog != null || _savingModel) return;
+    setState(() => _loadingCatalog = type);
+    try {
+      final selection = (await _selectionsFuture)?[type];
+      final models = await _officialAi.loadModels(type: type, refresh: true);
+      if (!mounted) return;
+      await _chooseModel(
+          models, selection?.model, selection?.followsDefault ?? true,
+          type: type);
+    } on Object catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('读取模型失败：$error')));
+      }
+    } finally {
+      if (mounted) setState(() => _loadingCatalog = null);
+    }
+  }
+
+  Widget _modelTile(String type, String title) {
+    return FutureBuilder<Map<String, OfficialAiSelection>>(
+      future: _selectionsFuture,
+      builder: (context, snapshot) {
+        final selection = snapshot.data?[type];
+        final label = selection?.model?.label;
+        final loading = snapshot.connectionState != ConnectionState.done;
+        final catalogLoading = _loadingCatalog == type;
+        return ListTile(
+          leading: Icon(type == 'embedding'
+              ? Icons.hub_outlined
+              : Icons.smart_toy_outlined),
+          title: Text(title),
+          subtitle: Text(loading
+              ? '正在读取模型偏好'
+              : snapshot.hasError
+                  ? '无法读取模型偏好，点击重试'
+                  : label == null
+                      ? '未设置默认模型，点击选择'
+                      : selection!.followsDefault
+                          ? '后台默认 · $label'
+                          : label),
+          trailing: catalogLoading
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.chevron_right),
+          onTap: loading || _savingModel || _loadingCatalog != null
+              ? null
+              : snapshot.hasError
+                  ? () => setState(() {
+                        _selectionsFuture =
+                            _officialAi.loadAccountSelections(refresh: true);
+                      })
+                  : () => _openModelPicker(type),
+        );
+      },
     );
   }
 
   Future<void> _chooseModel(List<OfficialAiModel> models,
-      OfficialAiModel? current, bool followsDefault) async {
+      OfficialAiModel? current, bool followsDefault,
+      {String type = 'chat'}) async {
     var query = '';
     final collapsed = <String>{};
     var positioned = false;
@@ -154,7 +193,7 @@ class _AccountPageState extends State<AccountPage> {
               child: Column(
                 children: [
                   ListTile(
-                    title: const Text('使用的模型'),
+                    title: Text(type == 'embedding' ? '向量模型' : '文字模型'),
                     trailing: IconButton(
                       tooltip: '关闭',
                       onPressed: () => Navigator.pop(context),
@@ -252,9 +291,10 @@ class _AccountPageState extends State<AccountPage> {
     if (selection == null || !mounted) return;
     setState(() => _savingModel = true);
     try {
-      await _officialAi.saveModel(selection.$1);
+      await _officialAi.saveModel(selection.$1, type: type);
       if (!mounted) return;
-      setState(() => _modelsFuture = _loadModels());
+      setState(() =>
+          _selectionsFuture = _officialAi.loadAccountSelections(refresh: true));
     } on Object catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -369,7 +409,7 @@ class _AccountPageState extends State<AccountPage> {
     if (session != null && _pointsToken != session.token) {
       _pointsToken = session.token;
       _pointsFuture = _service.loadAiPoints(session);
-      _modelsFuture = _loadModels();
+      _selectionsFuture = _officialAi.loadAccountSelections(refresh: true);
     }
     return Scaffold(
       appBar: AppBar(title: const Text('账号')),
@@ -419,58 +459,9 @@ class _AccountPageState extends State<AccountPage> {
                       ),
                     ),
                     const Divider(height: 1),
-                    FutureBuilder<
-                        (
-                          List<OfficialAiModel>,
-                          ({
-                            OfficialAiModel? model,
-                            bool followsDefault,
-                            bool selectionUnavailable
-                          })
-                        )>(
-                      key: ValueKey(session.token),
-                      future: _modelsFuture,
-                      builder: (context, snapshot) {
-                        final data = snapshot.data;
-                        final selection = data?.$2;
-                        final label = selection?.model?.label;
-                        final status = selection?.selectionUnavailable == true
-                            ? (label == null
-                                ? '原模型已不可用，请重新选择'
-                                : '原模型已不可用，使用默认模型 $label')
-                            : label != null
-                                ? (selection!.followsDefault
-                                    ? '后台默认 · $label'
-                                    : label)
-                                : data?.$1.isEmpty == true
-                                    ? '暂无可用的官方 AI 模型'
-                                    : '暂无可用的默认模型，请选择';
-                        final loading =
-                            snapshot.connectionState != ConnectionState.done;
-                        return ListTile(
-                          leading: const Icon(Icons.smart_toy_outlined),
-                          title: const Text('使用的模型'),
-                          subtitle: Text(loading
-                              ? '正在读取官方 AI 模型'
-                              : snapshot.hasError
-                                  ? '无法读取模型，点击重试'
-                                  : status),
-                          trailing: const Icon(Icons.chevron_right),
-                          onTap: loading || _savingModel
-                              ? null
-                              : snapshot.hasError
-                                  ? () => setState(() => _modelsFuture =
-                                      _loadModels(refresh: true))
-                                  : data != null && data.$1.isNotEmpty
-                                      ? () => _chooseModel(
-                                          data.$1,
-                                          data.$2.model,
-                                          data.$2.followsDefault &&
-                                              !data.$2.selectionUnavailable)
-                                      : null,
-                        );
-                      },
-                    ),
+                    _modelTile('chat', '文字模型'),
+                    const Divider(height: 1),
+                    _modelTile('embedding', '向量模型'),
                   ],
                 ),
               ),

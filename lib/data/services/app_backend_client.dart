@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/app_auth_session.dart';
+import 'app_auth_service.dart';
 import '../repositories/app_auth_repository.dart';
 
 class AppBackendClient {
@@ -75,16 +76,35 @@ class AppBackendClient {
       final uri = Uri.parse('$baseUrl$path').replace(
         queryParameters: _queryParameters(query),
       );
-      final session = authenticated ? await _repository.requireSession() : null;
+      final auth = AppAuthService(repository: _repository, client: client);
+      var session = authenticated ? await auth.restoreSession() : null;
+      if (authenticated && session == null) {
+        throw const AppBackendException('登录暂不可用，请重试或重新登录');
+      }
       final headers = {...extraHeaders, ..._headers(session)};
-      final response = await _send(
+      var response = await _send(
         client,
         method,
         uri,
         headers: headers,
         body: body,
       ).timeout(timeout);
-      final decoded = _decodeResponse(response.body);
+      if (response.statusCode == 401 &&
+          session != null &&
+          session.refreshToken.isNotEmpty) {
+        final current = await _repository.loadSession(allowExpired: true);
+        final refreshed = current?.token != session.token
+            ? (current?.isValid == true ? current : null)
+            : await auth.restoreSession(forceRefresh: true);
+        if (refreshed != null && refreshed.isValid) {
+          session = refreshed;
+          response = await _send(client, method, uri,
+                  headers: {...extraHeaders, ..._headers(session)}, body: body)
+              .timeout(timeout);
+        } else {
+          throw const AppBackendException('登录续期失败，请重试或重新登录');
+        }
+      }
       if (response.statusCode == 401 && session != null) {
         if (session.refreshToken.isEmpty) {
           final current = await _repository.loadSession();
@@ -92,6 +112,7 @@ class AppBackendClient {
         }
         throw const AppBackendException('登录已过期，请重新登录');
       }
+      final decoded = _decodeResponse(response.body);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw AppBackendException(
             _responseMessage(decoded, response.statusCode));

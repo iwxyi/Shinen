@@ -7,8 +7,9 @@ String _diaryDigest(DiaryEntry? entry) => entry == null
 extension _IncrementalSynchronization on WebDavSyncService {
   Future<List<WebDavDiaryConflict<DiaryEntry>>> _synchronizeIncrementally(
     Map<String, WebDavConflictChoice> choices,
-    Map<String, String> reviewed,
-  ) async {
+    Map<String, String> reviewed, {
+    bool downloadOnly = false,
+  }) async {
     final config = await _configRepository.loadConfig();
     _requireConfigured(config);
     final client = _backupClient(config);
@@ -27,14 +28,16 @@ extension _IncrementalSynchronization on WebDavSyncService {
         ])))
         .toString();
     final prefix = 'webdav.incremental.$scope.';
-    final cursor = await store.read('${prefix}cursor');
+    final savedCursor = await store.read('${prefix}cursor');
+    final cursor = downloadOnly ? null : savedCursor;
     final syncRoot = '${config.normalizedRoot}/sync';
     final headPath = '$syncRoot/head.json';
-    await client.mkdirAll('$syncRoot/commits');
     final headVersion = await conditional.readVersion(headPath);
     if (headVersion != null && headVersion.etag == null) {
       throw const WebDavSyncException('服务器未返回 ETag，无法安全同步');
     }
+    if (downloadOnly && headVersion == null)
+      throw const WebDavSyncException('云端暂无同步数据');
     String? head;
     if (headVersion != null) {
       final document =
@@ -89,7 +92,7 @@ extension _IncrementalSynchronization on WebDavSyncService {
       next = commit['parent'] as String?;
     }
     // Import existing snapshot archives once when establishing the log.
-    if (head == null && cursor == null) {
+    if (!downloadOnly && head == null && cursor == null) {
       final legacyManifest =
           await conditional.readVersion(_manifestPath(config));
       if (legacyManifest != null) {
@@ -113,7 +116,7 @@ extension _IncrementalSynchronization on WebDavSyncService {
     }
     if (cursor == null)
       ids.addAll((await _diaryRepository.listEntryDates()).keys);
-    final expected = <String, String?>{'${prefix}cursor': cursor};
+    final expected = <String, String?>{'${prefix}cursor': savedCursor};
     final local = <String, DiaryEntry>{};
     final remote = <String, DiaryEntry>{};
     final remoteRecords = <String, Map<String, dynamic>>{};
@@ -149,15 +152,19 @@ extension _IncrementalSynchronization on WebDavSyncService {
         local: local,
         remote: remote,
         revision: _diaryDigest);
-    if (plan.conflicts.any((conflict) =>
-        !choices.containsKey(conflict.id) ||
-        reviewed[conflict.id] !=
-            WebDavSyncService.conflictRevision(conflict))) {
+    if (!downloadOnly &&
+        plan.conflicts.any((conflict) =>
+            !choices.containsKey(conflict.id) ||
+            reviewed[conflict.id] !=
+                WebDavSyncService.conflictRevision(conflict))) {
       return plan.conflicts;
     }
-    final merged = Map<String, DiaryEntry>.of(plan.entries);
+    final merged =
+        Map<String, DiaryEntry>.of(downloadOnly ? remote : plan.entries);
     final copies = <String, String>{};
-    for (final conflict in plan.conflicts) {
+    for (final conflict in downloadOnly
+        ? <WebDavDiaryConflict<DiaryEntry>>[]
+        : plan.conflicts) {
       final choice = choices[conflict.id]!;
       final chosen = choice == WebDavConflictChoice.remote
           ? conflict.remote
@@ -186,6 +193,8 @@ extension _IncrementalSynchronization on WebDavSyncService {
     }
     final commitId = const Uuid().v4();
     final mediaRoot = '$syncRoot/media/$commitId';
+    WebDavSyncService.synchronizationStatus.value = '正在同步 0/${ids.length} 篇';
+    var processedEntries = 0;
     final uploads = <String, Map<String, dynamic>>{};
     final downloads = <String, Uint8List>{};
     for (final id in ids) {
@@ -217,8 +226,9 @@ extension _IncrementalSynchronization on WebDavSyncService {
             bytes = await _mediaRepository.readAttachment(attachment);
           }
           if (bytes == null) throw const WebDavSyncException('日记缺少附件');
-          if (_diaryDigest(entry) != _diaryDigest(remoteEntry) ||
-              head == null) {
+          if (!downloadOnly &&
+              (_diaryDigest(entry) != _diaryDigest(remoteEntry) ||
+                  head == null)) {
             final path = _remoteMediaPath(
                 config.copyWith(remoteRoot: mediaRoot),
                 attachment.relativePath);
@@ -230,12 +240,18 @@ extension _IncrementalSynchronization on WebDavSyncService {
           }
         }
       }
-      if (_diaryDigest(entry) != _diaryDigest(remoteEntry) || head == null) {
+      if (!downloadOnly &&
+          (_diaryDigest(entry) != _diaryDigest(remoteEntry) || head == null)) {
         uploads[id] = {'entry': entry?.toJson(), 'mediaRoot': mediaRoot};
       }
+      processedEntries++;
+      WebDavSyncService.synchronizationStatus.value =
+          '正在同步 $processedEntries/${ids.length} 篇';
     }
+    WebDavSyncService.synchronizationStatus.value = '正在确认同步结果';
     String? committedHead = head;
     if (uploads.isNotEmpty) {
+      await client.mkdirAll('$syncRoot/commits');
       final commitPath = '$syncRoot/commits/$commitId.json';
       final body =
           _jsonBytes({'version': 1, 'parent': head, 'changes': uploads});
@@ -262,6 +278,9 @@ extension _IncrementalSynchronization on WebDavSyncService {
     final changes = <String, String?>{
       '${prefix}cursor': committedHead,
       for (final publication in publications) publication: null,
+      if (downloadOnly)
+        for (final key in await store.keysWithPrefix('${prefix}publication.'))
+          key: null,
     };
     for (final id in ids) {
       final entry = merged[id];

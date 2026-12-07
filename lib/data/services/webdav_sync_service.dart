@@ -1,8 +1,10 @@
 import 'diary_background.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter/foundation.dart' show ValueNotifier;
+import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:crypto/crypto.dart';
 
@@ -14,6 +16,7 @@ import '../repositories/diary_media_repository.dart';
 import '../repositories/diary_media_store.dart';
 import '../repositories/diary_repository.dart';
 import '../repositories/diary_change_bus.dart';
+import '../repositories/diary_storage_backend.dart';
 import '../repositories/entry_summary_repository.dart';
 import '../repositories/insight_repository.dart';
 import '../repositories/webdav_config_repository.dart';
@@ -22,23 +25,57 @@ import 'webdav_client_factory.dart';
 import 'webdav_client_port.dart';
 import 'webdav_encrypted_client.dart';
 import 'webdav_diary_merge.dart';
+import 'webdav_auto_sync.dart';
 
 part 'webdav_incremental_sync.dart';
+part 'webdav_auxiliary_sync.dart';
 
 class WebDavSyncService {
+  static final synchronizationStatus = ValueNotifier<String>('');
+  static bool _restoringBackup = false;
   static bool _syncing = false;
-  static bool get isSyncing => _syncing;
+  static Completer<void>? _syncFinished;
+  static bool _backingUp = false;
+  static bool get isBackingUp => _backingUp;
+  static final backupStatus = ValueNotifier<String>('');
+  static final backupProgress = ValueNotifier<WebDavSyncProgress?>(null);
+  static String? backupDiagnostic;
+  static bool get isSyncing => _syncing || _backingUp;
 
   Future<List<WebDavDiaryConflict<DiaryEntry>>> synchronize({
     Map<String, WebDavConflictChoice> choices = const {},
     Map<String, String> reviewed = const {},
+    bool downloadOnly = false,
+    bool automatic = false,
   }) async {
-    if (_syncing) throw const WebDavSyncException('同步正在进行');
+    if (isSyncing || _restoringBackup)
+      throw const WebDavSyncException('同步或恢复正在进行');
     _syncing = true;
+    final finished = Completer<void>();
+    _syncFinished = finished;
+    synchronizationStatus.value = '正在检查云端更新';
     try {
-      return await _synchronizeIncrementally(choices, reviewed);
+      final conflicts = await _synchronizeIncrementally(choices, reviewed,
+          downloadOnly: downloadOnly);
+      if (conflicts.isEmpty && !_backingUp) {
+        var more = await _syncAuxiliary(downloadOnly: downloadOnly);
+        while (more && !automatic && !_backingUp) {
+          await Future<void>.delayed(Duration.zero);
+          more = await _syncAuxiliary(downloadOnly: false);
+        }
+      }
+      synchronizationStatus.value =
+          conflicts.isEmpty ? '同步完成' : '有 ${conflicts.length} 篇日记冲突，点击处理';
+      return conflicts;
+    } on Object catch (error) {
+      synchronizationStatus.value = '同步失败：$error';
+      rethrow;
     } finally {
       _syncing = false;
+      _syncFinished = null;
+      finished.complete();
+      if (_backingUp && WebDavAutoSync.enabled.value)
+        synchronizationStatus.value = '等待手动备份完成';
     }
   }
 
@@ -80,13 +117,14 @@ class WebDavSyncService {
       final entryPath =
           path is String ? _manifestEntryPath(snapshotConfig, path) : null;
       if (entryPath == null) throw const WebDavSyncException('云端日记路径无效');
-      final bytes = await source.read(entryPath);
-      final entry = await _decodeEntry(bytes);
-      if (entry == null) throw const WebDavSyncException('云端日记文件无效');
-      paths.add(entryPath);
       item['path'] = entryPath.substring(oldRoot.length + 1);
-      for (final attachment in entry.attachments) {
-        paths.add(_remoteMediaPath(snapshotConfig, attachment.relativePath));
+      if (!paths.add(entryPath)) continue;
+      final entries = await _decodeBackupEntries(await source.read(entryPath));
+      if (entries == null) throw const WebDavSyncException('云端日记文件无效');
+      for (final entry in entries) {
+        for (final attachment in entry.attachments) {
+          paths.add(_remoteMediaPath(snapshotConfig, attachment.relativePath));
+        }
       }
     }
     if ((manifest['dataItemCount'] as num? ?? 0) > 0) {
@@ -179,8 +217,37 @@ class WebDavSyncService {
 
   Future<WebDavBackupResult> backupAll({
     WebDavProgressCallback? onProgress,
-  }) =>
-      _backupAll(onProgress: onProgress);
+  }) async {
+    if (_backingUp || _restoringBackup)
+      throw const WebDavSyncException('备份或恢复正在进行');
+    _backingUp = true;
+    backupProgress.value = null;
+    backupDiagnostic = null;
+    final activeSync = _syncFinished?.future;
+    backupStatus.value = activeSync == null ? '正在准备手动备份' : '等待当前同步完成';
+    WebDavAutoSync.pauseForBackup();
+    try {
+      await activeSync;
+      backupStatus.value = '正在准备手动备份';
+      final result = await _backupAll(onProgress: (progress) {
+        backupProgress.value = progress;
+        backupStatus.value =
+            '${progress.stage} ${progress.completed}/${progress.total}';
+        onProgress?.call(progress);
+      });
+      backupStatus.value = '手动备份完成';
+      return result;
+    } on Object catch (error, stack) {
+      backupDiagnostic =
+          'Shinen WebDAV error\ntime=${DateTime.now().toIso8601String()}\noperation=备份\nerror=$error\nstackTrace=\n$stack';
+      backupStatus.value = '手动备份失败：$error';
+      rethrow;
+    } finally {
+      _backingUp = false;
+      backupProgress.value = null;
+      WebDavAutoSync.resumeAfterBackup();
+    }
+  }
 
   Future<WebDavBackupResult> _backupAll({
     WebDavProgressCallback? onProgress,
@@ -241,19 +308,47 @@ class WebDavSyncService {
     );
     final total = ordered.length + mediaTotal + (dataSnapshot.isEmpty ? 0 : 1);
     var completed = 0;
-    for (final entry in ordered) {
+    final entryPaths = <String, String>{};
+    final pending = <DiaryEntry>[];
+    var pendingBytes = 0, batchIndex = 0;
+    Future<void> flushEntries() async {
+      if (pending.isEmpty) return;
+      final relative = pending.length == 1
+          ? 'entries/${pending.single.id}.json'
+          : 'entries/batches/${batchIndex++}.json';
+      final payload = pending.length == 1
+          ? _entryPayload(pending.single)
+          : {
+              'schemaVersion': 2,
+              'entries': pending.map((entry) => entry.toJson()).toList(),
+            };
+      if (pending.length > 1)
+        await client.mkdirAll('${_entriesPath(config)}/batches');
       await writeVerified(
-        _entryPath(config, entry.id),
-        _jsonBytes(_entryPayload(entry)),
-      );
-      completed++;
-      onProgress?.call(
-        WebDavSyncProgress(
-          stage: '备份日记',
-          completed: completed,
-          total: total,
-        ),
-      );
+          '${config.normalizedRoot}/$relative', _jsonBytes(payload));
+      for (final entry in pending) entryPaths[entry.id] = relative;
+      completed += pending.length;
+      onProgress?.call(WebDavSyncProgress(
+          stage: '备份日记', completed: completed, total: total));
+      pending.clear();
+      pendingBytes = 0;
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    // Bound both count and UTF-8 size. An oversized diary remains a single file.
+    for (final entry in ordered) {
+      final size = _jsonBytes(_entryPayload(entry)).length;
+      if (pending.isNotEmpty &&
+          (pending.length >= 100 || pendingBytes + size > 512 * 1024)) {
+        await flushEntries();
+      }
+      pending.add(entry);
+      pendingBytes += size;
+      if (pending.length >= 100 || pendingBytes >= 512 * 1024)
+        await flushEntries();
+    }
+    await flushEntries();
+    for (final entry in ordered) {
       for (final attachment in entry.attachments) {
         final bytes = mediaOverride[attachment.relativePath] ??
             await _mediaRepository.readAttachment(attachment);
@@ -291,12 +386,14 @@ class WebDavSyncService {
         ),
       );
     }
+    onProgress?.call(
+        WebDavSyncProgress(stage: '校验备份', completed: completed, total: total));
     final now = DateTime.now();
     await writeVerified(
       _manifestPath(config),
       _jsonBytes({
         'app': 'Shinen',
-        'schemaVersion': 1,
+        'schemaVersion': 3,
         'generatedAt': now.toIso8601String(),
         'entryCount': ordered.length,
         'mediaCount': mediaTotal,
@@ -306,7 +403,7 @@ class WebDavSyncService {
                   'id': entry.id,
                   'date': DiaryEntry.dateKey(entry.date),
                   'updatedAt': entry.updatedAt.toIso8601String(),
-                  'path': 'entries/${entry.id}.json',
+                  'path': entryPaths[entry.id],
                   'attachments': entry.attachments
                       .map((attachment) => {
                             'id': attachment.id,
@@ -348,6 +445,38 @@ class WebDavSyncService {
     );
   }
 
+  WebDavConfig _snapshotConfig(WebDavConfig root, String id) {
+    if (!RegExp(r'^[0-9a-f-]{36}$').hasMatch(id))
+      throw const WebDavSyncException('备份位置无效');
+    return root.copyWith(remoteRoot: '${root.normalizedRoot}/snapshots/$id');
+  }
+
+  Future<List<({String id, DateTime? date, int count})>>
+      listBackupHistory() async {
+    final root = await _configRepository.loadConfig();
+    _requireConfigured(root);
+    final client = _backupClient(root);
+    final items = <({String id, DateTime? date, int count})>[];
+    final directories =
+        await client.readDir('${root.normalizedRoot}/snapshots');
+    for (final directory in directories.where((item) => item.isDir)) {
+      final id = directory.name.replaceAll('/', '');
+      if (!RegExp(r'^[0-9a-f-]{36}$').hasMatch(id)) continue;
+      final config = _snapshotConfig(root, id);
+      final data = await decodeJsonInBackground(
+          utf8.decode(await client.read(_manifestPath(config))));
+      if (data is Map)
+        items.add((
+          id: id,
+          date: DateTime.tryParse('${data['generatedAt']}'),
+          count: data['entryCount'] as int? ?? 0
+        ));
+    }
+    items.sort((a, b) =>
+        (b.date ?? DateTime(1970)).compareTo(a.date ?? DateTime(1970)));
+    return items;
+  }
+
   Future<WebDavRestoreResult> restoreNewer({
     WebDavProgressCallback? onProgress,
   }) async {
@@ -356,13 +485,16 @@ class WebDavSyncService {
   }
 
   Future<WebDavRestorePreview> previewRestore({
+    String? snapshotId,
     WebDavProgressCallback? onProgress,
   }) async {
     final root = await _configRepository.loadConfig();
     _requireConfigured(root);
     final client = _backupClient(root);
     client.setTimeouts(const Duration(seconds: 30));
-    final config = await _resolveSnapshot(client, root);
+    final config = snapshotId == null
+        ? await _resolveSnapshot(client, root)
+        : _snapshotConfig(root, snapshotId);
     final entryFiles = await _entryFilesForRestore(client, config);
     final localEntries = await _diaryRepository.listEntries();
     final localById = {for (final entry in localEntries) entry.id: entry};
@@ -373,12 +505,12 @@ class WebDavSyncService {
     final remoteIds = <String>{};
     var scanned = 0;
     for (final file in entryFiles) {
-      final bytes = await client.read(file.path);
-      scanned++;
-      final entry = await _decodeEntry(bytes);
-      if (entry == null) {
+      final decoded = await _decodeBackupEntries(await client.read(file.path));
+      if (decoded == null) {
         invalidFiles.add(file.name);
-      } else {
+      }
+      for (final entry in decoded ?? <DiaryEntry>[]) {
+        scanned++;
         remoteIds.add(entry.id);
         final local = localById[entry.id];
         if (local == null) {
@@ -395,7 +527,7 @@ class WebDavSyncService {
       onProgress?.call(
         WebDavSyncProgress(
           stage: '读取备份',
-          completed: scanned,
+          completed: entryFiles.indexOf(file) + 1,
           total: entryFiles.length,
         ),
       );
@@ -410,7 +542,7 @@ class WebDavSyncService {
     );
     final dataItemCount = await _previewRecoverablePreferences(client, config);
     return WebDavRestorePreview(
-      scannedCount: entryFiles.length,
+      scannedCount: scanned,
       importEntries: importEntries,
       updateEntries: updateEntries,
       skippedEntries: skippedEntries,
@@ -435,36 +567,48 @@ class WebDavSyncService {
     _requireConfigured(root);
     final client = _backupClient(root);
     client.setTimeouts(const Duration(seconds: 30));
-    final config = await _resolveSnapshot(client, root);
+    final snapshotPrefix = '${root.normalizedRoot}/snapshots/';
+    final config = preview.config.normalizedRoot.startsWith(snapshotPrefix)
+        ? _snapshotConfig(root,
+            preview.config.normalizedRoot.substring(snapshotPrefix.length))
+        : await _resolveSnapshot(client, root);
     if (config.normalizedRoot != preview.config.normalizedRoot ||
         config.url != preview.config.url ||
         config.username != preview.config.username) {
       throw const WebDavSyncException('备份位置已变更，请重新预览后恢复');
     }
+    await WebDavAutoSync.setEnabled(false);
+    if (isSyncing) throw const WebDavSyncException('同步正在进行，请稍后恢复');
     final selected = selectedEntryIds?.toSet();
     final allRemoteEntries = preview.allRemoteEntries;
     final toSave = (selected == null
             ? (overwriteLocal ? allRemoteEntries : preview.entriesToRestore)
             : allRemoteEntries.where((entry) => selected.contains(entry.id)))
         .toList(growable: false);
+    _restoringBackup = true;
     final queue = const AiAnalysisQueueRepository();
-    final queueWasPaused = await queue.isPaused();
-    await queue.setPaused(true);
-    await AiAnalysisQueueRunner.waitUntilIdle();
+    var queueWasPaused = true;
     try {
-      return await _restoreSelected(
-        preview,
-        config,
-        client,
-        toSave,
-        overwriteLocal: overwriteLocal,
-        selectedLocalOnlyIds: selectedLocalOnlyIds,
-        onProgress: onProgress,
-        queueWasPaused: queueWasPaused,
-      );
-    } catch (_) {
-      if (!queueWasPaused) await queue.setPaused(false);
-      rethrow;
+      queueWasPaused = await queue.isPaused();
+      await queue.setPaused(true);
+      await AiAnalysisQueueRunner.waitUntilIdle();
+      try {
+        return await _restoreSelected(
+          preview,
+          config,
+          client,
+          toSave,
+          overwriteLocal: overwriteLocal,
+          selectedLocalOnlyIds: selectedLocalOnlyIds,
+          onProgress: onProgress,
+          queueWasPaused: queueWasPaused,
+        );
+      } catch (_) {
+        if (!queueWasPaused) await queue.setPaused(false);
+        rethrow;
+      }
+    } finally {
+      _restoringBackup = false;
     }
   }
 
@@ -628,12 +772,13 @@ class WebDavSyncService {
       if (rawEntries is! List) return null;
 
       final files = <WebDavRemoteFile>[];
+      final seen = <String>{};
       for (final rawEntry in rawEntries) {
         if (rawEntry is! Map) continue;
         final rawPath = rawEntry['path'];
         if (rawPath is! String) continue;
         final path = _manifestEntryPath(config, rawPath);
-        if (path == null) continue;
+        if (path == null || !seen.add(path)) continue;
         files.add(
           WebDavRemoteFile(
             path: path,
@@ -775,30 +920,283 @@ class WebDavSyncService {
     }
   }
 
-  Future<List<String>> inspectBackup() async {
+  Future<List<WebDavInspectionSection>> inspectBackup() async {
     final root = await _configRepository.loadConfig();
     _requireConfigured(root);
     final client = _backupClient(root);
     client.setTimeouts(const Duration(seconds: 30));
-    final config = await _resolveSnapshot(client, root);
-    final files = await _entryFilesForRestore(client, config);
-    final rows = <String>['日记 · ${files.length} 篇'];
-    final bytes = await client.read(_manifestPath(config));
-    if (bytes.isEmpty) return rows;
-    final manifest = await decodeJsonInBackground(utf8.decode(bytes));
-    if (manifest is! Map) return rows;
-    if (manifest['mediaCount'] is int) {
-      rows.add('附件 · ${manifest['mediaCount']} 个');
-    }
-    if (manifest['dataItemCount'] is int) {
-      rows.add('附加数据 · ${manifest['dataItemCount']} 项');
-    }
-    for (final item in (manifest['entries'] as List? ?? []).take(100)) {
-      if (item is Map && item['id'] is String) {
-        rows.add('${item['date'] ?? '日记'} · ${item['id']}');
+    final local = await _diaryRepository.listEntryDates();
+    final transport = client.client;
+    final head = transport is WebDavConditionalClient
+        ? await (transport as WebDavConditionalClient)
+            .readVersion('${root.normalizedRoot}/sync/head.json')
+        : null;
+    final rows = <WebDavInspectionSection>[];
+    if (head != null) {
+      final document = await decodeJsonInBackground(
+          utf8.decode(await client.decode(head.bytes)));
+      if (document is! Map ||
+          document['version'] != 1 ||
+          document['commit'] is! String) {
+        throw const WebDavSyncException('云端同步版本无效');
       }
+      final remote = <String, Map>{};
+      final seen = <String>{};
+      String? next = document['commit'] as String;
+      while (next != null) {
+        if (!RegExp(r'^[0-9a-f-]{36}$').hasMatch(next) || !seen.add(next)) {
+          throw const WebDavSyncException('云端同步历史无效');
+        }
+        final commit = await decodeJsonInBackground(utf8.decode(await client
+            .read('${root.normalizedRoot}/sync/commits/$next.json')));
+        if (commit is! Map ||
+            commit['version'] != 1 ||
+            commit['changes'] is! Map) {
+          throw const WebDavSyncException('云端变更记录无效');
+        }
+        for (final change in (commit['changes'] as Map).entries) {
+          if (change.key is! String || change.value is! Map) {
+            throw const WebDavSyncException('云端变更记录无效');
+          }
+          remote.putIfAbsent(change.key as String, () => change.value as Map);
+        }
+        next = commit['parent'] as String?;
+      }
+      final store = await _diaryRepository.synchronizationStorage();
+      final scope = sha256
+          .convert(utf8.encode(jsonEncode(
+              [root.normalizedUrl, root.username, root.normalizedRoot])))
+          .toString();
+      final prefix = 'webdav.incremental.$scope.';
+      var synced = 0, cloudOnly = 0, deletions = 0, attachments = 0;
+      for (final item in remote.entries) {
+        final entry = item.value['entry'];
+        if (entry == null) {
+          deletions++;
+          continue;
+        }
+        if (entry is! Map) throw const WebDavSyncException('云端日记无效');
+        attachments += (entry['attachments'] as List? ?? []).length;
+        if (!local.containsKey(item.key)) {
+          cloudOnly++;
+          continue;
+        }
+        final marker = await store.read('diary.sync.pending.${item.key}');
+        final ack = await store.read('${prefix}ack.${item.key}');
+        final baseline = await store.read('${prefix}baseline.${item.key}');
+        final cached = await store.read('${prefix}remote.${item.key}');
+        // Count acknowledged identical versions, not just IDs present remotely.
+        final cachedRecord =
+            cached == null ? null : await decodeJsonInBackground(cached);
+        if (marker == ack &&
+            baseline != null &&
+            cachedRecord is Map &&
+            jsonEncode(cachedRecord['entry']) == jsonEncode(entry)) synced++;
+      }
+      rows.add(WebDavInspectionSection(
+        title: '云同步',
+        caption: '已同步 / 本地',
+        items: [
+          ('日记', '$synced / ${local.length} 篇'),
+          if (local.length > synced) ('待同步', '${local.length - synced} 篇'),
+          if (cloudOnly > 0) ('待下载', '$cloudOnly 篇'),
+          if (attachments > 0) ('云端附件', '$attachments 个'),
+        ],
+      ));
+    } else {
+      rows.add(WebDavInspectionSection(
+          title: '云同步',
+          caption: '已同步 / 本地',
+          items: [('日记', '0 / ${local.length} 篇')],
+          emptyMessage: '尚未同步'));
+    }
+    final auxiliary = await _inspectAuxiliary(client, root);
+    final cloud = rows.removeAt(0);
+    rows.insert(
+        0,
+        WebDavInspectionSection(
+          title: cloud.title,
+          caption: cloud.caption,
+          items: [...cloud.items, ...auxiliary],
+          emptyMessage: auxiliary.isEmpty ? cloud.emptyMessage : null,
+        ));
+    final files = await client.readDir(root.normalizedRoot);
+    if (files.any((file) => file.name == 'manifest.json')) {
+      final config = await _resolveSnapshot(client, root);
+      final manifest = await decodeJsonInBackground(
+          utf8.decode(await client.read(_manifestPath(config))));
+      if (manifest is! Map) throw const WebDavSyncException('云端备份清单无效');
+      final remoteData = (manifest['dataItemCount'] as int? ?? 0) > 0
+          ? await decodeJsonInBackground(utf8
+              .decode(await client.read(_recoverablePreferencesPath(config))))
+          : null;
+      final remoteKeys = remoteData is Map && remoteData['items'] is Map
+          ? (remoteData['items'] as Map).keys.cast<String>()
+          : const <String>[];
+      final prefs = await SharedPreferences.getInstance();
+      final store = await _diaryRepository.synchronizationStorage();
+      final localKeys = <String>{
+        ...prefs.getKeys().where((key) => !_isDiaryAuxiliaryKey(key)),
+        ...await store.keysWithPrefix('diary.trash.'),
+        ...await store.keysWithPrefix('diary.recovery.')
+      };
+      final backedUp = _inspectionCategories(remoteKeys),
+          current = _inspectionCategories(localKeys);
+      final generatedAt =
+          DateTime.tryParse('${manifest['generatedAt']}')?.toLocal();
+      rows.add(WebDavInspectionSection(
+        title: '最近一次手动备份',
+        caption: '备份 / 本地',
+        updatedAt: generatedAt,
+        items: [
+          (
+            '日记',
+            '${manifest['entryCount'] ?? (manifest['entries'] as List? ?? []).length} / ${local.length} 篇'
+          ),
+          if ((manifest['mediaCount'] as int? ?? 0) > 0)
+            ('照片与附件', '${manifest['mediaCount']} 个'),
+          for (final label in _inspectionLabels)
+            if ((backedUp[label] ?? 0) > 0 || (current[label] ?? 0) > 0)
+              (label, '${backedUp[label] ?? 0} / ${current[label] ?? 0} 项'),
+        ],
+      ));
+    } else {
+      rows.add(const WebDavInspectionSection(
+          title: '最近一次手动备份', items: [], emptyMessage: '暂无备份'));
     }
     return rows;
+  }
+
+  static const _inspectionLabels = [
+    '摘要与总结',
+    '日记感悟',
+    '记忆',
+    '纪念日',
+    '行动计划',
+    '回收站',
+    '恢复草稿',
+    '搜索数据',
+    '探索记录',
+    '个性化设置',
+  ];
+
+  String? _inspectionCategory(String key) {
+    if (key.endsWith('.index') ||
+        key.endsWith('.latest') ||
+        key.endsWith('.last') ||
+        key.startsWith('ai.embeddings.entryIndex.') ||
+        key.startsWith('ai.embeddings.typeIndex.')) return null;
+    for (final group in <String, List<String>>{
+      '摘要与总结': ['ai.entrySummaries.', 'ai.periodSummaries.'],
+      '日记感悟': ['diary.insights.'],
+      '记忆': ['memory.entries.'],
+      '纪念日': ['calendar.memories.'],
+      '行动计划': ['stone.tasks.'],
+      '回收站': ['diary.trash.'],
+      '恢复草稿': ['diary.recovery.'],
+      '搜索数据': ['ai.embeddings.'],
+      '探索记录': ['ai.researchSessions.'],
+      '个性化设置': [
+        'theme.',
+        'ai.profilePreferences.',
+        'ai.feedback.',
+        'ai.relationshipMergeHistory.'
+      ],
+    }.entries) {
+      if (group.value.any(key.startsWith)) return group.key;
+    }
+    return null;
+  }
+
+  Map<String, int> _inspectionCategories(Iterable<String> keys) {
+    final counts = <String, int>{};
+    for (final key in keys) {
+      final label = _inspectionCategory(key);
+      if (label != null) counts.update(label, (n) => n + 1, ifAbsent: () => 1);
+    }
+    return counts;
+  }
+
+  Future<List<(String, String)>> _inspectAuxiliary(
+      WebDavEncryptedClient client, WebDavConfig config) async {
+    final transport = client.client;
+    final remote = <String, Map>{};
+    if (transport is WebDavConditionalClient) {
+      final revision = await (transport as WebDavConditionalClient)
+          .readVersion('${config.normalizedRoot}/sync/data/head.json');
+      if (revision != null) {
+        final head = await decodeJsonInBackground(
+            utf8.decode(await client.decode(revision.bytes)));
+        if (head is! Map || head['version'] != 1 || head['commit'] is! String)
+          throw const WebDavSyncException('云端数据版本无效');
+        String? next = head['commit'] as String;
+        final seen = <String>{};
+        while (next != null) {
+          if (!RegExp(r'^[0-9a-f-]{36}$').hasMatch(next) || !seen.add(next))
+            throw const WebDavSyncException('云端数据历史无效');
+          final commit = await decodeJsonInBackground(utf8.decode(await client
+              .read('${config.normalizedRoot}/sync/data/commits/$next.json')));
+          if (commit is! Map ||
+              commit['version'] != 1 ||
+              commit['changes'] is! Map)
+            throw const WebDavSyncException('云端数据记录无效');
+          for (final item in (commit['changes'] as Map).entries) {
+            if (item.key is! String ||
+                item.value is! Map ||
+                !isCloudDataKey(cloudName(item.key as String)))
+              throw const WebDavSyncException('云端数据项目无效');
+            remote.putIfAbsent(item.key as String, () => item.value as Map);
+          }
+          next = commit['parent'] as String?;
+        }
+      }
+    }
+    await SharedPreferences.flush();
+    final prefs = await SharedPreferences.getInstance();
+    final store = await _diaryRepository.synchronizationStorage();
+    final localKeys = <String>{
+      ...prefs
+          .getKeys()
+          .where((key) => isCloudDataKey(key) && !_isDiaryAuxiliaryKey(key)),
+      ...await store.keysWithPrefix('diary.trash.'),
+      ...await store.keysWithPrefix('diary.recovery.'),
+    };
+    final current = _inspectionCategories(localKeys);
+    final synced = <String, int>{}, downloads = <String, int>{};
+    final scope = sha256
+        .convert(utf8.encode(jsonEncode(
+            [config.normalizedUrl, config.username, config.normalizedRoot])))
+        .toString();
+    final prefix = 'webdav.aux.$scope.';
+    final records = await store.readMany([
+      for (final id in remote.keys) ...[
+        'sync.aux.pending.$id',
+        '${prefix}ack.$id',
+        '${prefix}baseline.$id',
+      ],
+    ]);
+    // Read only commit metadata and acknowledgements; never fetch vector bodies.
+    for (final item in remote.entries) {
+      if (item.value['deleted'] == true) continue;
+      final key = cloudName(item.key),
+          label = _inspectionCategory(cloudName(item.key));
+      if (label == null) continue;
+      if (!localKeys.contains(key)) {
+        downloads.update(label, (n) => n + 1, ifAbsent: () => 1);
+      } else if (records['${prefix}baseline.${item.key}'] != null &&
+          records['${prefix}baseline.${item.key}'] == item.value['hash'] &&
+          records['sync.aux.pending.${item.key}'] ==
+              records['${prefix}ack.${item.key}']) {
+        synced.update(label, (n) => n + 1, ifAbsent: () => 1);
+      }
+    }
+    return [
+      for (final label in _inspectionLabels) ...[
+        if ((current[label] ?? 0) > 0 || (downloads[label] ?? 0) > 0)
+          (label, '${synced[label] ?? 0} / ${current[label] ?? 0} 项'),
+        if ((downloads[label] ?? 0) > 0) ('$label待下载', '${downloads[label]} 项'),
+      ],
+    ];
   }
 
   Future<int> _previewRecoverablePreferences(
@@ -826,6 +1224,7 @@ class WebDavSyncService {
       key.startsWith('diary.recovery.');
 
   bool _isRecoverablePreferenceKey(String key) {
+    if (isCloudDataKey(key)) return true;
     if (_isDiaryAuxiliaryKey(key)) return true;
     const exactKeys = {
       'memory.entries.index',
@@ -857,6 +1256,30 @@ class WebDavSyncService {
     return prefixes.any(key.startsWith);
   }
 
+  Future<List<DiaryEntry>?> _decodeBackupEntries(List<int> bytes) async {
+    try {
+      final decoded = await decodeJsonInBackground(utf8.decode(bytes));
+      if (decoded is! Map) return null;
+      if (decoded['schemaVersion'] == 2 && decoded['entries'] is List) {
+        final items = decoded['entries'] as List;
+        if (items.isEmpty || items.length > 100) return null;
+        final entries = <DiaryEntry>[];
+        final ids = <String>{};
+        for (final item in items) {
+          if (item is! Map) return null;
+          final entry = DiaryEntry.fromJson(Map<String, dynamic>.from(item));
+          if (entry.id.isEmpty || !ids.add(entry.id)) return null;
+          entries.add(entry);
+        }
+        return entries;
+      }
+      final entry = await _decodeEntry(bytes);
+      return entry == null ? null : [entry];
+    } on Object {
+      return null;
+    }
+  }
+
   Future<DiaryEntry?> _decodeEntry(List<int> bytes) async {
     try {
       final decoded = await decodeJsonInBackground(utf8.decode(bytes));
@@ -870,6 +1293,21 @@ class WebDavSyncService {
       return null;
     }
   }
+}
+
+class WebDavInspectionSection {
+  const WebDavInspectionSection(
+      {required this.title,
+      required this.items,
+      this.caption,
+      this.updatedAt,
+      this.emptyMessage});
+
+  final String title;
+  final String? caption;
+  final DateTime? updatedAt;
+  final String? emptyMessage;
+  final List<(String, String)> items;
 }
 
 typedef WebDavProgressCallback = void Function(WebDavSyncProgress progress);
