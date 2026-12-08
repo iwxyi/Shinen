@@ -54,5 +54,6 @@ flutter:
       fonts:
         - asset: assets/fonts/ShinenUICJK-Regular.otf
   assets:
+    - assets/workers/ai_cpu_worker.js
     - assets/dev/diary_seed_dataset.json
     - assets/dev/retrieval_evaluation_cases.json

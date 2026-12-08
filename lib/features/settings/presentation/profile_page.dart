@@ -409,14 +409,6 @@ class _ProfileAiToolsCard extends StatelessWidget {
             onTap: () =>
                 Navigator.of(context).pushNamed(AppRoutes.memoryManagement),
           ),
-          const Divider(height: 1, indent: 56, endIndent: 16),
-          ListTile(
-            leading: const Icon(Icons.event_note_outlined),
-            title: const Text('纪念日'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () =>
-                Navigator.of(context).pushNamed(AppRoutes.calendarMemory),
-          ),
           ValueListenableBuilder<bool>(
             valueListenable: WebDavAutoSync.enabled,
             builder: (context, enabled, _) => !enabled && !webdavConfigured

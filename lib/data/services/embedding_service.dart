@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'local_embedding_service.dart';
+import 'ai_cpu_background.dart';
 
 import 'package:http/http.dart' as http;
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
@@ -123,7 +126,20 @@ class EmbeddingService {
       }
     }
     final config = await _loadRemoteConfig(prefs);
-    if (config == null) return embed(text);
+    if (config == null) {
+      if (!kIsWeb) return embed(text);
+      final result =
+          await runAiCpuTask({'operation': 'localEmbedding', 'text': text});
+      final data = result as Map<String, dynamic>;
+      return AiEmbeddingResult(
+          modelId: data['modelId'] as String,
+          modelVersion: data['modelVersion'] as String,
+          dimensions: data['dimensions'] as int,
+          vector: (data['vector'] as List)
+              .map((v) => (v as num).toDouble())
+              .toList(),
+          textHash: data['textHash'] as String);
+    }
     try {
       final result = await _embedRemote(text, config);
       await prefs.setBool(_embeddingRemoteAvailableKey, true);
@@ -140,26 +156,8 @@ class EmbeddingService {
     }
   }
 
-  AiEmbeddingResult embed(String text) {
-    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
-    final vector = List<double>.filled(dimensions, 0);
-    final tokens = _tokens(normalized);
-    for (final token in tokens) {
-      final hash = _hash(token);
-      final index = hash.abs() % dimensions;
-      final sign = hash.isEven ? 1.0 : -1.0;
-      final weight = token.length >= 4 ? 1.4 : 1.0;
-      vector[index] += sign * weight;
-    }
-    _normalize(vector);
-    return AiEmbeddingResult(
-      modelId: modelId,
-      modelVersion: modelVersion,
-      dimensions: dimensions,
-      vector: vector,
-      textHash: _hash(normalized).toRadixString(16),
-    );
-  }
+  AiEmbeddingResult embed(String text) =>
+      const LocalEmbeddingService().embed(text);
 
   Future<AiEmbeddingResult> _embedRemote(
     String text,
@@ -258,24 +256,6 @@ class EmbeddingService {
     }
     if (aNorm == 0 || bNorm == 0) return 0;
     return dot / (sqrt(aNorm) * sqrt(bNorm));
-  }
-
-  Set<String> _tokens(String text) {
-    final cleaned = text
-        .replaceAll(
-            RegExp(r'[\s\n\r\t，。！？；：、“”‘’（）《》【】,.!?;:#>*_`\[\](){}/\\-]+'), ' ')
-        .trim();
-    final tokens = <String>{};
-    for (final part in cleaned.split(' ')) {
-      final value = part.trim();
-      if (value.length >= 2) tokens.add(value);
-      if (value.length >= 4) {
-        for (var i = 0; i <= value.length - 2; i++) {
-          tokens.add(value.substring(i, i + 2));
-        }
-      }
-    }
-    return tokens;
   }
 
   void _normalize(List<double> vector) {

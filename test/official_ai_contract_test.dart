@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:trace_stone/data/models/app_auth_session.dart';
 import 'package:trace_stone/data/repositories/app_auth_repository.dart';
 import 'package:trace_stone/data/services/official_ai_service.dart';
+import 'package:trace_stone/data/services/ai_client_service.dart';
 import 'package:trace_stone/data/services/embedding_service.dart';
 
 void main() {
@@ -14,6 +15,7 @@ void main() {
   Object vector = [3, 4];
   var defaultPlatform = 1;
   var embeddingDefaultAvailable = true;
+  var chatContent = '{"reflection":"ok"}';
   setUp(() async {
     HttpOverrides.global = null;
     SharedPreferences.setMockInitialValues({});
@@ -62,6 +64,15 @@ void main() {
               }
           }
         };
+      } else if (request.uri.path.endsWith('/chat')) {
+        data = {
+          'content': chatContent,
+          'requestId': 'backend-123',
+          'providerRequestId': 'upstream-456',
+          'model': 'chat-test',
+          'platformId': 2,
+          'usage': {'completion_tokens': 60},
+        };
       } else {
         data = {
           'model': 'vector-test',
@@ -78,6 +89,64 @@ void main() {
   });
   tearDown(() async {
     await server.close(force: true);
+  });
+
+  test(
+      'official JSON error preserves upstream content, routing and request IDs',
+      () async {
+    chatContent = '物业陈师傅来拿门禁卡；你发现平时出门听到的是隔壁门响。';
+    const system = '输出必须是 JSON';
+    const user = '请分析日记，返回 {"reflection":""}';
+    await expectLater(
+        const AiClientService().completeJsonWithConfig(
+            config: AiClientConfig.official(
+                const OfficialAiModel('chat-test', 2, 'moacode')),
+            systemPrompt: system,
+            userPrompt: user,
+            maxTokens: 8192),
+        throwsA(isA<AiClientException>()
+            .having((e) => e.kind, 'kind', AiClientErrorKind.responseFormat)
+            .having((e) => e.retryable, 'retryable', false)
+            .having(
+                (e) => e.message,
+                'diagnostics',
+                allOf([
+                  contains(chatContent),
+                  contains('backend-123'),
+                  contains('upstream-456'),
+                  contains('model=chat-test'),
+                  contains('max_completion_tokens=8192'),
+                  contains('response_format=json_object'),
+                  contains('requestMode'),
+                  contains('clientRequestId'),
+                  contains('messageSha256'),
+                  contains('contentSha256'),
+                  contains('missingServerDiagnostics'),
+                  contains('elapsedMs')
+                ]))));
+    final body = requests.single['body'] as Map;
+    expect(body['messages'], [
+      {'role': 'system', 'content': system},
+      {'role': 'user', 'content': '$user\n\n请仅返回一个有效的 JSON 对象。'},
+    ]);
+    expect(body['max_completion_tokens'], 8192);
+    expect(body['response_format'], {'type': 'json_object'});
+    expect(body['stream'], false);
+    expect(body.containsKey('message'), false);
+    expect(requests.single['key'], isNotEmpty);
+  });
+
+  test(
+      'official valid JSON content is decoded rather than a different response field',
+      () async {
+    chatContent = '{"reflection":"正常洞察"}';
+    final result = await const AiClientService().completeJsonWithConfig(
+        config: AiClientConfig.official(
+            const OfficialAiModel('chat-test', 2, 'moacode')),
+        systemPrompt: '输出 JSON',
+        userPrompt: '日记',
+        maxTokens: 8192);
+    expect(jsonDecode(result)['reflection'], '正常洞察');
   });
 
   test('official catalogs and typed defaults stay separate', () async {
@@ -180,4 +249,3 @@ void main() {
         const EmbeddingService().embedForAi('test'), throwsException);
   });
 }
-

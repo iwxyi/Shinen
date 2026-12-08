@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
+import '../services/diary_background.dart';
+
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/ai_embedding.dart';
@@ -145,12 +148,24 @@ class AiEmbeddingRepository {
     final indexedIds =
         _safeGetStringList(prefs, '$_entryIndexPrefix$entryId') ?? [];
     final scannedIds = <String>[];
-    for (final key in _embeddingObjectKeys(prefs)) {
-      final raw = _safeGetString(prefs, key);
-      if (raw == null) continue;
-      final embedding = _embeddingFromRaw(raw);
-      if (embedding?.entryId == entryId) {
-        scannedIds.add(embedding!.id);
+    final keys = _embeddingObjectKeys(prefs);
+    // Rebuilding one diary used to decode every historical vector on the UI
+    // thread. Keep orphan recovery, but parse bounded batches in a Web Worker
+    // and transfer only matching IDs back to the page.
+    for (var offset = 0; offset < keys.length; offset += 64) {
+      final end = (offset + 64).clamp(0, keys.length);
+      final records = keys
+          .sublist(offset, end)
+          .map((key) => _safeGetString(prefs, key))
+          .whereType<String>()
+          .toList();
+      if (kIsWeb) {
+        scannedIds.addAll(await findEmbeddingIdsInBackground(records, entryId));
+      } else {
+        for (final raw in records) {
+          final embedding = _embeddingFromRaw(raw);
+          if (embedding?.entryId == entryId) scannedIds.add(embedding!.id);
+        }
       }
     }
     final ids = <String>{...indexedIds, ...scannedIds}.toList();
@@ -232,7 +247,11 @@ class AiEmbeddingRepository {
     List<String>? validIds,
   }) async {
     final embeddings = <AiEmbedding>[];
+    var loaded = 0;
     for (final id in ids) {
+      if (kIsWeb && ++loaded % 8 == 0) {
+        await Future<void>.delayed(Duration.zero);
+      }
       final key = '$_prefix$id';
       final raw = _safeGetString(prefs, key);
       if (raw == null) continue;

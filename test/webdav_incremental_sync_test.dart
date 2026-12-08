@@ -23,6 +23,8 @@ void main() {
   test(
       'auxiliary sync batches, resumes, deletes, rejects conflicts and downloads without uploading',
       () async {
+    journal.SharedPreferences.useDatabaseForTesting = true;
+    addTearDown(() => journal.SharedPreferences.useDatabaseForTesting = false);
     SharedPreferences.setMockInitialValues({});
     sqfliteFfiInit();
     Future<SqliteDiaryStorage> database() async {
@@ -86,6 +88,28 @@ void main() {
     await prefs.setString('calendar.memories.birthday', 'birthday');
     await prefs.setStringList('calendar.memories.index', ['birthday']);
     await prefs.setString('memory.entries.memory', 'remember');
+    await prefs.setString(
+        'diary.insights.status.quota', '{"state":"analyzing"}');
+    await prefs.setString('ai.analysis.jobs.quota', '{"state":"pending"}');
+    expect(
+        (await journal.SharedPreferences.getInstance())
+            .containsKey('diary.insights.status.quota'),
+        true);
+    expect(
+        (await journal.SharedPreferences.getInstance())
+            .containsKey('ai.analysis.jobs.quota'),
+        true);
+    final rawPrefs = await SharedPreferences.getInstance();
+    expect(rawPrefs.getString('diary.insights.status.quota'), isNull);
+    expect(rawPrefs.getString('ai.analysis.jobs.quota'), isNull);
+    expect(prefs.getString('diary.insights.status.quota'),
+        '{"state":"analyzing"}');
+    expect(prefs.getString('ai.analysis.jobs.quota'), '{"state":"pending"}');
+    expect(
+        (await SharedPreferences.getInstance())
+            .containsKey('memory.entries.memory'),
+        false);
+    expect(prefs.getString('memory.entries.memory'), 'remember');
     var inspection = await first.inspectBackup();
     expect(inspection.first.items, contains(('摘要与总结', '0 / 75 项')));
     expect(inspection.first.items, contains(('搜索数据', '0 / 1 项')));

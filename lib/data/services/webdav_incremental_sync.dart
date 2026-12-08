@@ -40,9 +40,8 @@ extension _IncrementalSynchronization on WebDavSyncService {
       throw const WebDavSyncException('云端暂无同步数据');
     String? head;
     if (headVersion != null) {
-      final document =
-          jsonDecode(utf8.decode(await client.decode(headVersion.bytes)))
-              as Map;
+      final document = await decodeJsonInBackground(
+          utf8.decode(await client.decode(headVersion.bytes))) as Map;
       if (document['version'] != 1 || document['commit'] is! String) {
         throw const WebDavSyncException('云端同步版本无效');
       }
@@ -61,7 +60,7 @@ extension _IncrementalSynchronization on WebDavSyncService {
       if (!RegExp(r'^[0-9a-f-]{36}$').hasMatch(next) || !seen.add(next)) {
         throw const WebDavSyncException('云端同步历史无效');
       }
-      final commit = jsonDecode(
+      final commit = await decodeJsonInBackground(
               utf8.decode(await client.read('$syncRoot/commits/$next.json')))
           as Map;
       if (commit['version'] != 1 || commit['changes'] is! Map) {
@@ -72,7 +71,10 @@ extension _IncrementalSynchronization on WebDavSyncService {
       final isOwnPublication = ownPublication ==
           sha256.convert(utf8.encode(jsonEncode(commit))).toString();
       if (isOwnPublication) publications.add(publicationKey);
+      var decodedRecords = 0;
       for (final item in (commit['changes'] as Map).entries) {
+        if (++decodedRecords % 16 == 0)
+          await Future<void>.delayed(Duration.zero);
         final id = item.key as String;
         final record = Map<String, dynamic>.from(item.value as Map);
         if (record['entry'] != null) {
@@ -109,10 +111,16 @@ extension _IncrementalSynchronization on WebDavSyncService {
     }
     final ids = incoming.keys.toSet();
     final pending = <String, String?>{};
-    for (final key in await store.keysWithPrefix('diary.sync.pending.')) {
+    final pendingKeys = await store.keysWithPrefix('diary.sync.pending.');
+    final markers = await store.readMany(pendingKeys);
+    final acknowledgements = await store.readMany([
+      for (final key in pendingKeys)
+        '${prefix}ack.${key.substring('diary.sync.pending.'.length)}',
+    ]);
+    for (final key in pendingKeys) {
       final id = key.substring('diary.sync.pending.'.length);
-      final marker = await store.read(key);
-      if (marker != await store.read('${prefix}ack.$id')) ids.add(id);
+      final marker = markers[key];
+      if (marker != acknowledgements['${prefix}ack.$id']) ids.add(id);
     }
     if (cursor == null)
       ids.addAll((await _diaryRepository.listEntryDates()).keys);
@@ -121,7 +129,9 @@ extension _IncrementalSynchronization on WebDavSyncService {
     final remote = <String, DiaryEntry>{};
     final remoteRecords = <String, Map<String, dynamic>>{};
     final baseline = <String, String>{};
+    var prepared = 0;
     for (final id in ids) {
+      if (++prepared % 16 == 0) await Future<void>.delayed(Duration.zero);
       final key = 'diary.entries.$id';
       final raw = await store.read(key);
       expected[key] = raw;
@@ -147,11 +157,17 @@ extension _IncrementalSynchronization on WebDavSyncService {
         }
       }
     }
+    final digests = Map<DiaryEntry, String>.identity();
+    String digest(DiaryEntry? entry) => entry == null
+        ? ''
+        : digests.putIfAbsent(entry, () => _diaryDigest(entry));
+    var hashed = 0;
+    for (final entry in [...local.values, ...remote.values]) {
+      digest(entry);
+      if (++hashed % 16 == 0) await Future<void>.delayed(Duration.zero);
+    }
     final plan = planWebDavDiaryMerge(
-        baseline: baseline,
-        local: local,
-        remote: remote,
-        revision: _diaryDigest);
+        baseline: baseline, local: local, remote: remote, revision: digest);
     if (!downloadOnly &&
         plan.conflicts.any((conflict) =>
             !choices.containsKey(conflict.id) ||
@@ -198,16 +214,16 @@ extension _IncrementalSynchronization on WebDavSyncService {
     final uploads = <String, Map<String, dynamic>>{};
     final downloads = <String, Uint8List>{};
     for (final id in ids) {
+      if (++prepared % 16 == 0) await Future<void>.delayed(Duration.zero);
       final entry = merged[id];
       final remoteEntry = remote[id];
       final sourceId = copies[id] ?? id;
       final source = remote[sourceId];
       final fromRemote = source != null &&
-          (copies.containsKey(id) ||
-              _diaryDigest(entry) == _diaryDigest(source));
+          (copies.containsKey(id) || digest(entry) == digest(source));
       if (entry != null &&
-          ((fromRemote && _diaryDigest(entry) != _diaryDigest(local[id])) ||
-              _diaryDigest(entry) != _diaryDigest(remoteEntry) ||
+          ((fromRemote && digest(entry) != digest(local[id])) ||
+              digest(entry) != digest(remoteEntry) ||
               head == null)) {
         for (var i = 0; i < entry.attachments.length; i++) {
           final attachment = entry.attachments[i];
@@ -227,8 +243,7 @@ extension _IncrementalSynchronization on WebDavSyncService {
           }
           if (bytes == null) throw const WebDavSyncException('日记缺少附件');
           if (!downloadOnly &&
-              (_diaryDigest(entry) != _diaryDigest(remoteEntry) ||
-                  head == null)) {
+              (digest(entry) != digest(remoteEntry) || head == null)) {
             final path = _remoteMediaPath(
                 config.copyWith(remoteRoot: mediaRoot),
                 attachment.relativePath);
@@ -241,7 +256,7 @@ extension _IncrementalSynchronization on WebDavSyncService {
         }
       }
       if (!downloadOnly &&
-          (_diaryDigest(entry) != _diaryDigest(remoteEntry) || head == null)) {
+          (digest(entry) != digest(remoteEntry) || head == null)) {
         uploads[id] = {'entry': entry?.toJson(), 'mediaRoot': mediaRoot};
       }
       processedEntries++;
@@ -283,8 +298,9 @@ extension _IncrementalSynchronization on WebDavSyncService {
           key: null,
     };
     for (final id in ids) {
+      if (++prepared % 16 == 0) await Future<void>.delayed(Duration.zero);
       final entry = merged[id];
-      if (_diaryDigest(entry) != _diaryDigest(local[id])) {
+      if (digest(entry) != digest(local[id])) {
         changes['diary.entries.$id'] =
             entry == null ? null : jsonEncode(entry.toJson());
         changes['diary.sync.pending.$id'] = pending[id];
@@ -308,7 +324,7 @@ extension _IncrementalSynchronization on WebDavSyncService {
           remoteRecords[id] ??
           {'entry': null, 'mediaRoot': mediaRoot};
       changes['${prefix}remote.$id'] = jsonEncode(record);
-      changes['${prefix}baseline.$id'] = _diaryDigest(entry);
+      changes['${prefix}baseline.$id'] = digest(entry);
       changes['${prefix}ack.$id'] = pending[id];
     }
     if (!await store.compareAndWrite(expected, changes)) {

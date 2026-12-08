@@ -13,3 +13,17 @@
 默认配置刷新：账号页每次进入、下拉刷新或重新选择跟随后台默认时重新读取配置；缓存中没有指定类型默认时立即复查后台。默认模型独立读取，不以目录非空为前提；目录仅补充提供商及分组信息。后台指定的 model、platformId 直接用于调用，文字和向量共用同一解析器；移除 defaultModel/defaultPlatformId 的旧字段回退。
 
 账号页按需读取：进入页面只请求一次 model-preference，文字和向量共用响应；点击某类模型时才请求对应 models?type=...，等待期间显示进度。并发的同参数偏好请求共用在途请求，即使 refresh=true 也不重复发送。
+
+
+## 2026-12-07 JSON 整理失败排查
+
+重新核对线上 OpenAPI：AiChatRequest 仍只有单条 message，不包含 messages/system/response_format/max_tokens；AiChatResult 提供 content、model、platformId、requestId、providerRequestId、usage，没有标准 finish_reason 字段。
+
+客户端的官方整理路径把 systemPrompt 和 userPrompt 合并成 message，调用 chat 后直接解析 data.content。自定义接口会传 max_tokens 和 response_format，官方接口无法传递这些约束，调用方指定的 8192 不会成为官方请求的输出上限。纯文本摘要并不是 JSON 被解析器剥掉括号，而是官方响应 content 本身没有 JSON 对象。
+
+本次添加官方响应诊断：保留实际模型、平台、服务端/供应商请求 ID、用量以及接口约束缺失的信息；格式异常单独分类，禁止静默把纯文本当结构化分析写入。回环契约测试复现 200 + 纯文本摘要并校验传输字段及诊断；不能据此断言线上具体供应商是忽略提示词、被服务端提示词覆盖还是截断。该层最终归因需要按 requestId/providerRequestId 核对服务端实际转发消息、上游原始响应和结束原因。
+
+
+## 2026-12-07 结构化聊天契约
+
+线上 OpenAPI 已更新：`AiChatRequest` 接受 `messages[]`（system/developer/user/assistant）、`response_format: {type: json_object}` 和 `max_completion_tokens`。日记整理客户端现将 system/user 提示分别发送，并请求 JSON 对象及 8192 个输出 token；普通聊天继续使用兼容的 `message` 字段。客户端仍验证 `data.content` 是可解析 JSON 对象，错误诊断记录实际请求模式及字段。契约测试确认新请求体字段齐全且不再发送旧单消息请求。

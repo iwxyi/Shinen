@@ -43,3 +43,6 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Compiler dependency manifests are local; the worker JS is a bundled asset.
+/assets/workers/*.deps

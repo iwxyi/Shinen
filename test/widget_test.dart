@@ -869,9 +869,9 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
     await _settle(tester);
 
-    expect(find.text('记忆整理已暂停'), findsOneWidget);
-    expect(find.textContaining('已完成 0/3 篇'), findsOneWidget);
-    expect(find.textContaining('已完成 2/7 个阶段'), findsOneWidget);
+    expect(find.text('整理已暂停'), findsOneWidget);
+    expect(find.text('已完成 0 / 3 项'), findsOneWidget);
+    expect(find.textContaining('个阶段'), findsNothing);
     expect(find.widgetWithText(TextButton, '继续'), findsOneWidget);
   });
 
@@ -893,8 +893,8 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
     await _settle(tester);
 
-    expect(find.text('记忆整理已暂停'), findsOneWidget);
-    expect(find.textContaining('已暂停，继续后会从当前队列位置整理'), findsOneWidget);
+    expect(find.text('整理已暂停'), findsOneWidget);
+    expect(find.textContaining('待继续日记：'), findsOneWidget);
     expect(find.widgetWithText(TextButton, '继续'), findsOneWidget);
   });
 
@@ -929,8 +929,14 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
     await _settle(tester);
 
-    expect(find.text('记忆整理已暂停'), findsOneWidget);
-    expect(find.text('总结 1'), findsOneWidget);
+    expect(find.text('整理已暂停'), findsOneWidget);
+    expect(find.text('月总结 0/1'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('home-queue-counts-toggle')));
+    await tester.pump();
+    expect(find.text('月总结 0/1'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('home-queue-counts-toggle')));
+    await tester.pump();
+    expect(find.text('月总结 0/1'), findsNothing);
     expect(find.textContaining('等待 1 篇日记整理完成'), findsWidgets);
     expect(find.widgetWithText(TextButton, '继续'), findsOneWidget);
     expect(find.widgetWithText(TextButton, '暂停'), findsNothing);
@@ -971,11 +977,11 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
     await _settle(tester);
 
-    expect(find.text('有日记整理失败'), findsOneWidget);
-    expect(find.text('AI 请求失败：500'), findsOneWidget);
-    expect(find.text('生成今日分析'), findsOneWidget);
+    expect(find.text('1 项失败'), findsOneWidget);
+    expect(find.text('查看整理详情 →'), findsOneWidget);
+    expect(find.textContaining('个阶段'), findsNothing);
 
-    await tester.tap(find.widgetWithText(TextButton, '重试'));
+    await tester.tap(find.widgetWithText(TextButton, '重试失败项'));
     await _settle(tester);
     final retried = await queueRepository.getJob('failed-home-entry');
     expect(retried?.retryCount, 3);
@@ -1153,7 +1159,7 @@ void main() {
 
     expect(find.text('AI 整理进度'), findsOneWidget);
     expect(find.text('AI 记忆'), findsOneWidget);
-    expect(find.text('纪念日'), findsOneWidget);
+    expect(find.text('纪念日'), findsNothing);
 
     await tester.tap(find.byTooltip('设置'));
     await _settle(tester);
@@ -1365,6 +1371,42 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('AI task queue identifies diaries and filters failed records on a narrow screen', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({'ai.analysis.jobs.paused': true});
+    const repository = DiaryRepository();
+    const queue = AiAnalysisQueueRepository();
+    final at = DateTime(2026, 12, 8);
+    for (final id in ['named', 'untitled']) {
+      await repository.saveEntry(DiaryEntry(id: id, date: at, createdAt: at, updatedAt: at,
+        title: id == 'named' ? '和妈妈在湖边散步' : null,
+        content: id == 'named' ? '晚饭后走了很久。' : '雨停之后，终于把积压的工作做完了。',
+        location: '杭州', weather: '晴', temperature: '20'));
+      await queue.saveJob(AiAnalysisJob(id: id, entryId: id, pipelineVersion: 1,
+        state: id == 'named' ? AiAnalysisJobState.pending : AiAnalysisJobState.failed,
+        currentStage: AiAnalysisStage.embedding, createdAt: at, updatedAt: at,
+        lastError: id == 'untitled' ? '测试网络故障' : null));
+    }
+    await tester.pumpWidget(const MaterialApp(home: AiTaskQueuePage()));
+    await _settle(tester);
+    expect(find.text('待继续日记：2026年12月8日 和妈妈在湖边散步'), findsOneWidget);
+    expect(find.text('重试失败项'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -1000));
+    await _settle(tester);
+    await tester.tap(find.widgetWithText(ChoiceChip, '失败 1'));
+    await _settle(tester);
+    await tester.scrollUntilVisible(find.text('日记：2026年12月8日 雨停之后，终于把积压的工作做完了。'), 200, scrollable: find.byType(Scrollable).first);
+    expect(find.text('日记：2026年12月8日 雨停之后，终于把积压的工作做完了。'), findsOneWidget);
+    await tester.tap(find.text('日记：2026年12月8日 雨停之后，终于把积压的工作做完了。'));
+    await _settle(tester);
+    expect(find.text('测试网络故障'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('AI task queue page shows unified queue progress',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -1395,9 +1437,10 @@ void main() {
     await _settle(tester);
 
     expect(find.text('AI 整理队列'), findsOneWidget);
-    expect(find.text('运行/待处理 1'), findsOneWidget);
-    expect(find.text('全量重建向量'), findsOneWidget);
-    expect(find.textContaining('日记 · 等待整理'), findsOneWidget);
+    expect(find.text('运行/待处理'), findsOneWidget);
+    expect(find.text('全量重建向量'), findsNothing);
+    expect(find.text('当前任务'), findsOneWidget);
+    expect(find.text('记录完成率'), findsOneWidget);
   });
 
   testWidgets('AI task queue page shows queued period jobs in unified list',
@@ -1422,10 +1465,9 @@ void main() {
     await _settle(tester);
 
     expect(find.text('AI 整理队列'), findsOneWidget);
-    expect(find.text('运行/待处理 1'), findsOneWidget);
-    await tester.drag(find.byType(ListView), const Offset(0, -240));
-    await _settle(tester);
-    expect(find.textContaining('年报 · 等待生成周期总结'), findsOneWidget);
+    expect(find.text('运行/待处理'), findsOneWidget);
+    expect(find.text('2026年'), findsWidgets);
+    expect(find.text('待继续的任务'), findsOneWidget);
   });
 
   testWidgets('AI task queue continue processes a serial batch',
@@ -1524,8 +1566,12 @@ void main() {
     await _settle(tester);
 
     expect(find.text('AI 整理队列'), findsOneWidget);
-    expect(find.text('全量重建向量'), findsOneWidget);
-
+    await tester.scrollUntilVisible(find.text('维护工具'), 400, scrollable: find.byType(Scrollable).last);
+    await tester.tap(find.text('维护工具'));
+    await _settle(tester);
+    await tester.ensureVisible(find.text('全量重建向量'));
+    await tester.drag(find.byType(CustomScrollView).last, const Offset(0, -200));
+    await _settle(tester);
     await tester.tap(find.text('全量重建向量'));
     await _settle(tester);
 
@@ -2511,7 +2557,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.text('正在分析这篇日记'), findsOneWidget);
-    expect(find.text('生成今日分析'), findsOneWidget);
+    expect(find.textContaining('个阶段'), findsNothing);
 
     await const InsightRepository().saveInsight(DiaryInsight(
       entryId: entryId,

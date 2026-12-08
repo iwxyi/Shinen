@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import '../services/ai_cpu_background.dart';
+import '../services/diary_background.dart';
 
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
@@ -24,6 +27,10 @@ class AiAnalysisQueueRepository {
   static const _pausedKey = 'ai.analysis.jobs.paused';
   static const _prefix = 'ai.analysis.jobs.';
   static const _staleRunningAge = Duration(seconds: 100);
+
+  // Cache decoded immutable jobs by ID and exact persisted value. Direct
+  // cleanup/restore writes and test preference replacements remain observable.
+  static final _decodedJobs = <String, ({String raw, AiAnalysisJob job})>{};
 
   final DiaryRepository _diaryRepository;
   final EntrySummaryRepository _summaryRepository;
@@ -172,7 +179,8 @@ class AiAnalysisQueueRepository {
         batchLabel ?? '年度总结前置月度总结 ${_dateTimeLabel(DateTime.now())}';
     if (includeMonthSummaries) {
       final dates = await _diaryRepository.listEntryDates();
-      final monthsWithEntries = dates.values.map(DateTime.parse)
+      final monthsWithEntries = dates.values
+          .map(DateTime.parse)
           .where((date) => date.year == year)
           .map((date) => date.month)
           .toSet()
@@ -353,13 +361,30 @@ class AiAnalysisQueueRepository {
 
   Future<void> saveJob(AiAnalysisJob job) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('$_prefix${job.id}', jsonEncode(job.toJson()));
+    final previous = _jobFromPrefs(prefs, job.id);
+    final raw = jsonEncode(job.toJson());
+    await prefs.setString('$_prefix${job.id}', raw);
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     if (!index.contains(job.id)) {
       index.add(job.id);
       await prefs.setStringList(_indexKey, index);
     }
-    AiAnalysisQueueBus.bump();
+    _decodedJobs[job.id] = (raw: raw, job: job);
+    final structureChanged = previous == null ||
+        previous.state != job.state ||
+        previous.canRun != job.canRun ||
+        previous.type != job.type;
+    if (structureChanged || previous.currentStage != job.currentStage) {
+      AiAnalysisQueueBus.jobChanged(
+        jobId: job.id,
+        jobType: job.type.name,
+        previousState: previous?.state.name,
+        state: job.state.name,
+        previousStage: previous?.currentStage.name,
+        stage: job.currentStage.name,
+        structureChanged: structureChanged,
+      );
+    }
   }
 
   Future<AiAnalysisJob?> getJob(String id) async {
@@ -367,8 +392,14 @@ class AiAnalysisQueueRepository {
     final key = '$_prefix$id';
     final raw = _safeGetString(prefs, key);
     if (raw == null) return null;
+    final cached = _decodedJobs[id];
+    if (cached != null && cached.raw == raw) return cached.job;
     final job = _jobFromRaw(raw);
-    if (job == null) await prefs.remove(key);
+    if (job == null) {
+      await prefs.remove(key);
+    } else {
+      _decodedJobs[id] = (raw: raw, job: job);
+    }
     return job;
   }
 
@@ -376,6 +407,8 @@ class AiAnalysisQueueRepository {
     final key = '$_prefix$id';
     final raw = _safeGetString(prefs, key);
     if (raw == null) return null;
+    final cached = _decodedJobs[id];
+    if (cached != null && cached.raw == raw) return cached.job;
     return _jobFromRaw(raw);
   }
 
@@ -408,12 +441,21 @@ class AiAnalysisQueueRepository {
     final prefs = await SharedPreferences.getInstance();
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     final jobs = <AiAnalysisJob>[];
+    var decodedJobs = 0;
     for (final id in index.toSet()) {
+      if (++decodedJobs % 16 == 0) await Future<void>.delayed(Duration.zero);
       final key = '$_prefix$id';
       final raw = _safeGetString(prefs, key);
       if (raw == null) continue;
+      final cached = _decodedJobs[id];
+      if (cached != null && cached.raw == raw) {
+        jobs.add(cached.job);
+        continue;
+      }
       try {
-        final decoded = jsonDecode(raw);
+        final decoded = kIsWeb && raw.length > 32768
+            ? await decodeJsonInBackground(raw)
+            : jsonDecode(raw);
         if (decoded is! Map<String, dynamic>) {
           await prefs.remove(key);
           continue;
@@ -423,11 +465,14 @@ class AiAnalysisQueueRepository {
           await prefs.remove(key);
           continue;
         }
+        _decodedJobs[id] = (raw: raw, job: job);
         jobs.add(job);
       } on Object {
         await prefs.remove(key);
       }
     }
+    final liveIds = jobs.map((job) => job.id).toSet();
+    _decodedJobs.removeWhere((id, _) => !liveIds.contains(id));
     final repairedIndex = jobs.map((job) => job.id).toList();
     final storedIndex = prefs.get(_indexKey);
     if (storedIndex != null &&
@@ -453,14 +498,13 @@ class AiAnalysisQueueRepository {
   }
 
   Future<AiAnalysisQueueSnapshot> snapshot({bool liveDisplay = false}) async {
-    await markStaleRunningIncomplete();
     final jobs = await listJobs();
     final paused = await isPaused();
     final runningJob = jobs
         .where((job) => job.state == AiAnalysisJobState.running)
         .firstOrNull;
     if (liveDisplay && runningJob != null) {
-      return AiAnalysisQueueSnapshot(
+      return _displaySnapshot(
         jobs: jobs,
         currentJob: runningJob,
         isPaused: paused,
@@ -476,7 +520,7 @@ class AiAnalysisQueueRepository {
             return job.state == AiAnalysisJobState.running ||
                 (job.canRun && !dependencyReasons.containsKey(job.id));
           }).firstOrNull;
-    return AiAnalysisQueueSnapshot(
+    return _displaySnapshot(
       jobs: jobs,
       currentJob: currentJob,
       isPaused: paused,
@@ -487,7 +531,6 @@ class AiAnalysisQueueRepository {
   /// Lightweight view for the live queue page. Dependency diagnostics can
   /// scan every diary and summary, so they are reserved for the debug page.
   Future<AiAnalysisQueueSnapshot> snapshotForDisplay() async {
-    await markStaleRunningIncomplete();
     final jobs = await listJobs();
     final paused = await isPaused();
     final currentJob = paused
@@ -498,12 +541,42 @@ class AiAnalysisQueueRepository {
             .where(
                 (job) => job.state == AiAnalysisJobState.running || job.canRun)
             .firstOrNull;
-    return AiAnalysisQueueSnapshot(
+    return _displaySnapshot(
       jobs: jobs,
       currentJob: currentJob,
       isPaused: paused,
       dependencyReasons: const {},
     );
+  }
+
+  Future<AiAnalysisQueueSnapshot> _displaySnapshot({
+    required List<AiAnalysisJob> jobs,
+    AiAnalysisJob? currentJob,
+    required bool isPaused,
+    required Map<String, String> dependencyReasons,
+  }) async {
+    Duration? estimate;
+    if (kIsWeb &&
+        jobs.any(
+            (job) => job.canRun || job.state == AiAnalysisJobState.running)) {
+      final prefs = await SharedPreferences.getInstance();
+      final rawJobs = <String>[];
+      for (final job in jobs) {
+        final raw = _safeGetString(prefs, '$_prefix${job.id}');
+        if (raw != null) rawJobs.add(raw);
+      }
+      final milliseconds =
+          await runAiCpuTask({'operation': 'estimate', 'jobs': rawJobs})
+              as int?;
+      if (milliseconds != null) estimate = Duration(milliseconds: milliseconds);
+    }
+    return AiAnalysisQueueSnapshot(
+        jobs: jobs,
+        currentJob: currentJob,
+        isPaused: isPaused,
+        dependencyReasons: dependencyReasons,
+        estimateComputed: kIsWeb,
+        computedEstimate: estimate);
   }
 
   Future<AiAnalysisJob?> nextRunnableJob() async {

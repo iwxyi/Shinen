@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 
@@ -219,27 +221,134 @@ class OfficialAiService {
     return vector;
   }
 
-  Future<String> chat(OfficialAiModel model, String message) async {
+  Future<String> chat(OfficialAiModel model, String message) async =>
+      (await chatResult(model, message)).content;
+
+  Future<OfficialAiChatResult> chatResult(
+      OfficialAiModel model, String message) async {
+    return _chatRequest(
+        model,
+        {
+          'message': message,
+          'stream': false,
+        },
+        diagnosticInput: message,
+        requestMode: 'message');
+  }
+
+  Future<OfficialAiChatResult> chatJson(
+    OfficialAiModel model, {
+    required String systemPrompt,
+    required String userPrompt,
+    required int maxCompletionTokens,
+  }) async {
+    final messages = [
+      {'role': 'system', 'content': systemPrompt},
+      {'role': 'user', 'content': userPrompt},
+    ];
+    final diagnosticInput = jsonEncode(messages);
+    return _chatRequest(
+        model,
+        {
+          'messages': messages,
+          'stream': false,
+          'max_completion_tokens': maxCompletionTokens,
+          'response_format': {'type': 'json_object'},
+        },
+        diagnosticInput: diagnosticInput,
+        requestMode: 'json');
+  }
+
+  Future<OfficialAiChatResult> _chatRequest(
+    OfficialAiModel model,
+    Map<String, Object?> requestFields, {
+    required String diagnosticInput,
+    required String requestMode,
+  }) async {
+    final clientRequestId = const Uuid().v4();
+    final startedAt = DateTime.now().toUtc();
+    final elapsed = Stopwatch()..start();
+    final session = await _authenticatedSession();
+    final baseUrl = await const AppAuthRepository().loadBaseUrl();
+    final endpoint = Uri.parse('$baseUrl/api/ai/chat')
+        .replace(userInfo: '', query: '', fragment: '')
+        .toString();
     final response = await _backend.post(
       '/api/ai/chat',
       authenticated: true,
-      extraHeaders: {'Idempotency-Key': const Uuid().v4()},
+      extraHeaders: {'Idempotency-Key': clientRequestId},
       timeout: const Duration(seconds: 75),
       body: {
-        'appId': (await _authenticatedSession()).appId,
+        'appId': session.appId,
         'model': model.id,
         if (model.platformId != null) 'platformId': model.platformId,
         if (model.providerCode != null) 'providerCode': model.providerCode,
-        'message': message,
-        'stream': false,
+        ...requestFields,
       },
     );
     final content = response['content'];
     if (content is! String || content.trim().isEmpty) {
       throw const FormatException('官方 AI 返回内容为空');
     }
-    return content;
+    elapsed.stop();
+    return OfficialAiChatResult(content, {
+      'clientRequestId': clientRequestId,
+      'endpoint': endpoint,
+      'method': 'POST',
+      'appId': session.appId,
+      'startedAt': startedAt.toIso8601String(),
+      'receivedAt': DateTime.now().toUtc().toIso8601String(),
+      'elapsedMs': elapsed.elapsedMilliseconds,
+      'requestMode': requestMode,
+      'requestFields': requestFields.keys.toList()..sort(),
+      'messageChars': diagnosticInput.length,
+      'messageUtf8Bytes': utf8.encode(diagnosticInput).length,
+      'messageSha256': sha256.convert(utf8.encode(diagnosticInput)).toString(),
+      'contentChars': content.length,
+      'contentUtf8Bytes': utf8.encode(content).length,
+      'contentSha256': sha256.convert(utf8.encode(content)).toString(),
+      'responseKeys': response.keys.toList()..sort(),
+      'missingServerDiagnostics': [
+        for (final key in [
+          'status',
+          'incomplete_details',
+          'finish_reason',
+          'output',
+          'max_output_tokens',
+          'text'
+        ])
+          if (!response.containsKey(key)) key,
+      ],
+      for (final key in [
+        'requestId',
+        'providerRequestId',
+        'model',
+        'platformId',
+        'providerCode',
+        'finish_reason',
+        'finishReason',
+        'stop_reason',
+        'status',
+        'incomplete_details',
+        'incompleteDetails',
+        'max_output_tokens',
+        'max_tokens',
+        'max_completion_tokens',
+        'output',
+        'text',
+        'refusal',
+        'error'
+      ])
+        if (response[key] != null) key: response[key],
+      if (response['usage'] is Map) 'usage': response['usage'],
+    });
   }
+}
+
+class OfficialAiChatResult {
+  const OfficialAiChatResult(this.content, this.metadata);
+  final String content;
+  final Map<String, dynamic> metadata;
 }
 
 class OfficialAiModel {

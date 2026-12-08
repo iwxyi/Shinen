@@ -30,6 +30,7 @@ import 'package:trace_stone/data/models/period_summary.dart';
 import 'package:trace_stone/data/models/stone_task.dart';
 import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/data/repositories/ai_analysis_queue_repository.dart';
+import 'package:trace_stone/data/repositories/ai_analysis_queue_bus.dart';
 import 'package:trace_stone/data/repositories/ai_embedding_repository.dart';
 import 'package:trace_stone/data/repositories/ai_feedback_repository.dart';
 import 'package:trace_stone/data/repositories/ai_prompt_trace_repository.dart';
@@ -2651,6 +2652,71 @@ void main() {
   });
 
   group('AiAnalysisQueueRepository', () {
+    test('display snapshots never fail a running task based on its age',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const repository = AiAnalysisQueueRepository();
+      final old = DateTime.now().subtract(const Duration(minutes: 11));
+      final job = AiAnalysisJob(
+          id: 'display-running',
+          entryId: 'display-running',
+          pipelineVersion: 1,
+          state: AiAnalysisJobState.running,
+          currentStage: AiAnalysisStage.embedding,
+          createdAt: old,
+          updatedAt: old);
+      await repository.saveJob(job);
+      expect((await repository.snapshot()).currentJob?.id, job.id);
+      expect((await repository.snapshotForDisplay()).currentJob?.id, job.id);
+      expect(
+          (await repository.getJob(job.id))?.state, AiAnalysisJobState.running);
+    });
+
+    test('queue listeners are notified only for state and stage changes',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const repository = AiAnalysisQueueRepository();
+      final now = DateTime(2026, 12, 7);
+      final initialVersion = AiAnalysisQueueBus.version.value;
+      final initialProgress = AiAnalysisQueueBus.progressVersion.value;
+      final job = AiAnalysisJob(
+          id: 'notify-job',
+          entryId: 'notify-job',
+          pipelineVersion: 1,
+          state: AiAnalysisJobState.pending,
+          currentStage: AiAnalysisStage.queued,
+          createdAt: now,
+          updatedAt: now);
+      await repository.saveJob(job);
+      expect(AiAnalysisQueueBus.version.value, initialVersion + 1);
+      final versionAfterEnqueue = AiAnalysisQueueBus.version.value;
+      final progressAfterEnqueue = AiAnalysisQueueBus.progressVersion.value;
+      await repository.saveJob(job
+          .copyWith(updatedAt: now.add(const Duration(seconds: 1)), stageLogs: [
+        AiAnalysisStageLog(
+            stage: AiAnalysisStage.queued,
+            startedAt: now,
+            message: 'queued metadata updated')
+      ]));
+      expect(AiAnalysisQueueBus.version.value, versionAfterEnqueue);
+      expect(AiAnalysisQueueBus.progressVersion.value, progressAfterEnqueue);
+      await repository.saveJob(job.copyWith(
+          state: AiAnalysisJobState.running,
+          currentStage: AiAnalysisStage.preparing,
+          updatedAt: now));
+      expect(AiAnalysisQueueBus.version.value, versionAfterEnqueue + 1);
+      expect(
+          AiAnalysisQueueBus.progressVersion.value, progressAfterEnqueue + 1);
+      final versionAfterStart = AiAnalysisQueueBus.version.value;
+      await repository.saveJob(job.copyWith(
+          state: AiAnalysisJobState.running,
+          currentStage: AiAnalysisStage.embedding,
+          updatedAt: now));
+      expect(AiAnalysisQueueBus.version.value, versionAfterStart);
+      expect(
+          AiAnalysisQueueBus.progressVersion.value, progressAfterEnqueue + 2);
+    });
+
     test('job round trips stage logs and reads legacy jobs', () {
       final date = DateTime(2026, 7, 3);
       final job = AiAnalysisJob(

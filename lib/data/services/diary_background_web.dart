@@ -138,10 +138,26 @@ Future<List<Map<String, dynamic>>> splitTextInBackground(
   return values.map((row) => Map<String, dynamic>.from(row as Map)).toList();
 }
 
+Future<List<String>> findEmbeddingIdsInBackground(
+    List<String> records, String entryId) async {
+  final values = await _run('embeddingIds', records, payload: entryId) as List;
+  return values.cast<String>();
+}
+
 const _source = r'''
 self.onmessage = function(event) {
   try {
     const task = event.data;
+    if (task.operation === 'embeddingIds') {
+      const ids = [];
+      for (const raw of task.records) {
+        try {
+          const value = JSON.parse(raw);
+          if (value && value.entryId === task.payload && typeof value.id === 'string') ids.push(value.id);
+        } catch (_) { /* Ignore corrupt legacy records. */ }
+      }
+      self.postMessage({id:task.id,value:ids});return;
+    }
     if(task.operation==='text'){
       const regex=new RegExp(task.records[1]);let year=JSON.parse(task.records[2]),prev=null,current=null,body=[];const rows=[];
       function flush(){if(current){current.body=body.join('\n').trim();rows.push(current);}body=[];}

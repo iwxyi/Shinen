@@ -10,6 +10,7 @@ import '../models/diary_segment.dart';
 import '../models/entry_summary.dart';
 import '../models/period_summary.dart';
 import '../repositories/ai_analysis_queue_repository.dart';
+import '../repositories/ai_analysis_queue_bus.dart';
 import '../repositories/ai_embedding_repository.dart';
 import '../repositories/ai_retrieval_trace_repository.dart';
 import '../repositories/diary_repository.dart';
@@ -19,6 +20,7 @@ import '../repositories/period_summary_repository.dart';
 import 'diary_analysis_service.dart';
 import 'embedding_service.dart';
 import 'entry_summary_service.dart';
+import 'ai_cpu_background.dart';
 import 'ai_client_service.dart';
 import 'ai_embedding_text_builder.dart';
 import 'ai_user_profile_service.dart';
@@ -68,9 +70,8 @@ class AiAnalysisQueueRunner {
 
   static Future<void>? _activeRun;
   static DateTime? _activeRunStartedAt;
-  static const _orphanedRunAge = Duration(seconds: 15);
   static const _defaultInsightStageTimeout = Duration(minutes: 2);
-  static const _defaultJobExecutionTimeout = Duration(seconds: 90);
+  static const _defaultJobExecutionTimeout = Duration(minutes: 5);
 
   static bool get isRunning => _activeRun != null;
 
@@ -224,21 +225,9 @@ class AiAnalysisQueueRunner {
     while (true) {
       final activeRun = _activeRun;
       if (activeRun != null) {
-        final startedAt = _activeRunStartedAt;
-        final hasRunLongEnoughToVerify = startedAt == null ||
-            DateTime.now().difference(startedAt) >= _orphanedRunAge;
-        if (hasRunLongEnoughToVerify) {
-          final snapshot = await _queueRepository.snapshot();
-          final hasPersistedRunningJob = snapshot.jobs
-              .any((job) => job.state == AiAnalysisJobState.running);
-          if (!hasPersistedRunningJob && identical(_activeRun, activeRun)) {
-            throw StateError(
-              'AI 队列执行状态异常：内存执行器已运行超过 '
-              '${_orphanedRunAge.inSeconds} 秒，但没有任何持久化的运行中任务。'
-              '请复制开发者队列审计以便排查。',
-            );
-          }
-        }
+        // A queue drain legitimately has gaps with no persisted running job
+        // (configuration, dependencies and transitions). Joining must not scan
+        // or mutate its persisted state, nor mistake queue age for job liveness.
         await activeRun;
         continue;
       }
@@ -273,9 +262,12 @@ class AiAnalysisQueueRunner {
         await _runJob(job).timeout(
           _jobExecutionTimeout,
           onTimeout: () async {
+            final current = await _queueRepository.getJob(job.id);
+            final stage = current?.currentStage.name ?? job.currentStage.name;
             final message = '队列任务超时（${_jobExecutionTimeout.inSeconds} 秒）：'
                 '任务长时间未完成，已暂停队列。'
-                '请复制阶段日志和 aiRequest 诊断。';
+                'jobId=${job.id}；type=${job.type.name}；stage=$stage；'
+                'aiRequest=${AiClientService.debugRequestState}';
             await _failJob(job, message);
             throw StateError(message);
           },
@@ -445,7 +437,7 @@ class AiAnalysisQueueRunner {
       if (segments.isEmpty || staleArtifacts) {
         var segmentMessage = staleArtifacts ? '日记已更新，重建日记片段' : '拆分日记片段';
         try {
-          segments = _summaryService.buildSegments(entry);
+          segments = await _buildSegments(entry);
         } on Object catch (error) {
           segments = _fallbackSegments(entry);
           segmentMessage = '日记片段拆分失败，使用全文片段';
@@ -498,7 +490,7 @@ class AiAnalysisQueueRunner {
       if (summary == null || staleArtifacts) {
         var summaryMessage = staleArtifacts ? '日记已更新，重建摘要包' : '生成摘要包';
         try {
-          summary = _summaryService.buildSummary(entry, segments);
+          summary = await _buildSummary(entry, segments);
         } on Object catch (error) {
           summary = _fallbackSummary(entry, segments);
           summaryMessage = '摘要生成失败，使用正文预览';
@@ -566,7 +558,7 @@ class AiAnalysisQueueRunner {
             embeddingIds: embeddingIds,
             clearLastError: true,
           );
-          await _saveEmbeddings(entry, summary, segments);
+          await _saveEmbeddings(entry, summary, segments, jobId: job.id);
         } else {
           await _saveStage(
             job,
@@ -752,8 +744,8 @@ class AiAnalysisQueueRunner {
       final staleArtifacts = summary != null &&
           !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt);
       if (segments.isEmpty || summary == null || staleArtifacts) {
-        segments = _summaryService.buildSegments(entry);
-        summary = _summaryService.buildSummary(entry, segments);
+        segments = await _buildSegments(entry);
+        summary = await _buildSummary(entry, segments);
         await _summaryRepository.saveSegments(entry.id, segments);
         await _summaryRepository.saveSummary(summary);
         await _saveStage(
@@ -790,7 +782,7 @@ class AiAnalysisQueueRunner {
         embeddingIds: embeddingIds,
         clearLastError: true,
       );
-      await _saveEmbeddings(entry, summary, segments);
+      await _saveEmbeddings(entry, summary, segments, jobId: job.id);
       completedStages =
           _markCompleted(completedStages, AiAnalysisStage.embedding);
       completedStages =
@@ -906,21 +898,25 @@ class AiAnalysisQueueRunner {
     );
     var summaryCount = 0;
     var segmentCount = 0;
+    AiQueueProgressBus.report(
+        job.id, 'segmenting', '补齐摘要和片段', 0, targetEntries.length);
     for (final entry in targetEntries) {
       var summary = await _summaryRepository.getSummary(entry.id);
       var segments = await _summaryRepository.listSegments(entry.id);
       final stale = summary != null &&
           !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt);
       if (segments.isEmpty || stale) {
-        segments = _summaryService.buildSegments(entry);
+        segments = await _buildSegments(entry);
         await _summaryRepository.saveSegments(entry.id, segments);
       }
       if (summary == null || stale) {
-        summary = _summaryService.buildSummary(entry, segments);
+        summary = await _buildSummary(entry, segments);
         await _summaryRepository.saveSummary(summary);
       }
       summaryCount++;
       segmentCount += segments.length;
+      AiQueueProgressBus.report(
+          job.id, 'segmenting', '补齐摘要和片段', summaryCount, targetEntries.length);
     }
     completedStages = _markCompleted(
       completedStages,
@@ -937,6 +933,9 @@ class AiAnalysisQueueRunner {
       clearLastError: true,
     );
     var embeddingCount = 0;
+    var preparedEntries = 0;
+    AiQueueProgressBus.report(
+        job.id, 'embedding', '补齐相似记忆索引', 0, targetEntries.length);
     for (final entry in targetEntries) {
       final summary = await _summaryRepository.getSummary(entry.id);
       final segments = await _summaryRepository.listSegments(entry.id);
@@ -946,6 +945,8 @@ class AiAnalysisQueueRunner {
         await _saveEmbeddings(entry, summary, segments);
       }
       embeddingCount += 2 + segments.length;
+      AiQueueProgressBus.report(job.id, 'embedding', '补齐相似记忆索引',
+          ++preparedEntries, targetEntries.length);
     }
     completedStages = _markCompleted(
       completedStages,
@@ -1351,11 +1352,41 @@ class AiAnalysisQueueRunner {
     return next.sublist(next.length - 80);
   }
 
+  Future<List<DiarySegment>> _buildSegments(DiaryEntry entry) async {
+    if (!kIsWeb) return _summaryService.buildSegments(entry);
+    final rows =
+        await runAiCpuTask({'operation': 'segments', 'entry': entry.toJson()})
+            as List;
+    final segments = <DiarySegment>[];
+    for (var i = 0; i < rows.length; i++) {
+      if (i % 16 == 0) await Future<void>.delayed(Duration.zero);
+      segments.add(DiarySegment.fromJson(rows[i] as Map<String, dynamic>));
+    }
+    return segments;
+  }
+
+  Future<EntrySummary> _buildSummary(
+      DiaryEntry entry, List<DiarySegment> segments) async {
+    if (!kIsWeb) return _summaryService.buildSummary(entry, segments);
+    final result = await runAiCpuTask({
+      'operation': 'summary',
+      'entry': entry.toJson(),
+      'segments': segments.map((s) => s.toJson()).toList()
+    });
+    return EntrySummary.fromJson(result as Map<String, dynamic>);
+  }
+
   Future<void> _saveEmbeddings(
-    DiaryEntry entry,
-    EntrySummary summary,
-    List<DiarySegment> segments,
-  ) async {
+      DiaryEntry entry, EntrySummary summary, List<DiarySegment> segments,
+      {String? jobId}) async {
+    var completed = 0;
+    void report() {
+      if (jobId != null)
+        AiQueueProgressBus.report(
+            jobId, 'embedding', '建立相似记忆索引', completed, 2 + segments.length);
+    }
+
+    report();
     await _embeddingRepository.deleteForEntry(entry.id);
     await _saveEmbedding(
       entryId: entry.id,
@@ -1363,12 +1394,16 @@ class AiAnalysisQueueRunner {
       sourceId: entry.id,
       text: _embeddingTextBuilder.entryText(entry, summary),
     );
+    completed++;
+    report();
     await _saveEmbedding(
       entryId: entry.id,
       sourceType: AiEmbeddingSourceType.summary,
       sourceId: entry.id,
       text: _embeddingTextBuilder.summaryText(summary),
     );
+    completed++;
+    report();
     for (final segment in segments) {
       await _saveEmbedding(
         entryId: entry.id,
@@ -1376,6 +1411,8 @@ class AiAnalysisQueueRunner {
         sourceId: segment.id,
         text: _embeddingTextBuilder.segmentText(segment),
       );
+      completed++;
+      report();
     }
   }
 

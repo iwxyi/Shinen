@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show kIsWeb, ValueListenable;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, ValueListenable, ValueNotifier;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -12,6 +13,7 @@ import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_entry.dart';
+import '../../../data/utils/diary_queue_display.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/period_summary.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
@@ -69,8 +71,12 @@ class _TodayPageState extends State<TodayPage> {
   late Future<Map<String, String>> _allDatesFuture =
       repository.listEntryDates();
   late Future<List<DiaryEntry>> _entriesFuture = _loadTodayEntries();
-  late Future<AiAnalysisQueueSnapshot> _queueSnapshotFuture =
-      queueRepository.snapshot();
+  late final _queueSnapshot = ValueNotifier<Future<AiAnalysisQueueSnapshot>>(
+      queueRepository.snapshot(liveDisplay: true));
+  Future<AiAnalysisQueueSnapshot> get _queueSnapshotFuture =>
+      _queueSnapshot.value;
+  set _queueSnapshotFuture(Future<AiAnalysisQueueSnapshot> future) =>
+      _queueSnapshot.value = future;
   late Future<_PendingSummaryData> _pendingSummaryFuture =
       _loadPendingSummaryData();
   late Future<_TodayProgressData> _todayProgressFuture =
@@ -83,6 +89,8 @@ class _TodayPageState extends State<TodayPage> {
   bool _isEnqueueingSummaries = false;
   String? _queueActionDebug;
   Timer? _queueRefreshTimer;
+  bool _refreshPeriodSummaryForQueue = false;
+  bool _refreshAnalysisForQueue = false;
   String? _summaryQueueState;
   String? _analysisEntryId;
   Future<_AnalysisData>? _analysisFuture;
@@ -93,6 +101,7 @@ class _TodayPageState extends State<TodayPage> {
     widget.activity?.addListener(_flushRefresh);
     DiaryChangeBus.version.addListener(_refreshEntries);
     AiAnalysisQueueBus.version.addListener(_refreshQueue);
+    AiAnalysisQueueBus.progressVersion.addListener(_refreshQueue);
     unawaited(_runQueuedAnalysis());
   }
 
@@ -102,6 +111,8 @@ class _TodayPageState extends State<TodayPage> {
     _queueRefreshTimer?.cancel();
     DiaryChangeBus.version.removeListener(_refreshEntries);
     AiAnalysisQueueBus.version.removeListener(_refreshQueue);
+    AiAnalysisQueueBus.progressVersion.removeListener(_refreshQueue);
+    _queueSnapshot.dispose();
     super.dispose();
   }
 
@@ -128,6 +139,19 @@ class _TodayPageState extends State<TodayPage> {
       repository.getEntriesForDate(DateTime.now());
 
   void _refreshQueue() {
+    final change = AiAnalysisQueueBus.change.value;
+    _refreshAnalysisForQueue = _refreshAnalysisForQueue ||
+        change == null ||
+        change.generic ||
+        (change.jobId == _analysisEntryId &&
+            (change.state == 'completed' || change.state == 'failed'));
+    _refreshPeriodSummaryForQueue = _refreshPeriodSummaryForQueue ||
+        change == null ||
+        change.generic ||
+        change.jobType == 'monthSummary' ||
+        change.jobType == 'yearSummary' ||
+        (change.jobType == 'diary' &&
+            (change.state == 'completed' || change.state == 'failed'));
     if (kIsWeb) {
       _queueRefreshTimer ??= Timer(const Duration(milliseconds: 100), () {
         _queueRefreshTimer = null;
@@ -146,11 +170,16 @@ class _TodayPageState extends State<TodayPage> {
     }
     _queueDirty = false;
     final snapshot = queueRepository.snapshot(liveDisplay: true);
-    setState(() {
-      _queueSnapshotFuture = snapshot;
+    if (_refreshAnalysisForQueue) {
+      _refreshAnalysisForQueue = false;
       _analysisFuture = null;
-    });
-    unawaited(_refreshSummaryForQueue(snapshot));
+    }
+    // Progress updates rebuild the queue card, not the whole Today page.
+    _queueSnapshotFuture = snapshot;
+    if (_refreshPeriodSummaryForQueue) {
+      _refreshPeriodSummaryForQueue = false;
+      unawaited(_refreshSummaryForQueue(snapshot));
+    }
   }
 
   Future<void> _refreshSummaryForQueue(
@@ -175,7 +204,6 @@ class _TodayPageState extends State<TodayPage> {
     if (state == _summaryQueueState) return;
     setState(() {
       _summaryQueueState = state;
-      _analysisFuture = null;
       _pendingSummaryFuture = _loadPendingSummaryData(snapshot: request);
     });
   }
@@ -205,13 +233,10 @@ class _TodayPageState extends State<TodayPage> {
     }
   }
 
-  Future<void> _runQueuedAnalysis({bool rethrowError = false}) async {
+  Future<void> _runQueuedAnalysis() async {
     try {
       await queueRunner.processUntilIdle();
-    } on Object catch (error, stackTrace) {
-      if (rethrowError) {
-        Error.throwWithStackTrace(error, stackTrace);
-      }
+    } on Object catch (error) {
       if (!mounted) return;
       setState(() {
         _queueActionDebug = '队列执行失败：$error';
@@ -248,25 +273,20 @@ class _TodayPageState extends State<TodayPage> {
     setState(() {
       _isContinuingQueue = true;
       _queueActionDebug = '继续按钮已触发，正在恢复队列...';
-      _queueSnapshotFuture = queueRepository.snapshot();
+      _queueSnapshotFuture = queueRepository.snapshot(liveDisplay: true);
     });
     try {
       await const AiClientService().loadConfig();
       if (!mounted) return;
       await queueRepository.setPaused(false);
-      final repaired = await queueRepository.enqueueMissingPeriodDependencies();
-      if (!mounted) return;
-      if (repaired > 0) {
-        setState(() {
-          _queueSnapshotFuture = queueRepository.snapshot();
-        });
-      }
-      await _runQueuedAnalysis(rethrowError: true);
-      final latest = await queueRepository.snapshot();
+      // The runner repairs dependencies after existing runnable work is drained.
       if (!mounted) return;
       setState(() {
-        _queueActionDebug = _queueContinueResult(repaired, latest);
+        _queueActionDebug = '队列已恢复，正在后台整理';
       });
+      // Button activity ends when the command is accepted, not when the
+      // entire queue finishes. Pause and resume remain available meanwhile.
+      unawaited(_runQueuedAnalysis());
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
@@ -279,31 +299,10 @@ class _TodayPageState extends State<TodayPage> {
       if (mounted) {
         setState(() {
           _isContinuingQueue = false;
-          _queueSnapshotFuture = queueRepository.snapshot();
+          _queueSnapshotFuture = queueRepository.snapshot(liveDisplay: true);
         });
       }
     }
-  }
-
-  String _queueContinueResult(int repaired, AiAnalysisQueueSnapshot snapshot) {
-    final firstDependency = snapshot.dependencyReasons.values.firstOrNull;
-    final next = snapshot.currentJob;
-    final dependencyJob = snapshot.dependencyReasons.keys
-        .map((id) => snapshot.jobs.where((job) => job.id == id).firstOrNull)
-        .firstOrNull;
-    final parts = [
-      if (repaired > 0) '已补齐 $repaired 个依赖任务' else '没有新增依赖任务',
-      'runnable=${snapshot.runnableCount}',
-      'waiting=${snapshot.waitingCount}',
-      'blocked=${snapshot.dependencyReasons.length}',
-      'runner=${AiAnalysisQueueRunner.debugRunState}',
-      'aiRequest=${AiClientService.debugRequestState}',
-      if (next != null)
-        'next=${next.id}/${next.state.name}/${next.currentStage.name}',
-      if (dependencyJob != null) 'blockedJob=${dependencyJob.id}',
-      if (firstDependency != null) 'reason=$firstDependency',
-    ];
-    return parts.join('；');
   }
 
   Future<void> _toggleQueuePaused(bool paused) async {
@@ -561,7 +560,7 @@ class _TodayPageState extends State<TodayPage> {
       if (mounted) {
         setState(() {
           _isEnqueueingSummaries = false;
-          _queueSnapshotFuture = queueRepository.snapshot();
+          _queueSnapshotFuture = queueRepository.snapshot(liveDisplay: true);
           _pendingSummaryFuture = _loadPendingSummaryData();
         });
       }
@@ -569,35 +568,38 @@ class _TodayPageState extends State<TodayPage> {
   }
 
   Widget _buildQueueCard(DiaryEntry? entry) {
-    return FutureBuilder<AiAnalysisQueueSnapshot>(
-      future: _queueSnapshotFuture,
-      builder: (context, snapshot) {
-        final queue = snapshot.data;
-        if (queue == null || !queue.hasVisibleWork) {
-          return entry == null
-              ? const SizedBox.shrink()
-              : _buildAnalysisCard(entry);
-        }
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            FutureBuilder<bool>(
-              future: _developerModeFuture,
-              builder: (context, developerSnapshot) => _AiQueueCard(
-                snapshot: queue,
-                isContinuing: _isContinuingQueue,
-                developerMode: developerSnapshot.data ?? false,
-                actionDebug: _queueActionDebug,
-                onContinue: _continueQueue,
-                onRetry: _retryQueue,
-                onPauseChanged: _toggleQueuePaused,
+    return ValueListenableBuilder<Future<AiAnalysisQueueSnapshot>>(
+      valueListenable: _queueSnapshot,
+      builder: (context, future, _) => FutureBuilder<AiAnalysisQueueSnapshot>(
+        future: future,
+        builder: (context, snapshot) {
+          final queue = snapshot.data;
+          if (queue == null || !queue.hasVisibleWork) {
+            return entry == null
+                ? const SizedBox.shrink()
+                : _buildAnalysisCard(entry);
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              FutureBuilder<bool>(
+                future: _developerModeFuture,
+                builder: (context, developerSnapshot) => _AiQueueCard(
+                  snapshot: queue,
+                  isContinuing: _isContinuingQueue,
+                  developerMode: developerSnapshot.data ?? false,
+                  actionDebug: _queueActionDebug,
+                  onContinue: _continueQueue,
+                  onRetry: _retryQueue,
+                  onPauseChanged: _toggleQueuePaused,
+                ),
               ),
-            ),
-            const SizedBox(height: 16),
-            if (entry != null) _buildAnalysisCard(entry, resultOnly: true),
-          ],
-        );
-      },
+              const SizedBox(height: 16),
+              if (entry != null) _buildAnalysisCard(entry, resultOnly: true),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -1327,249 +1329,251 @@ class _DiaryPreviewCard extends StatelessWidget {
   }
 }
 
-class _AiQueueCard extends StatelessWidget {
-  const _AiQueueCard({
-    required this.snapshot,
-    required this.isContinuing,
-    required this.developerMode,
-    required this.actionDebug,
-    required this.onContinue,
-    required this.onRetry,
-    required this.onPauseChanged,
-  });
-
+class _AiQueueCard extends StatefulWidget {
+  const _AiQueueCard(
+      {required this.snapshot,
+      required this.isContinuing,
+      required this.developerMode,
+      required this.actionDebug,
+      required this.onContinue,
+      required this.onRetry,
+      required this.onPauseChanged});
   final AiAnalysisQueueSnapshot snapshot;
   final bool isContinuing;
   final bool developerMode;
   final String? actionDebug;
   final Future<void> Function() onContinue;
   final VoidCallback onRetry;
-  final Future<void> Function(bool paused) onPauseChanged;
+  final Future<void> Function(bool) onPauseChanged;
+
+  @override
+  State<_AiQueueCard> createState() => _AiQueueCardState();
+}
+
+class _AiQueueCardState extends State<_AiQueueCard> {
+  bool _showCounts = false;
+  AiAnalysisQueueSnapshot get snapshot => widget.snapshot;
+  bool get isContinuing => widget.isContinuing;
+  bool get developerMode => widget.developerMode;
+  String? get actionDebug => widget.actionDebug;
+  Future<void> Function() get onContinue => widget.onContinue;
+  VoidCallback get onRetry => widget.onRetry;
+  Future<void> Function(bool) get onPauseChanged => widget.onPauseChanged;
 
   @override
   Widget build(BuildContext context) {
-    final job = snapshot.currentJob;
     final theme = Theme.of(context);
-    final hasRunning = AiAnalysisQueueRunner.isRunning ||
+    final jobs = snapshot.jobs;
+    final job = snapshot.currentJob ?? jobs.where((j) => j.canRun).firstOrNull;
+    final running = AiAnalysisQueueRunner.isRunning ||
         job?.state == AiAnalysisJobState.running;
-    final hasFailed = snapshot.failedCount > 0 && !hasRunning;
-    final failedJob = hasFailed ? snapshot.firstFailedJob : null;
-    final isResuming = job?.state == AiAnalysisJobState.incomplete;
-    final hasVisibleWork = snapshot.hasVisibleWork;
-    final dependencyReason = snapshot.dependencyReasons.values.firstOrNull;
-    final hasFailedDependency = dependencyReason?.contains('整理失败') ?? false;
-    final title = snapshot.isPaused
-        ? '记忆整理已暂停'
-        : hasFailed
-            ? '有日记整理失败'
-            : isResuming
-                ? '继续整理记忆'
-                : job == null
-                    ? (hasVisibleWork ? '记忆整理等待继续' : '暂无待整理记忆')
-                    : '正在整理记忆';
-    final stage = hasFailedDependency
-        ? '等待失败的日记重试'
-        : job?.stageLabel ??
-            failedJob?.stageLabel ??
-            dependencyReason ??
-            (hasVisibleWork ? '等待继续' : '当前没有新的整理任务');
-    final errorText = job?.lastError ?? failedJob?.lastError;
-    final waiting = snapshot.waitingCount;
-    final currentBatch = job == null ? null : snapshot.batchForJob(job.id);
-    final continueOnly = !snapshot.isPaused && !hasRunning && hasVisibleWork;
-    final canPauseRunningQueue =
-        isContinuing && hasRunning && !snapshot.isPaused;
-    final primaryActionLabel = canPauseRunningQueue
-        ? '暂停'
-        : isContinuing
-            ? '继续中'
-            : snapshot.isPaused || continueOnly
-                ? '继续'
-                : '暂停';
-    final primaryAction = canPauseRunningQueue
-        ? () => onPauseChanged(true)
-        : snapshot.isPaused || continueOnly
-            ? onContinue
-            : () => onPauseChanged(true);
-    final totalActive = snapshot.runnableCount +
-        (job?.state == AiAnalysisJobState.running ? 1 : 0);
-    final batchProgress = job == null
-        ? ''
-        : currentBatch != null
-            ? '已完成 ${currentBatch.completedCount}/${currentBatch.totalCount} 篇'
-            : totalActive <= 0
-                ? ''
-                : '已完成 ${snapshot.completedCount}/${snapshot.totalTrackedCount} 篇';
-    final progress = job == null
-        ? 0.0
-        : (job.completedStages.length / _pipelineStageCount).clamp(0.0, 1.0);
-    final metrics = _pendingMetrics();
-
-    return _HomeCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                hasFailed
-                    ? Icons.error_outline
-                    : Icons.auto_awesome_motion_outlined,
-                color: hasFailed
-                    ? theme.colorScheme.error
-                    : theme.colorScheme.primary,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(title,
-                    style: const TextStyle(
-                        fontSize: 18, fontWeight: FontWeight.w600)),
-              ),
-              TextButton(
-                onPressed: isContinuing && !canPauseRunningQueue
-                    ? null
-                    : primaryAction,
-                child: isContinuing && !canPauseRunningQueue
-                    ? Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(primaryActionLabel),
-                        ],
-                      )
-                    : Text(primaryActionLabel),
-              ),
-              if (hasFailed)
-                TextButton(
-                  onPressed: isContinuing ? null : onRetry,
-                  child: const Text('重试'),
-                ),
-            ],
-          ),
-          if (metrics.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final metric in metrics)
-                  _AiQueueMetricChip(metric: metric),
-              ],
-            ),
-          ],
-          const SizedBox(height: 10),
-          if (job != null) ...[
-            LinearProgressIndicator(value: progress, minHeight: 3),
-            const SizedBox(height: 10),
-          ],
-          if (batchProgress.isNotEmpty) ...[
-            Text(batchProgress, style: theme.textTheme.bodySmall),
-            const SizedBox(height: 4),
-          ],
-          Text(snapshot.isPaused
-              ? '已暂停，继续后会从当前队列位置整理：${stage ?? '等待处理'}'
-              : isResuming
-                  ? '上次整理被中断，将从已完成阶段继续：${stage ?? '等待处理'}'
-                  : stage ?? '等待处理'),
-          if (snapshot.estimatedRemainingLabel.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Text('预计剩余 ${snapshot.estimatedRemainingLabel}',
-                style: theme.textTheme.bodySmall),
-          ],
-          if (job != null && job.completedStages.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Text(
-              '已完成 ${job.completedStages.length}/$_pipelineStageCount 个阶段',
-              style: theme.textTheme.bodySmall,
-            ),
-          ],
-          if (snapshot.incompleteCount > 0 && !isResuming) ...[
-            const SizedBox(height: 4),
-            Text('有 ${snapshot.incompleteCount} 篇会从中断处恢复。',
-                style: theme.textTheme.bodySmall),
-          ],
-          if (waiting > 0) ...[
-            const SizedBox(height: 4),
-            Text('还有 $waiting 篇等待后台串行继续。', style: theme.textTheme.bodySmall),
-          ],
-          if (errorText != null && errorText.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(errorText,
+    final resume = snapshot.isPaused || !running;
+    final total = jobs.length;
+    final done = snapshot.completedCount;
+    final counts = <String>[];
+    for (final type in AiAnalysisJobType.values) {
+      final items = jobs.where((j) => j.type == type).toList();
+      if (items.isEmpty) continue;
+      final label = switch (type) {
+        AiAnalysisJobType.diary => '日记',
+        AiAnalysisJobType.embeddingRebuild => '相似记忆索引',
+        AiAnalysisJobType.monthSummary => '月总结',
+        AiAnalysisJobType.yearSummary => '年总结',
+        AiAnalysisJobType.userProfile => '画像',
+      };
+      counts.add(
+          '$label ${items.where((j) => j.state == AiAnalysisJobState.completed).length}/${items.length}');
+    }
+    final dependency = snapshot.dependencyReasons.values.firstOrNull;
+    final completion = Semantics(
+      button: true,
+      expanded: _showCounts,
+      child: InkWell(
+        key: const ValueKey('home-queue-counts-toggle'),
+        borderRadius: BorderRadius.circular(6),
+        onTap: () => setState(() => _showCounts = !_showCounts),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text('已完成 $done / $total 项',
                 style: theme.textTheme.bodySmall
-                    ?.copyWith(color: theme.colorScheme.error)),
-          ],
-          if (developerMode) ...[
-            const SizedBox(height: 10),
-            _HomeQueueDebug(
-              snapshot: snapshot,
-              actionDebug: actionDebug,
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  int get _pipelineStageCount => AiAnalysisStage.values
-      .where((stage) =>
-          stage != AiAnalysisStage.queued && stage != AiAnalysisStage.completed)
-      .length;
-
-  List<_AiQueueMetric> _pendingMetrics() {
-    final activeJobs = snapshot.jobs
-        .where((job) => job.state != AiAnalysisJobState.completed)
-        .toList(growable: false);
-    int count(bool Function(AiAnalysisJob job) test) =>
-        activeJobs.where(test).length;
-    return [
-      _AiQueueMetric('日记', count((job) => job.type == AiAnalysisJobType.diary)),
-      _AiQueueMetric('相似度',
-          count((job) => job.type == AiAnalysisJobType.embeddingRebuild)),
-      _AiQueueMetric(
-        '总结',
-        count((job) =>
-            job.type == AiAnalysisJobType.monthSummary ||
-            job.type == AiAnalysisJobType.yearSummary),
-      ),
-      _AiQueueMetric(
-          '画像', count((job) => job.type == AiAnalysisJobType.userProfile)),
-    ].where((metric) => metric.count > 0).toList(growable: false);
-  }
-}
-
-class _AiQueueMetric {
-  const _AiQueueMetric(this.label, this.count);
-
-  final String label;
-  final int count;
-}
-
-class _AiQueueMetricChip extends StatelessWidget {
-  const _AiQueueMetricChip({required this.metric});
-
-  final _AiQueueMetric metric;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.7),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        child: Text(
-          '${metric.label} ${metric.count}',
-          style: theme.textTheme.labelMedium,
+                    ?.copyWith(color: theme.colorScheme.onSurface)),
+            const SizedBox(width: 2),
+            Icon(_showCounts ? Icons.expand_less : Icons.expand_more, size: 16),
+          ]),
         ),
       ),
     );
+    return _HomeCard(
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Icon(Icons.auto_awesome_motion_outlined,
+            color: theme.colorScheme.primary),
+        const SizedBox(width: 10),
+        Expanded(
+            child: Text(snapshot.isPaused ? '整理已暂停' : '后台整理',
+                style: theme.textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w600))),
+        TextButton(
+            onPressed: isContinuing
+                ? null
+                : resume
+                    ? onContinue
+                    : () => onPauseChanged(true),
+            child: Text(isContinuing
+                ? '启动中'
+                : resume
+                    ? '继续'
+                    : '暂停')),
+      ]),
+      const SizedBox(height: 8),
+      if (job != null) ...[
+        _QueueTaskDescription(
+            key: ValueKey(job.id),
+            job: job,
+            paused: snapshot.isPaused,
+            completion: completion),
+      ] else
+        Row(children: [
+          Expanded(
+              child: Text(snapshot.isPaused ? '继续后将从已完成的位置恢复' : '等待可执行的任务',
+                  style: theme.textTheme.bodySmall)),
+          completion,
+        ]),
+      LinearProgressIndicator(
+          value: total == 0 ? 0 : done / total, minHeight: 4),
+      if (_showCounts) ...[
+        const SizedBox(height: 8),
+        Text(counts.join(' · '),
+            key: const ValueKey('home-queue-counts'),
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+      ],
+      if (snapshot.failedCount > 0) ...[
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+              child: Text('${snapshot.failedCount} 项失败',
+                  style: TextStyle(color: theme.colorScheme.error))),
+          TextButton(
+              onPressed: isContinuing ? null : onRetry,
+              child: const Text('重试失败项')),
+        ]),
+      ],
+      if (dependency != null) ...[
+        const SizedBox(height: 8),
+        Text(dependency,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall),
+      ],
+      const SizedBox(height: 12),
+      Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+              onPressed: () =>
+                  Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
+              child: const Text('查看整理详情 →'))),
+      if (developerMode)
+        ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            title: Text('开发者队列诊断', style: theme.textTheme.bodySmall),
+            children: [
+              _HomeQueueDebug(snapshot: snapshot, actionDebug: actionDebug)
+            ]),
+    ]));
+  }
+}
+
+class _QueueTaskDescription extends StatefulWidget {
+  const _QueueTaskDescription(
+      {super.key,
+      required this.job,
+      required this.paused,
+      required this.completion});
+  final AiAnalysisJob job;
+  final bool paused;
+  final Widget completion;
+  @override
+  State<_QueueTaskDescription> createState() => _QueueTaskDescriptionState();
+}
+
+class _QueueTaskDescriptionState extends State<_QueueTaskDescription> {
+  late final Future<DiaryEntry?> _entry =
+      widget.job.type == AiAnalysisJobType.diary ||
+              widget.job.type == AiAnalysisJobType.embeddingRebuild
+          ? const DiaryRepository().getEntryById(widget.job.entryId)
+          : Future.value(null);
+  @override
+  Widget build(BuildContext context) {
+    final job = widget.job;
+    final theme = Theme.of(context);
+    return FutureBuilder<DiaryEntry?>(
+        future: _entry,
+        builder: (context, result) {
+          final entry = result.data;
+          final display = entry == null ? null : diaryQueueDisplay(entry);
+          final date = display?.heading ?? '正在读取日记…';
+          final period =
+              job.targetId.replaceFirst(RegExp(r'^(month:|year:)'), '');
+          final subject = switch (job.type) {
+            AiAnalysisJobType.diary => date,
+            AiAnalysisJobType.embeddingRebuild => date,
+            AiAnalysisJobType.monthSummary =>
+              '${period.replaceFirst('-', '年')}月总结',
+            AiAnalysisJobType.yearSummary => '$period年总结',
+            AiAnalysisJobType.userProfile => '用户画像',
+          };
+          final stage = switch (job.currentStage) {
+            AiAnalysisStage.embedding => '建立相似记忆索引',
+            AiAnalysisStage.segmenting => '拆分日记片段',
+            AiAnalysisStage.generatingSummary =>
+              job.type == AiAnalysisJobType.diary ? '生成日记摘要' : job.stageLabel,
+            AiAnalysisStage.generatingInsight => '生成日记洞察',
+            _ => job.stageLabel,
+          };
+          return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                    '${widget.paused ? '待继续' : '正在整理'}${job.type == AiAnalysisJobType.diary || job.type == AiAnalysisJobType.embeddingRebuild ? '日记' : ''}：$subject',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onSurface,
+                        fontWeight: FontWeight.normal),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis),
+                if (display != null && display.preview.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(display.preview,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant)),
+                ],
+                const SizedBox(height: 4),
+                ValueListenableBuilder<AiQueueTaskProgress?>(
+                    valueListenable: AiQueueProgressBus.current,
+                    builder: (context, progress, _) {
+                      final valid = job.state == AiAnalysisJobState.running &&
+                          progress?.jobId == job.id &&
+                          progress?.stage == job.currentStage.name;
+                      final periodJob =
+                          job.type == AiAnalysisJobType.monthSummary ||
+                              job.type == AiAnalysisJobType.yearSummary;
+                      final label = valid
+                          ? '${progress!.label} · 已${periodJob ? '处理' : '完成'} ${progress.completed}/${progress.total}${periodJob ? ' 篇日记' : ''}'
+                          : stage;
+                      return Row(children: [
+                        Expanded(
+                            child: Text(label,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurface))),
+                        const SizedBox(width: 8),
+                        widget.completion,
+                      ]);
+                    }),
+              ]);
+        });
   }
 }
 

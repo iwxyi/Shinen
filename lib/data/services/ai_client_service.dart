@@ -99,7 +99,8 @@ class AiClientService {
   }) async {
     final officialModel = config.officialModel;
     if (officialModel != null) {
-      return _completeOfficialJson(officialModel, systemPrompt, userPrompt);
+      return _completeOfficialJson(
+          officialModel, systemPrompt, userPrompt, maxTokens);
     }
     return _completeCustomJson(
       config: config,
@@ -113,15 +114,35 @@ class AiClientService {
     OfficialAiModel model,
     String systemPrompt,
     String userPrompt,
+    int maxTokens,
   ) async {
+    final request = '官方 AI；model=${model.id}；platformId=${model.platformId}；'
+        'systemChars=${systemPrompt.length}；userChars=${userPrompt.length}；'
+        'max_completion_tokens=$maxTokens；response_format=json_object；'
+        'messages=system,user';
+    _requestStartedAt = DateTime.now();
+    _responseReceivedAt = null;
+    _requestEndpoint = '/api/ai/chat';
+    _requestOutcome = 'requesting';
     try {
-      final content = await const OfficialAiService().chat(
+      final result = await const OfficialAiService().chatJson(
         model,
-        '$systemPrompt\n\n$userPrompt\n\n请仅返回一个有效的 JSON 对象。',
+        systemPrompt: systemPrompt,
+        userPrompt: '$userPrompt\n\n请仅返回一个有效的 JSON 对象。',
+        maxCompletionTokens: maxTokens,
       );
-      return _extractJson(content, completionDiagnostic: '官方 AI');
+      _responseReceivedAt = DateTime.now();
+      _requestOutcome = 'response received';
+      return _extractJson(result.content,
+          completionDiagnostic:
+              '$request；响应元数据=${jsonEncode(result.metadata)}');
+    } on AiClientException catch (error) {
+      _requestOutcome = 'responseFormat';
+      throw AiClientException('官方 AI 请求失败：${error.message}',
+          retryable: error.retryable, kind: error.kind);
     } on Exception catch (error) {
-      throw AiClientException('官方 AI 请求失败：$error', retryable: false);
+      _requestOutcome = 'failed';
+      throw AiClientException('官方 AI 请求失败：$error；$request', retryable: false);
     }
   }
 
@@ -352,6 +373,8 @@ class AiClientService {
       throw AiClientException(
         'AI 响应未完成或格式错误：返回内容没有形成完整 JSON；'
         '$completionDiagnostic；模型内容：${_responseErrorDetail(content)}',
+        retryable: false,
+        kind: AiClientErrorKind.responseFormat,
       );
     }
     final jsonText = match.group(0)!;
@@ -365,6 +388,8 @@ class AiClientService {
         'AI 响应未完成或格式错误：模型返回的 JSON 无法解析：$error；'
         '$completionDiagnostic；'
         '模型内容：${_responseErrorDetail(content)}',
+        retryable: false,
+        kind: AiClientErrorKind.responseFormat,
       );
     }
     return jsonText;

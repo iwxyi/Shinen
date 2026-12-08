@@ -1,9 +1,11 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart' as raw;
 import 'package:uuid/uuid.dart';
 import 'diary_repository.dart';
 import 'diary_change_bus.dart';
 import 'diary_storage_backend.dart';
+import '../services/ui_work_budget.dart';
 
 bool isCloudDataKey(String key) => [
       'memory.entries.',
@@ -34,11 +36,88 @@ class SharedPreferences implements raw.SharedPreferences {
   SharedPreferences._(this.delegate);
   final raw.SharedPreferences delegate;
   static raw.SharedPreferences? _owner;
+  static Future<void>? _hydrating;
+  static final _databaseValues = <String, Object>{};
+  @visibleForTesting
+  static bool useDatabaseForTesting = false;
+  static bool _databaseKey(String key) =>
+      (kIsWeb || useDatabaseForTesting) &&
+      (key.startsWith('ai.') ||
+          key.startsWith('diary.insights.') ||
+          key.startsWith('memory.entries.') ||
+          key.startsWith('calendar.memories.') ||
+          key.startsWith('stone.tasks.'));
+
+  static Future<void> _hydrate(raw.SharedPreferences prefs) async {
+    final store = await const DiaryRepository().synchronizationStorage();
+    final storedKeys = (await store.keysWithPrefix('preferences.v1.')).toSet();
+    final paths = storedKeys.toList();
+    for (var offset = 0; offset < paths.length; offset += 64) {
+      final end = (offset + 64).clamp(0, paths.length);
+      final stored = await store.readMany(paths.sublist(offset, end));
+      for (final item in stored.entries) {
+        await UiWorkBudget.checkpoint();
+        final key = cloudName(item.key.substring('preferences.v1.'.length));
+        final value = jsonDecode(item.value);
+        if (value != null) _databaseValues[key] = value;
+      }
+    }
+    var count = 0;
+    for (final key in prefs.getKeys().where(_databaseKey).toList()) {
+      final path = 'preferences.v1.${cloudKey(key)}';
+      // Database wins after the first successful import. Never overwrite edits
+      // with a leftover legacy copy after an interrupted cleanup.
+      if (!storedKeys.contains(path)) {
+        final value = prefs.get(key);
+        if (value == null) continue;
+        final encoded = jsonEncode(value);
+        await store.write({path: encoded});
+        if (await store.read(path) != encoded) throw StateError('数据迁移校验失败');
+        _databaseValues[key] = value;
+      }
+      await prefs.remove(key);
+      if (++count % 16 == 0) await Future<void>.delayed(Duration.zero);
+    }
+  }
+
+  Future<bool> _writeValue(String key, Object? value) async {
+    if (!_databaseKey(key)) {
+      if (value == null) return delegate.remove(key);
+      if (value is String) return delegate.setString(key, value);
+      if (value is bool) return delegate.setBool(key, value);
+      if (value is int) return delegate.setInt(key, value);
+      if (value is double) return delegate.setDouble(key, value);
+      return delegate.setStringList(key, (value as List).cast<String>());
+    }
+    final store = await const DiaryRepository().synchronizationStorage();
+    // Persist tombstones so interrupted legacy cleanup cannot resurrect deletes.
+    await store.write({'preferences.v1.${cloudKey(key)}': jsonEncode(value)});
+    if (value == null) {
+      _databaseValues.remove(key);
+    } else {
+      _databaseValues[key] =
+          value is List ? List<String>.of(value.cast<String>()) : value;
+    }
+    return true;
+  }
+
   static Future<SharedPreferences> getInstance() async {
+    await UiWorkBudget.checkpoint();
     final delegate = await raw.SharedPreferences.getInstance();
     if (!identical(delegate, _owner)) {
       _owner = delegate;
       _tail = Future.value();
+      _hydrating = null;
+      _databaseValues.clear();
+    }
+    if (kIsWeb || useDatabaseForTesting) {
+      final opening = _hydrating ??= _hydrate(delegate);
+      try {
+        await opening;
+      } catch (_) {
+        _hydrating = null;
+        rethrow;
+      }
     }
     return SharedPreferences._(delegate);
   }
@@ -46,7 +125,7 @@ class SharedPreferences implements raw.SharedPreferences {
   static Future<void> _tail = Future.value();
   static Future<void> flush() => _tail;
   static Future<void> initializeJournal({DiaryStorage? storage}) async {
-    final prefs = await raw.SharedPreferences.getInstance();
+    final prefs = await getInstance();
     final store =
         storage ?? await const DiaryRepository().synchronizationStorage();
     final keys = prefs.getKeys().where(isCloudDataKey).toSet();
@@ -80,9 +159,9 @@ class SharedPreferences implements raw.SharedPreferences {
     if (!isCloudDataKey(key)) return action();
     final future = _tail.then((_) async {
       if (!identical(delegate, _owner)) return false;
-      final before = jsonEncode(delegate.get(key));
+      final before = jsonEncode(get(key));
       final ok = await action();
-      final value = jsonEncode(delegate.get(key));
+      final value = jsonEncode(get(key));
       if (ok && before != value) {
         final id = cloudKey(key);
         final store = await const DiaryRepository().synchronizationStorage();
@@ -112,66 +191,65 @@ class SharedPreferences implements raw.SharedPreferences {
 
   static Future<void> _applyCloudValue(String key, String? encoded,
       {String? expected}) async {
-    final prefs = await raw.SharedPreferences.getInstance();
+    final prefs = await getInstance();
     final current = jsonEncode(prefs.get(key));
     if (expected != null &&
         current != expected &&
         current != (encoded ?? 'null')) return;
     final value = encoded == null ? null : jsonDecode(encoded);
-    final bool ok;
-    if (value == null) {
-      ok = await prefs.remove(key);
-    } else if (value is String) {
-      ok = await prefs.setString(key, value);
-    } else if (value is bool) {
-      ok = await prefs.setBool(key, value);
-    } else if (value is int) {
-      ok = await prefs.setInt(key, value);
-    } else if (value is double) {
-      ok = await prefs.setDouble(key, value);
-    } else if (value is List) {
-      ok = await prefs.setStringList(key, value.cast<String>());
-    } else {
+    if (value != null &&
+        value is! String &&
+        value is! bool &&
+        value is! num &&
+        value is! List) {
       throw const FormatException('云端数据类型无效');
     }
+    final ok = await prefs._writeValue(key, value);
     if (!ok) throw StateError('云端数据保存失败');
   }
 
   @override
-  Set<String> getKeys() => delegate.getKeys();
+  Set<String> getKeys() => {
+        ...delegate.getKeys().where((key) => !_databaseKey(key)),
+        ..._databaseValues.keys
+      };
   @override
-  Object? get(String key) => delegate.get(key);
+  Object? get(String key) =>
+      _databaseKey(key) ? _databaseValues[key] : delegate.get(key);
   @override
-  String? getString(String key) => delegate.getString(key);
+  String? getString(String key) => get(key) as String?;
   @override
-  bool? getBool(String key) => delegate.getBool(key);
+  bool? getBool(String key) => get(key) as bool?;
   @override
-  int? getInt(String key) => delegate.getInt(key);
+  int? getInt(String key) => get(key) as int?;
   @override
-  double? getDouble(String key) => delegate.getDouble(key);
+  double? getDouble(String key) => get(key) as double?;
   @override
-  List<String>? getStringList(String key) => delegate.getStringList(key);
+  List<String>? getStringList(String key) =>
+      (get(key) as List?)?.cast<String>().toList();
   @override
-  bool containsKey(String key) => delegate.containsKey(key);
+  bool containsKey(String key) => _databaseKey(key)
+      ? _databaseValues.containsKey(key)
+      : delegate.containsKey(key);
   @override
   Future<void> reload() => delegate.reload();
   @override
   Future<bool> setString(String key, String value) =>
-      _mutate(key, () => delegate.setString(key, value));
+      _mutate(key, () => _writeValue(key, value));
   @override
   Future<bool> setStringList(String key, List<String> value) =>
-      _mutate(key, () => delegate.setStringList(key, value));
+      _mutate(key, () => _writeValue(key, value));
   @override
   Future<bool> setBool(String key, bool value) =>
-      _mutate(key, () => delegate.setBool(key, value));
+      _mutate(key, () => _writeValue(key, value));
   @override
   Future<bool> setInt(String key, int value) =>
-      _mutate(key, () => delegate.setInt(key, value));
+      _mutate(key, () => _writeValue(key, value));
   @override
   Future<bool> setDouble(String key, double value) =>
-      _mutate(key, () => delegate.setDouble(key, value));
+      _mutate(key, () => _writeValue(key, value));
   @override
-  Future<bool> remove(String key) => _mutate(key, () => delegate.remove(key));
+  Future<bool> remove(String key) => _mutate(key, () => _writeValue(key, null));
   @override
   Future<bool> clear() async {
     for (final key in getKeys().toList()) {

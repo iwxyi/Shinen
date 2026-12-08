@@ -179,3 +179,24 @@ List<Map<String, dynamic>> _splitText((String, String, int?, int) request) {
   flush();
   return records;
 }
+
+// Return only matching IDs; vector arrays stay off the UI isolate.
+Future<List<String>> findEmbeddingIdsInBackground(
+        List<String> records, String entryId) =>
+    compute(_findEmbeddingIds, (records, entryId));
+List<String> _findEmbeddingIds((List<String>, String) request) {
+  final ids = <String>[];
+  for (final raw in request.$1) {
+    try {
+      final value = jsonDecode(raw);
+      if (value is Map &&
+          value['entryId'] == request.$2 &&
+          value['id'] is String) {
+        ids.add(value['id'] as String);
+      }
+    } on FormatException {
+      // Legacy corrupt records must not prevent rebuilding healthy entries.
+    }
+  }
+  return ids;
+}

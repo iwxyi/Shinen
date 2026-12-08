@@ -1,4 +1,7 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import '../services/diary_background.dart';
+import '../services/ui_work_budget.dart';
 
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
@@ -185,11 +188,14 @@ class MemoryRepository {
     } on Object {
       queryEmbedding = null;
     }
-    final queryTokens =
-        _tokens('${entry.content} ${entry.location} ${entry.weather}');
+    final queryText = '${entry.content} ${entry.location} ${entry.weather}';
+    final queryTokens = kIsWeb
+        ? (await tokenizeInBackground([queryText])).single.toSet()
+        : _tokens(queryText);
     final scored = <MemoryRetrievalResult>[];
 
     for (final memory in memories) {
+      await UiWorkBudget.checkpoint();
       if (memory.allSourceEntryIds.contains(entry.id)) continue;
       if (memory.archived || memory.confidence < 0.2) continue;
       final memoryText = [
@@ -199,7 +205,9 @@ class MemoryRepository {
         ...memory.people,
         ...memory.tags,
       ].join(' ');
-      final memoryTokens = _tokens(memoryText);
+      final memoryTokens = kIsWeb
+          ? (await tokenizeInBackground([memoryText])).single.toSet()
+          : _tokens(memoryText);
       var score = 0;
       var keywordScore = 0;
       final matchedTokens = <String>[];
@@ -245,10 +253,12 @@ class MemoryRepository {
           memoryEmbedding.modelId == queryEmbedding.modelId &&
           memoryEmbedding.modelVersion == queryEmbedding.modelVersion &&
           memoryEmbedding.dimensions == queryEmbedding.dimensions) {
-        final similarity = _embeddingService.cosineSimilarity(
-          queryEmbedding.vector,
-          memoryEmbedding.vector,
-        );
+        final similarity = kIsWeb
+            ? (await scoreVectorsInBackground(
+                    queryEmbedding.vector, [memoryEmbedding.vector]))
+                .single
+            : _embeddingService.cosineSimilarity(
+                queryEmbedding.vector, memoryEmbedding.vector);
         if (similarity > 0.12) {
           semanticSimilarity = similarity;
           semanticScore = (similarity * 10).round();

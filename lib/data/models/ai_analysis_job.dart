@@ -364,12 +364,16 @@ class AiAnalysisQueueSnapshot {
     this.currentJob,
     this.isPaused = false,
     this.dependencyReasons = const {},
+    this.estimateComputed = false,
+    this.computedEstimate,
   });
 
   final List<AiAnalysisJob> jobs;
   final AiAnalysisJob? currentJob;
   final bool isPaused;
   final Map<String, String> dependencyReasons;
+  final bool estimateComputed;
+  final Duration? computedEstimate;
 
   int get pendingCount => jobs
       .where((job) => job.canRun && !dependencyReasons.containsKey(job.id))
@@ -418,14 +422,20 @@ class AiAnalysisQueueSnapshot {
   }
 
   Duration? get estimatedRemainingDuration {
+    if (estimateComputed) return computedEstimate;
     final activeJobs = jobs
         .where((job) => job.canRun || job.state == AiAnalysisJobState.running)
         .toList(growable: false);
     if (activeJobs.isEmpty) return null;
+    // These getters scan and sort historical logs. Compute them once per
+    // estimate, never once for each remaining stage of each queued job.
+    final stageAverages = _stageAverageDurations;
+    final fallback = averageStageDuration;
     var total = Duration.zero;
     for (final job in activeJobs) {
       for (final stage in _remainingStagesFor(job)) {
-        total += _estimatedDurationFor(job.type, stage);
+        total +=
+            _estimatedDurationFor(job.type, stage, stageAverages, fallback);
       }
     }
     return total;
@@ -456,8 +466,6 @@ class AiAnalysisQueueSnapshot {
 
   String get averageStageDurationLabel => _durationLabel(averageStageDuration);
 
-  Duration get _fallbackAverageStageDuration => averageStageDuration;
-
   Map<AiAnalysisStage, Duration> get _stageAverageDurations {
     final grouped = <AiAnalysisStage, List<Duration>>{};
     for (final sample in _completedStageDurationSamples) {
@@ -476,12 +484,15 @@ class AiAnalysisQueueSnapshot {
   }
 
   List<AiAnalysisStageCalibration> get stageCalibrations {
+    final sampleCounts = <AiAnalysisStage, int>{};
+    for (final sample in _completedStageDurationSamples) {
+      sampleCounts.update(sample.stage, (count) => count + 1,
+          ifAbsent: () => 1);
+    }
     final result = _stageAverageDurations.entries.map((entry) {
       return AiAnalysisStageCalibration(
         stage: entry.key,
-        sampleCount: _completedStageDurationSamples
-            .where((sample) => sample.stage == entry.key)
-            .length,
+        sampleCount: sampleCounts[entry.key] ?? 0,
         averageDuration: entry.value,
         durationLabel: _durationLabel(entry.value),
       );
@@ -623,9 +634,10 @@ class AiAnalysisQueueSnapshot {
   Duration _estimatedDurationFor(
     AiAnalysisJobType type,
     AiAnalysisStage stage,
+    Map<AiAnalysisStage, Duration> stageAverages,
+    Duration fallback,
   ) {
-    final calibrated = _stageAverageDurations[stage];
-    final base = calibrated ?? _fallbackAverageStageDuration;
+    final base = stageAverages[stage] ?? fallback;
     final minimum = _minimumStageDuration(type, stage);
     return base < minimum ? minimum : base;
   }

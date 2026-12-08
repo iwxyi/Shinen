@@ -62,6 +62,15 @@ Future<void> main() async {
       throw StateError('JSON map runtime type');
     if ((await decodeJsonInBackground('{"ok":true}') as Map)['ok'] != true)
       throw StateError('worker recovery');
+    final embeddingIds = await findEmbeddingIdsInBackground([
+      '{"id":"wanted","entryId":"target","vector":[0.1,0.2]}',
+      '{"id":"other","entryId":"other","vector":[0.3]}',
+      '{broken',
+      'null',
+      '[]',
+      '{"entryId":"target"}'
+    ], 'target');
+    if (embeddingIds.join(',') != 'wanted') throw StateError('embedding IDs');
     web.document.body!.textContent =
         'PASS 356 records; concurrent worker JSON/text/CSV/token/vector tasks and recovery';
   } catch (error) {
