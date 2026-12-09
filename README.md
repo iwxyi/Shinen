@@ -91,9 +91,9 @@
 | 层级 | 技术 |
 | --- | --- |
 | 客户端 | Flutter |
-| 本地数据库 | ObjectBox |
-| 向量检索 | ObjectBox Vector Search |
-| 本地嵌入 | all-MiniLM-L6-v2 TFLite，384 维向量 |
+| 日记存储 | 原生平台使用 ObjectBox；Web 使用 IndexedDB |
+| 向量索引 | 本地持久化的多级日记、摘要和片段向量 |
+| 本地嵌入 | 128 维本地哈希嵌入；也可配置官方或兼容 OpenAI 的向量模型 |
 | 语音识别 | 平台原生 API 或第三方 SDK |
 | 图片压缩 | flutter_image_compress |
 | WebDAV | webdav_client |
@@ -117,9 +117,21 @@
 flutter pub get
 flutter run -d macos   # macOS 桌面版
 flutter run -d windows # Windows 桌面版（在 Windows 上执行）
+flutter run -d chrome  # Web 开发版
 ```
 
 首次在 macOS 构建需要 Xcode 和 CocoaPods。`macos/` 与 `windows/` 是各平台工程，均属于项目代码。
+
+### Web 发布构建与 AI 队列
+
+Web 队列将日记分段、本地摘要、本地向量和队列耗时统计放在独立 Web Worker 中执行，页面主线程负责界面、存储访问和网络请求。发布构建前需要先编译 Worker：
+
+```bash
+dart run tool/build_ai_worker.dart
+flutter build web --release
+```
+
+也可以运行 `tool/build_web.ps1` 完成这两个步骤。队列进度会持久化，重新打开页面后可恢复；浏览器关闭或休眠时，不能保证队列继续运行。详细执行边界和浏览器验证步骤见 [`docs/AI_QUEUE_EXECUTION.md`](docs/AI_QUEUE_EXECUTION.md)。
 
 ### 测试
 
@@ -150,3 +162,4 @@ flutter analyze
 | [`docs/PRD.md`](docs/PRD.md) | 产品需求文档 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 技术架构与模块边界 |
 | [`docs/MVP_ROADMAP.md`](docs/MVP_ROADMAP.md) | MVP 迭代计划 |
+| [`docs/AI_QUEUE_EXECUTION.md`](docs/AI_QUEUE_EXECUTION.md) | AI 队列的 Web 后台计算、运行边界与构建验证 |
