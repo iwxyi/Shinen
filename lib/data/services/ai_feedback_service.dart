@@ -63,6 +63,7 @@ class AiFeedbackService {
   Future<void> _enqueueInsightRegeneration(AiFeedback feedback) async {
     final entry = await _diaryRepository.getEntryById(feedback.entryId);
     if (entry == null) return;
+    await _diaryRepository.markPeriodAnalysisChanged(entry);
 
     await _insightRepository.deleteForEntry(entry.id);
     await _queueRepository.enqueueEntry(entry);

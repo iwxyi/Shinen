@@ -241,6 +241,8 @@ class OfficialAiService {
     required String systemPrompt,
     required String userPrompt,
     required int maxCompletionTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     final messages = [
       {'role': 'system', 'content': systemPrompt},
@@ -256,7 +258,9 @@ class OfficialAiService {
           'response_format': {'type': 'json_object'},
         },
         diagnosticInput: diagnosticInput,
-        requestMode: 'json');
+        requestMode: 'json',
+        idempotencyKey: idempotencyKey,
+        retryTransientFailures: retryTransientFailures);
   }
 
   Future<OfficialAiChatResult> _chatRequest(
@@ -264,8 +268,10 @@ class OfficialAiService {
     Map<String, Object?> requestFields, {
     required String diagnosticInput,
     required String requestMode,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
-    final clientRequestId = const Uuid().v4();
+    final clientRequestId = idempotencyKey ?? const Uuid().v4();
     final startedAt = DateTime.now().toUtc();
     final elapsed = Stopwatch()..start();
     final session = await _authenticatedSession();
@@ -273,11 +279,11 @@ class OfficialAiService {
     final endpoint = Uri.parse('$baseUrl/api/ai/chat')
         .replace(userInfo: '', query: '', fragment: '')
         .toString();
-    final response = await _backend.post(
+    final response = await _backend.postWithRetry(
       '/api/ai/chat',
       authenticated: true,
-      extraHeaders: {'Idempotency-Key': clientRequestId},
-      timeout: const Duration(seconds: 75),
+      idempotencyKey: clientRequestId,
+      maxRetries: retryTransientFailures ? 5 : 0,
       body: {
         'appId': session.appId,
         'model': model.id,

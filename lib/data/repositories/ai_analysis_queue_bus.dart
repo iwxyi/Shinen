@@ -66,9 +66,19 @@ class AiQueueTaskProgress {
 }
 
 class AiQueueProgressBus {
-  static final current = ValueNotifier<AiQueueTaskProgress?>(null);
+  static final byJob =
+      ValueNotifier<Map<String, AiQueueTaskProgress>>(const {});
+
   static void report(
       String jobId, String stage, String label, int completed, int total) {
-    current.value = AiQueueTaskProgress(jobId, stage, label, completed, total);
+    byJob.value = {
+      ...byJob.value,
+      jobId: AiQueueTaskProgress(jobId, stage, label, completed, total),
+    };
+  }
+
+  static void clear(String jobId) {
+    if (!byJob.value.containsKey(jobId)) return;
+    byJob.value = {...byJob.value}..remove(jobId);
   }
 }

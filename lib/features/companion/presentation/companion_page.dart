@@ -7,6 +7,7 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/constants/app_constants.dart';
+import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/companion_answer.dart';
@@ -14,16 +15,21 @@ import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/companion_answer_service.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/utils/ai_source_formatter.dart';
+import '../../diary/presentation/diary_preview_dialog.dart';
 
 class CompanionPage extends StatefulWidget {
   const CompanionPage({
     super.key,
     this.initialQuestion,
+    this.initialDraft,
+    this.draftDiaryIds = const [],
     this.answerService,
     this.developerModeFuture,
   });
 
   final String? initialQuestion;
+  final String? initialDraft;
+  final List<String> draftDiaryIds;
   final CompanionAnswerService? answerService;
   final Future<bool>? developerModeFuture;
 
@@ -33,6 +39,7 @@ class CompanionPage extends StatefulWidget {
 
 class _CompanionPageState extends State<CompanionPage> {
   final _controller = TextEditingController();
+  final _composerFocus = FocusNode();
   final _scrollController = ScrollController();
   final _listKey = GlobalKey();
   late final CompanionAnswerService _service =
@@ -41,6 +48,7 @@ class _CompanionPageState extends State<CompanionPage> {
       const DeveloperSettingsRepository().isDeveloperModeEnabled();
   final _messages = <_ChatMessage>[];
   final _messageKeys = <GlobalKey>[];
+  final _arrivingMessages = <GlobalKey>{};
   bool _isSending = false;
   bool _isUserScrolling = false;
   bool _autoScrollCancelledByUser = false;
@@ -49,6 +57,9 @@ class _CompanionPageState extends State<CompanionPage> {
   bool _restoringChat = true;
   String? _chatId;
   String _title = '';
+  List<String> _draftDiaryIds = const [];
+  bool _isContextualDraft = false;
+  String? _lastStarter;
 
   Future<void> _saveChat() async {
     final id = _chatId;
@@ -106,8 +117,12 @@ class _CompanionPageState extends State<CompanionPage> {
       _restoringChat = false;
       _title = title;
       _controller.clear();
+      _draftDiaryIds = const [];
+      _isContextualDraft = false;
+      _lastStarter = null;
       _messages.removeRange(1, _messages.length);
       _messageKeys.removeRange(1, _messageKeys.length);
+      _arrivingMessages.clear();
       for (final message in messages) {
         _addMessage(message);
       }
@@ -242,7 +257,7 @@ class _CompanionPageState extends State<CompanionPage> {
   void initState() {
     super.initState();
     _addMessage(const _ChatMessage.assistant(
-      text: '可以从一个问题开始：最近反复在意什么？和自己的关系有什么变化？',
+      text: '',
     ));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_initializeChat());
@@ -250,6 +265,20 @@ class _CompanionPageState extends State<CompanionPage> {
   }
 
   Future<void> _initializeChat() async {
+    final draft = widget.initialDraft?.trim();
+    if (draft != null && draft.isNotEmpty) {
+      setState(() {
+        _restoringChat = false;
+        _isContextualDraft = true;
+        _draftDiaryIds = widget.draftDiaryIds
+            .where((id) => id.isNotEmpty)
+            .toSet()
+            .take(2)
+            .toList();
+      });
+      _setDraftText(draft);
+      return;
+    }
     await _restoreChat();
     final question = widget.initialQuestion?.trim();
     if (!mounted || question == null || question.isEmpty) return;
@@ -260,6 +289,7 @@ class _CompanionPageState extends State<CompanionPage> {
   @override
   void dispose() {
     _controller.dispose();
+    _composerFocus.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -267,6 +297,7 @@ class _CompanionPageState extends State<CompanionPage> {
   Future<void> _send() async {
     final text = _controller.text.trim();
     if (text.isEmpty || _isSending || _restoringChat) return;
+    final diaryIds = _draftDiaryIds;
     final isNew = _chatId == null;
     if (isNew) {
       _chatId = const Uuid().v4();
@@ -275,15 +306,20 @@ class _CompanionPageState extends State<CompanionPage> {
     late final int userIndex;
     setState(() {
       _autoScrollCancelledByUser = false;
-      _addMessage(_ChatMessage.user(text: text));
+      _addMessage(_ChatMessage.user(text: text), animate: true);
       userIndex = _messages.length - 1;
-      _addMessage(const _ChatMessage.assistant(
-        text: '理解问题',
-        isPending: true,
-        researchSteps: [],
-      ));
+      _addMessage(
+        const _ChatMessage.assistant(
+          text: '理解问题',
+          isPending: true,
+          researchSteps: [],
+        ),
+        animate: true,
+      );
       _isSending = true;
       _controller.clear();
+      _draftDiaryIds = const [];
+      _lastStarter = null;
     });
     _scrollWithUserAnchor(userIndex: userIndex, force: true);
     final progressIndex = _messages.length - 1;
@@ -305,10 +341,11 @@ class _CompanionPageState extends State<CompanionPage> {
         _scrollWithUserAnchor(userIndex: userIndex);
       }
 
-      final answer = widget.answerService != null
+      final answer = widget.answerService != null && diaryIds.isEmpty
           ? await _service.answer(text, onProgress: onProgress)
           : await _service.answerInConversation(
               text,
+              startingDiaryIds: diaryIds,
               history: [
                 for (final message in _messages.getRange(1, userIndex))
                   if (!message.isError)
@@ -349,9 +386,34 @@ class _CompanionPageState extends State<CompanionPage> {
     _scrollWithUserAnchor(userIndex: userIndex);
   }
 
-  void _addMessage(_ChatMessage message) {
+  void _setDraftText(String text) {
+    _controller.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
+  void _startDraft(String starter) {
+    final current = _controller.text.trimRight();
+    if (_lastStarter == starter && _controller.text == starter) {
+      _composerFocus.requestFocus();
+      return;
+    }
+    final text = current.isEmpty || _controller.text == _lastStarter
+        ? starter
+        : '$current\n\n$starter';
+    _lastStarter = starter;
+    _setDraftText(text);
+    _composerFocus.requestFocus();
+  }
+
+  void _addMessage(_ChatMessage message, {bool animate = false}) {
+    final key = GlobalKey();
     _messages.add(message);
-    _messageKeys.add(GlobalKey());
+    _messageKeys.add(key);
+    if (animate && !MediaQuery.disableAnimationsOf(context)) {
+      _arrivingMessages.add(key);
+    }
   }
 
   String _publicStatusFor(CompanionResearchStep step) {
@@ -510,10 +572,25 @@ class _CompanionPageState extends State<CompanionPage> {
                     padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
                     itemCount: _messages.length,
                     itemBuilder: (context, index) {
+                      if (index == 0) {
+                        if (_restoringChat || _messages.length > 1)
+                          return const SizedBox.shrink();
+                        if (_isContextualDraft) {
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 16),
+                            child: Text('沿着这段记忆聊下去',
+                                style:
+                                    Theme.of(context).textTheme.headlineSmall),
+                          );
+                        }
+                        return _ConversationStarters(onChoose: _startDraft);
+                      }
+                      final key = _messageKeys[index];
                       return KeyedSubtree(
-                        key: _messageKeys[index],
+                        key: key,
                         child: _AnimatedMessageEntry(
-                          index: index,
+                          arriving: _arrivingMessages.contains(key),
+                          onEntered: () => _arrivingMessages.remove(key),
                           child: _MessageBubble(
                             message: _messages[index],
                             developerMode: developerMode,
@@ -528,10 +605,30 @@ class _CompanionPageState extends State<CompanionPage> {
           ),
           SafeArea(
             top: false,
-            child: _ComposerBar(
-              controller: _controller,
-              isSending: _isSending,
-              onSend: _send,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_draftDiaryIds.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: InputChip(
+                        avatar: const Icon(Icons.article_outlined, size: 16),
+                        label: Text('带上 ${_draftDiaryIds.length} 篇日记'),
+                        deleteButtonTooltipMessage: '移除日记上下文',
+                        onDeleted: () =>
+                            setState(() => _draftDiaryIds = const []),
+                      ),
+                    ),
+                  ),
+                _ComposerBar(
+                  controller: _controller,
+                  focusNode: _composerFocus,
+                  isSending: _isSending,
+                  onSend: _send,
+                ),
+              ],
             ),
           ),
         ],
@@ -631,20 +728,22 @@ class _ChatMessage {
 
 class _AnimatedMessageEntry extends StatelessWidget {
   const _AnimatedMessageEntry({
-    required this.index,
+    required this.arriving,
+    required this.onEntered,
     required this.child,
   });
 
-  final int index;
+  final bool arriving;
+  final VoidCallback onEntered;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     return TweenAnimationBuilder<double>(
-      key: ValueKey(index),
-      tween: Tween(begin: 0, end: 1),
-      duration: const Duration(milliseconds: 420),
-      curve: Curves.easeOutCubic,
+      tween: Tween(begin: arriving ? 0 : 1, end: 1),
+      duration: AppMotion.duration(context, AppMotion.page),
+      curve: AppMotion.settle,
+      onEnd: onEntered,
       builder: (context, value, child) {
         return Opacity(
           opacity: value,
@@ -741,21 +840,17 @@ class _MessageBubble extends StatelessWidget {
           child: Material(
             type: MaterialType.transparency,
             child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 360),
-              reverseDuration: const Duration(milliseconds: 240),
-              switchInCurve: Curves.easeOutCubic,
+              duration: AppMotion.duration(context, AppMotion.page),
+              reverseDuration: AppMotion.duration(context, AppMotion.response),
+              switchInCurve: AppMotion.settle,
               switchOutCurve: Curves.easeInCubic,
               layoutBuilder: (currentChild, _) =>
                   currentChild ?? const SizedBox.shrink(),
               transitionBuilder: (child, animation) {
-                final curved = CurvedAnimation(
-                  parent: animation,
-                  curve: Curves.easeOutCubic,
-                );
                 return FadeTransition(
-                  opacity: curved,
+                  opacity: animation,
                   child: SizeTransition(
-                    sizeFactor: curved,
+                    sizeFactor: animation,
                     alignment: Alignment.topCenter,
                     child: child,
                   ),
@@ -843,7 +938,17 @@ class _ThinkingPanelState extends State<_ThinkingPanel>
   late final AnimationController _controller = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 1300),
-  )..repeat();
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.stop();
+    } else if (!_controller.isAnimating) {
+      _controller.repeat();
+    }
+  }
 
   @override
   void dispose() {
@@ -863,8 +968,8 @@ class _ThinkingPanelState extends State<_ThinkingPanel>
             _ThinkingMark(controller: _controller),
             const SizedBox(width: 10),
             AnimatedSwitcher(
-              duration: const Duration(milliseconds: 260),
-              switchInCurve: Curves.easeOutCubic,
+              duration: AppMotion.duration(context, AppMotion.response),
+              switchInCurve: AppMotion.settle,
               switchOutCurve: Curves.easeInCubic,
               transitionBuilder: (child, animation) {
                 return FadeTransition(
@@ -986,10 +1091,17 @@ class _ThinkingHintChips extends StatelessWidget {
   }
 }
 
-class _SourceChips extends StatelessWidget {
+class _SourceChips extends StatefulWidget {
   const _SourceChips({required this.sources});
 
   final List<CompanionAnswerSource> sources;
+
+  @override
+  State<_SourceChips> createState() => _SourceChipsState();
+}
+
+class _SourceChipsState extends State<_SourceChips> {
+  bool _expanded = false;
 
   @override
   Widget build(BuildContext context) {
@@ -997,17 +1109,29 @@ class _SourceChips extends StatelessWidget {
       spacing: 8,
       runSpacing: 8,
       children: [
-        for (final source in sources.take(3))
+        for (final source
+            in _expanded ? widget.sources : widget.sources.take(3))
           Tooltip(
             message: source.reason,
-            child: Chip(
-              avatar: Icon(
-                Icons.article_outlined,
-                size: 16,
-                color: Theme.of(context).colorScheme.primary,
-              ),
-              label: Text(_sourceTitle(source)),
-            ),
+            child: (source.sourceType == 'entry' ||
+                        source.sourceType == 'entry_summary') &&
+                    (source.sourceId?.isNotEmpty ?? false)
+                ? DiaryPreviewLink(
+                    entryId: source.sourceId!, title: _sourceTitle(source))
+                : Chip(
+                    avatar: Icon(
+                      Icons.article_outlined,
+                      size: 16,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    label: Text(_sourceTitle(source)),
+                  ),
+          ),
+        if (widget.sources.length > 3)
+          TextButton(
+            onPressed: () => setState(() => _expanded = !_expanded),
+            child: Text(
+                _expanded ? '收起来源' : '查看其余 ${widget.sources.length - 3} 条来源'),
           ),
       ],
     );
@@ -1027,14 +1151,70 @@ String _sourceTitle(CompanionAnswerSource source) {
   return title.substring(0, title.length - reference.length).trimRight();
 }
 
+class _ConversationStarters extends StatelessWidget {
+  const _ConversationStarters({required this.onChoose});
+
+  final ValueChanged<String> onChoose;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    const starters = [
+      (Icons.chat_bubble_outline, '说说今天', '从眼下最想说的事开始', '我今天最想说的是：'),
+      (Icons.timeline_rounded, '回看一段变化', '把不同日子的记录放在一起看', '我想回看自己在这件事上的变化：'),
+      (
+        Icons.bookmark_border_rounded,
+        '找回一篇日记',
+        '用一个人、一段时间或一句话来找',
+        '帮我找找以前写过的一件事：'
+      ),
+    ];
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: Padding(
+          padding: const EdgeInsets.only(top: 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('从哪里聊起？', style: theme.textTheme.headlineSmall),
+              const SizedBox(height: 16),
+              for (final (icon, title, detail, draft) in starters)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Card(
+                    margin: EdgeInsets.zero,
+                    color: colors.surfaceContainerLow,
+                    elevation: 0,
+                    child: ListTile(
+                      leading: Icon(icon, color: colors.primary),
+                      title: Text(title),
+                      subtitle: Text(detail),
+                      trailing: const Icon(Icons.chevron_right, size: 20),
+                      onTap: () => onChoose(draft),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ComposerBar extends StatelessWidget {
   const _ComposerBar({
     required this.controller,
+    required this.focusNode,
     required this.isSending,
     required this.onSend,
   });
 
   final TextEditingController controller;
+  final FocusNode focusNode;
   final bool isSending;
   final VoidCallback onSend;
 
@@ -1058,6 +1238,7 @@ class _ComposerBar extends StatelessWidget {
           Expanded(
             child: TextField(
               controller: controller,
+              focusNode: focusNode,
               enabled: !isSending,
               minLines: 1,
               maxLines: 5,

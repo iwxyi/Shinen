@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -45,6 +47,37 @@ class AppBackendClient {
       extraHeaders: extraHeaders,
       timeout: timeout,
     );
+  }
+
+  /// Retry only explicitly transient AI POST failures. Reuse the idempotency
+  /// key for every attempt so a lost upstream response cannot duplicate work.
+  Future<Map<String, dynamic>> postWithRetry(
+    String path, {
+    required Map<String, Object?> body,
+    required String idempotencyKey,
+    bool authenticated = false,
+    int maxRetries = 5,
+    Duration timeout = const Duration(seconds: 75),
+  }) async {
+    for (var attempt = 0;; attempt++) {
+      try {
+        return await post(path,
+            body: body,
+            authenticated: authenticated,
+            extraHeaders: {'Idempotency-Key': idempotencyKey},
+            timeout: timeout);
+      } on AppBackendException catch (error) {
+        if (!error.retryable || attempt >= maxRetries) rethrow;
+        final delay = error.retryAfter ?? _retryDelay(attempt);
+        await Future<void>.delayed(delay);
+      }
+    }
+  }
+
+  static Duration _retryDelay(int attempt) {
+    final seconds = 5 * (1 << attempt.clamp(0, 4));
+    final jitter = Random().nextInt((seconds ~/ 4) + 1);
+    return Duration(seconds: seconds + jitter);
   }
 
   Future<Map<String, dynamic>> put(
@@ -112,33 +145,45 @@ class AppBackendClient {
         }
         throw const AppBackendException('登录已过期，请重新登录');
       }
-      final decoded = _decodeResponse(response.body);
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw AppBackendException(
-            _responseMessage(decoded, response.statusCode));
+      late final Map<String, dynamic> decoded;
+      try {
+        decoded = _decodeResponse(response.body);
+      } on AppBackendException {
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw _responseException(path, response, const {});
+        }
+        if (path == '/api/ai/chat') {
+          throw AppBackendException(
+            '官方 AI 网关响应格式异常（HTTP ${response.statusCode}）',
+            retryable: true,
+            retryAfter: parseRetryAfter(response.headers['retry-after']),
+          );
+        }
+        rethrow;
       }
+      final httpSuccess =
+          response.statusCode >= 200 && response.statusCode < 300;
       final code = decoded['code'];
-      final success = code == null || code == 0 || code == 200;
-      if (!success) {
-        throw AppBackendException(
-            _responseMessage(decoded, response.statusCode));
+      if (!httpSuccess || (code != null && code != 0 && code != 200)) {
+        throw _responseException(path, response, decoded);
       }
       final data = decoded['data'];
       if (data is Map<String, dynamic>) return data;
       return const {};
     } on AppBackendException {
       rethrow;
+    } on TimeoutException catch (error) {
+      throw AppBackendException('网络请求超时：$error', retryable: true);
+    } on http.ClientException catch (error) {
+      if (kIsWeb) {
+        throw AppBackendException('网络请求失败：浏览器无法访问后端，请检查后端 CORS 配置和地址。$error',
+            retryable: true);
+      }
+      throw AppBackendException('网络请求失败：$error', retryable: true);
     } on AppAuthRequiredException catch (error) {
       throw AppBackendException(error.message);
     } on FormatException {
       rethrow;
-    } on http.ClientException catch (error) {
-      if (kIsWeb) {
-        throw AppBackendException(
-          '网络请求失败：浏览器无法访问后端，请检查后端 CORS 配置和地址。$error',
-        );
-      }
-      throw AppBackendException('网络请求失败：$error');
     } on Object catch (error) {
       throw AppBackendException('网络请求失败：$error');
     } finally {
@@ -194,6 +239,96 @@ class AppBackendClient {
     throw const AppBackendException('后端响应格式异常');
   }
 
+  static bool isTransientStatus(int statusCode) =>
+      statusCode == 408 ||
+      statusCode == 429 ||
+      (statusCode >= 500 && statusCode < 600);
+
+  AppBackendException _responseException(
+    String path,
+    http.Response response,
+    Map<String, dynamic> body,
+  ) {
+    final status = response.statusCode;
+    final code = body['code'];
+    final message = _responseMessage(body, status);
+    var retryable = isTransientStatus(status);
+    if (path == '/api/ai/chat') {
+      final httpSuccess = status >= 200 && status < 300;
+      final backendStatus = int.tryParse('$code');
+      final explicitClientError = backendStatus != null &&
+          backendStatus >= 400 &&
+          backendStatus < 500 &&
+          !isTransientStatus(backendStatus);
+      // The gateway uses HTTP 400 for some opaque provider failures.
+      final providerFailure = (httpSuccess || status == 400) &&
+          (!explicitClientError || backendStatus == 400) &&
+          RegExp(r'^[a-z][a-z0-9._-]*\s*调用失败$', caseSensitive: false)
+              .hasMatch(message);
+      const permanentMessages = {
+        '请先登录以使用官方 AI',
+        '登录已过期',
+        '余额不足',
+        '点数不足',
+        '模型配置无效',
+      };
+      retryable = retryable ||
+          (httpSuccess &&
+              !explicitClientError &&
+              !permanentMessages.contains(message)) ||
+          providerFailure;
+      return AppBackendException(
+        '$message（HTTP $status${code == null ? '' : '，code=$code'}）',
+        retryable: retryable,
+        retryAfter: parseRetryAfter(response.headers['retry-after']),
+      );
+    }
+    return AppBackendException(
+      message,
+      retryable: retryable,
+      retryAfter: parseRetryAfter(response.headers['retry-after']),
+    );
+  }
+
+  static Duration? parseRetryAfter(String? value) {
+    if (value == null || value.trim().isEmpty) return null;
+    final seconds = int.tryParse(value.trim());
+    if (seconds != null) return Duration(seconds: seconds.clamp(0, 300));
+    // HTTP-date form: Sun, 06 Nov 1994 08:49:37 GMT.
+    final match = RegExp(
+            r'^[A-Za-z]{3}, (\d{1,2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$')
+        .firstMatch(value.trim());
+    if (match == null) return null;
+    const months = {
+      'Jan': 1,
+      'Feb': 2,
+      'Mar': 3,
+      'Apr': 4,
+      'May': 5,
+      'Jun': 6,
+      'Jul': 7,
+      'Aug': 8,
+      'Sep': 9,
+      'Oct': 10,
+      'Nov': 11,
+      'Dec': 12
+    };
+    final month = months[match.group(2)];
+    if (month == null) return null;
+    final date = DateTime.utc(
+        int.parse(match.group(3)!),
+        month,
+        int.parse(match.group(1)!),
+        int.parse(match.group(4)!),
+        int.parse(match.group(5)!),
+        int.parse(match.group(6)!));
+    final remaining = date.difference(DateTime.now().toUtc());
+    if (remaining.isNegative) return Duration.zero;
+    return remaining > const Duration(minutes: 5)
+        ? const Duration(minutes: 5)
+        : remaining;
+  }
+
   String _responseMessage(Map<String, dynamic> body, int statusCode) {
     final message = body['message'];
     if (message is String && message.trim().isNotEmpty) return message.trim();
@@ -202,9 +337,12 @@ class AppBackendClient {
 }
 
 class AppBackendException implements Exception {
-  const AppBackendException(this.message);
+  const AppBackendException(this.message,
+      {this.retryable = false, this.retryAfter});
 
   final String message;
+  final bool retryable;
+  final Duration? retryAfter;
 
   @override
   String toString() => message;

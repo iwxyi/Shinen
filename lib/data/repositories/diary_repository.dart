@@ -6,6 +6,8 @@ import 'package:shared_preferences/shared_preferences.dart' as raw_preferences;
 
 import '../models/ai_embedding.dart';
 import '../models/diary_entry.dart';
+import '../models/period_summary.dart';
+import '../services/ai_queue_storage.dart';
 import '../models/diary_analysis_status.dart';
 import 'ai_analysis_queue_repository.dart';
 import 'ai_embedding_repository.dart';
@@ -80,6 +82,10 @@ class DiaryRepository {
         previous.date.month != entry.date.month) {
       await _markPeriodSummaryChanged(previous);
       await _markPeriodSummaryChanged(entry);
+    } else if (previous.content != entry.content ||
+        previous.title != entry.title ||
+        previous.date != entry.date) {
+      await markPeriodAnalysisChanged(entry);
     }
     if (notify) {
       DiaryChangeBus.bump();
@@ -196,13 +202,44 @@ class DiaryRepository {
       _entriesInRange(start, end);
 
   Future<List<DiaryEntry>> recentEntries(
-      {int limit = 5, String? excludingId}) async {
-    final dates = (await listEntryDates())
-        .entries
+      {int limit = 5, String? excludingId, DiaryEntry? beforeEntry}) async {
+    final dates = await listEntryDates();
+    final sameDay = beforeEntry == null
+        ? const <String>{}
+        : await earlierEntriesOnSameDay(beforeEntry, dates);
+    final candidates = dates.entries
         .where((item) => item.key != excludingId)
+        .where((item) =>
+            beforeEntry == null ||
+            item.value.compareTo(beforeEntry.dayKey) < 0 ||
+            sameDay.contains(item.key))
         .toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    return getEntriesByIds(dates.take(limit).map((item) => item.key));
+      ..sort((a, b) {
+        final day = b.value.compareTo(a.value);
+        return day == 0 ? b.key.compareTo(a.key) : day;
+      });
+    return getEntriesByIds(candidates.take(limit).map((item) => item.key));
+  }
+
+  Future<Set<String>> earlierEntriesOnSameDay(
+      DiaryEntry entry, Map<String, String> dates) async {
+    final ids =
+        dates.keys.where((id) => id != entry.id && dates[id] == entry.dayKey);
+    if (ids.isEmpty) return const {};
+    final entries = await getEntriesByIds(ids);
+    return {
+      for (final earlier in entries)
+        if (compareWithinDay(
+                earlier.createdAt, earlier.id, entry.createdAt, entry.id) <
+            0)
+          earlier.id,
+    };
+  }
+
+  static int compareWithinDay(
+      DateTime at, String id, DateTime otherAt, String otherId) {
+    final time = at.compareTo(otherAt);
+    return time != 0 ? time : id.compareTo(otherId);
   }
 
   Future<List<DiaryEntry>> getEntriesByIds(Iterable<String> ids) async {
@@ -267,26 +304,27 @@ class DiaryRepository {
     await _storage();
   }
 
-  Future<void> moveToTrash(String id) async {
-    final prefs = await _storage();
-    final raw = await prefs.read('$_entryPrefix$id');
-    if (raw == null) return;
-    final deletedAt = DateTime.now();
-    final trashPayload = {
-      'entry': jsonDecode(raw),
-      'deletedAt': deletedAt.toIso8601String(),
-    };
-    await prefs.write({
-      '$_trashPrefix$id': jsonEncode(trashPayload),
-      '$_entryPrefix$id': null,
-      '$_recoveryPrefix$id': null,
-    });
-    final deletedEntry =
-        DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
-    await _markPeriodSummaryChanged(deletedEntry);
-    await _stopAiQueueForTrashedEntry(id);
-    DiaryChangeBus.bump();
-  }
+  Future<void> moveToTrash(String id) => AiQueueStorage.run(() async {
+        final prefs = await _storage();
+        final raw = await prefs.read('$_entryPrefix$id');
+        if (raw == null) return;
+        final deletedAt = DateTime.now();
+        final trashPayload = {
+          'entry': jsonDecode(raw),
+          'deletedAt': deletedAt.toIso8601String(),
+        };
+        await prefs.write({
+          '$_trashPrefix$id': jsonEncode(trashPayload),
+          '$_entryPrefix$id': null,
+          '$_recoveryPrefix$id': null,
+        });
+        final deletedEntry =
+            DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+        await _stopAiQueueForTrashedEntry(id);
+        await _markPeriodSummaryChanged(deletedEntry);
+        await _reconcilePeriodJobsAfterRemoval(deletedEntry);
+        DiaryChangeBus.bump();
+      });
 
   Future<void> moveManyToTrash(Iterable<String> ids) async {
     for (final id in ids) {
@@ -530,7 +568,7 @@ class DiaryRepository {
     await retrievalTraceRepository.deleteForSourceIds(memoryIds);
     await memoryRepository.deleteForSourceEntry(id);
     await const StoneTaskRepository().deleteForSourceEntry(id);
-    await const AiAnalysisQueueRepository().deleteJob(id);
+    await _stopAiQueueForTrashedEntry(id);
     await const AiEmbeddingRepository().deleteForEntry(id);
     await const AiFeedbackRepository().deleteFeedback(id);
     await promptTraceRepository.deleteForEntry(id);
@@ -547,6 +585,50 @@ class DiaryRepository {
   Future<void> _stopAiQueueForTrashedEntry(String id) async {
     await const AiAnalysisQueueRepository().deleteJob(id);
     await const AiAnalysisQueueRepository().deleteJob('embedding:$id');
+  }
+
+  Future<void> _reconcilePeriodJobsAfterRemoval(DiaryEntry removed) async {
+    const queue = AiAnalysisQueueRepository();
+    const summaries = PeriodSummaryRepository();
+    final monthId = PeriodSummaryRepository.monthId(removed.date);
+    for (final periodId in [
+      monthId,
+      PeriodSummaryRepository.yearId(removed.date.year)
+    ]) {
+      final job = await queue.getJob(periodId);
+      if (job == null) continue;
+      final entries = periodId == monthId
+          ? await listEntriesForMonth(removed.date)
+          : await listEntriesForYear(removed.date.year);
+      final remaining = {
+        for (final entry in entries)
+          if (entry.content.trim().isNotEmpty) entry.id,
+      };
+      final saved = await summaries.getSummary(periodId);
+      if (remaining.isEmpty) {
+        await queue.deleteJob(periodId);
+        if (saved == null) await summaries.deleteStatus(periodId);
+        continue;
+      }
+      final status = await summaries.getStatus(periodId);
+      final coverage = saved?.coveredEntryIds.toSet();
+      if (job.canRun &&
+          coverage != null &&
+          coverage.length == remaining.length &&
+          coverage.containsAll(remaining) &&
+          status?.changedEntryIds.length == 1 &&
+          status?.changedEntryIds.single == removed.id) {
+        await queue.deleteJob(periodId);
+        await summaries.saveStatus(PeriodSummaryStatus(
+          id: periodId,
+          state: saved!.generator.startsWith('ai-')
+              ? PeriodSummaryState.completed
+              : PeriodSummaryState.failed,
+          updatedAt: DateTime.now(),
+          message: '已有总结覆盖当前日记',
+        ));
+      }
+    }
   }
 
   Future<bool> _needsAiRebuild(DiaryEntry entry) async {
@@ -592,6 +674,15 @@ class DiaryRepository {
       currentMonthEntryCount: monthCount,
       currentYearEntryCount: yearCount,
     );
+  }
+
+  Future<void> markPeriodAnalysisChanged(DiaryEntry entry) async {
+    const summaries = PeriodSummaryRepository();
+    final month =
+        await summaries.getSummary(PeriodSummaryRepository.monthId(entry.date));
+    final year = await summaries
+        .getSummary(PeriodSummaryRepository.yearId(entry.date.year));
+    if (month != null || year != null) await _markPeriodSummaryChanged(entry);
   }
 
   Future<void> _markPeriodSummariesChangedForEntries(

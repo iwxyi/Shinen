@@ -1,14 +1,17 @@
 import 'dart:convert';
 
+import '../models/ai_feedback.dart';
 import '../models/diary_entry.dart';
 import '../models/diary_insight.dart';
 import '../models/entry_summary.dart';
 import '../models/memory_entry.dart';
 import '../repositories/diary_repository.dart';
+import '../repositories/ai_feedback_repository.dart';
 import '../repositories/entry_summary_repository.dart';
 import '../repositories/insight_repository.dart';
 import '../repositories/memory_repository.dart';
 import 'ai_client_service.dart';
+import 'ai_queue_storage.dart';
 
 class AiUserProfileService {
   const AiUserProfileService({
@@ -17,12 +20,15 @@ class AiUserProfileService {
     EntrySummaryRepository? summaryRepository,
     InsightRepository? insightRepository,
     MemoryRepository? memoryRepository,
+    AiFeedbackRepository? feedbackRepository,
   })  : _client = client ?? const AiClientService(),
         _diaryRepository = diaryRepository ?? const DiaryRepository(),
         _summaryRepository =
             summaryRepository ?? const EntrySummaryRepository(),
         _insightRepository = insightRepository ?? const InsightRepository(),
-        _memoryRepository = memoryRepository ?? const MemoryRepository();
+        _memoryRepository = memoryRepository ?? const MemoryRepository(),
+        _feedbackRepository =
+            feedbackRepository ?? const AiFeedbackRepository();
 
   static const profileMemoryId = 'ai-user-profile';
 
@@ -31,6 +37,7 @@ class AiUserProfileService {
   final EntrySummaryRepository _summaryRepository;
   final InsightRepository _insightRepository;
   final MemoryRepository _memoryRepository;
+  final AiFeedbackRepository _feedbackRepository;
 
   Future<MemoryEntry?> currentProfile() async {
     return (await currentState()).profile;
@@ -45,7 +52,14 @@ class AiUserProfileService {
       final activeSourceCount = sourceIds.intersection(entryIds).length;
       final newEntryCount = entryIds.difference(sourceIds).length;
       final removedSourceCount = sourceIds.difference(entryIds).length;
-      final changedCount = newEntryCount + removedSourceCount;
+      final corrections = await _feedbackRepository.listCorrections();
+      final correctedSinceProfile = sourceIds
+          .intersection(entryIds)
+          .where((id) =>
+              corrections[id]?.createdAt.isAfter(memory.updatedAt) == true)
+          .length;
+      final changedCount =
+          newEntryCount + removedSourceCount + correctedSinceProfile;
       return AiUserProfileState(
         profile: memory,
         totalEntryCount: entryIds.length,
@@ -90,6 +104,12 @@ class AiUserProfileService {
     final memories = (await _memoryRepository.listMemories())
         .where((memory) => memory.id != profileMemoryId && !memory.archived)
         .toList(growable: false);
+    final entryIds = entries.map((entry) => entry.id).toSet();
+    final corrections = (await _feedbackRepository.listCorrections())
+        .values
+        .where((feedback) => entryIds.contains(feedback.entryId))
+        .toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
     final now = DateTime.now();
     final systemPrompt =
         '你是拾年的长期用户画像助手。你要基于用户自己的日记摘要、长期记忆、历史洞察和少量原文预览，形成一份以“我”为中心的多维自我理解：TA 经历过什么、在意什么、如何感受和行动、处在哪个阶段、什么支持方式更契合 TA。你可以借鉴心理学、社会学和发展研究中的成熟观察维度，但必须由证据决定采用哪些维度，不能做诊断、贴标签、套模板或把用户简化成类型。若材料中出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，只能作为需要温柔支持和现实安全资源的信号处理，不能写成性格特征或成长素材。语气温暖、克制、具体、不施压。输出必须是 JSON。';
@@ -98,6 +118,7 @@ class AiUserProfileService {
       summaries: summaries,
       insights: insights,
       memories: memories,
+      corrections: corrections.take(24),
     );
     final jsonText = await _client.completeJson(
       systemPrompt: systemPrompt,
@@ -129,7 +150,7 @@ class AiUserProfileService {
           .clamp(0, 1)
           .toDouble(),
     );
-    await _memoryRepository.saveMemory(profile);
+    await AiQueueStorage.run(() => _memoryRepository.saveMemory(profile));
     return profile;
   }
 
@@ -138,6 +159,7 @@ class AiUserProfileService {
     required List<EntrySummary> summaries,
     required List<DiaryInsight> insights,
     required List<MemoryEntry> memories,
+    required Iterable<AiFeedback> corrections,
   }) {
     return '''请生成一份“长期用户画像”。这份画像的目标不是贴标签，也不是只记录事实清单，而是帮助后续 AI 和用户自己从多个维度理解“我”：这个用户是谁、经历过什么、在意什么、如何感受和行动、处在哪个阶段、哪些建议和回答方式会真正契合 TA。
 
@@ -169,6 +191,8 @@ class AiUserProfileService {
 13. 如果材料出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，不要把它写成固定人格或成长成绩；只能写成“后续回答需要优先关怀、降低压力、鼓励现实支持”的注意事项；
 14. 不要出现内部 ID、字段名、JSON 外文本或调试说明；
 15. sections 控制在 7-10 段，每段 60-140 字。
+16. 结合有日期的原话和生活记录。近期处境可解释当前状态，长期经历、关系、价值、偏好和持续变化可影响画像。用跨时间的证据区分当时与现在，记录改变及适用条件。
+17. 如果用户纠正与旧画像、记忆或洞察冲突，以其明确纠正的范围为准。不要延续被纠正的推测。
 
 日记摘要：
 ${summaries.isEmpty ? '无' : summaries.take(100).map(_summaryLine).join('\n')}
@@ -178,6 +202,9 @@ ${memories.isEmpty ? '无' : memories.take(60).map(_memoryLine).join('\n')}
 
 历史洞察：
 ${insights.isEmpty ? '无' : insights.take(80).map(_insightLine).join('\n')}
+
+用户对既有洞察的纠正：
+${corrections.isEmpty ? '无' : corrections.map((feedback) => '- entry:${feedback.entryId}｜${_dateLabel(feedback.createdAt)}｜${String.fromCharCodes((feedback.note ?? '用户标记该条洞察不准确。').runes.take(360))}').join('\n')}
 
 最近原文预览：
 ${entries.isEmpty ? '无' : entries.take(20).map(_entryLine).join('\n')}''';
@@ -193,8 +220,16 @@ ${entries.isEmpty ? '无' : entries.take(20).map(_entryLine).join('\n')}''';
         ...memory.tags
       ].take(8).join('、')}';
 
-  String _insightLine(DiaryInsight insight) =>
-      '- ${_dateLabel(insight.entryDate)}｜${insight.reflection}｜情绪:${insight.emotion}｜关键词:${insight.keywords.take(6).join('、')}｜记忆:${insight.memorySummary}';
+  String _insightLine(DiaryInsight insight) {
+    final wishes =
+        insight.userWishes.map((wish) => wish.text).take(2).join('；');
+    return [
+      '- ${_dateLabel(insight.entryDate)}｜${insight.reflection}｜情绪:${insight.emotion}｜关键词:${insight.keywords.take(6).join('、')}｜记忆:${insight.memorySummary}',
+      for (final item in insight.shortTermContext.take(2)) '当时的处境：${item.text}',
+      for (final item in insight.longTermContext.take(2)) '长期线索：${item.text}',
+      if (wishes.isNotEmpty) '用户当时原话：$wishes',
+    ].join('｜');
+  }
 
   String _entryLine(DiaryEntry entry) =>
       '- ${_dateLabel(entry.date)}｜${entry.title ?? entry.excerpt}｜${entry.excerpt}';

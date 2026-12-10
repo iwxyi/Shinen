@@ -4,17 +4,16 @@ import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
+import '../../../core/theme/app_motion.dart';
 import '../../diary/presentation/diary_edit_page.dart';
+import '../../diary/presentation/diary_preview_dialog.dart';
 import '../../../core/theme/app_theme.dart';
-import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_entry.dart';
-import '../../../data/models/diary_insight.dart';
 import '../../../data/models/period_summary.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
@@ -24,24 +23,6 @@ import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
 import '../../../data/repositories/period_summary_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
-import '../../ai_insight/presentation/ai_feedback_bar.dart';
-
-String? _temperatureLabel(String? value) {
-  final trimmed = value?.trim();
-  if (trimmed == null || trimmed.isEmpty) return null;
-  final normalized = trimmed
-      .replaceFirst(RegExp(r'\s*(℃|°C|C|°)$', caseSensitive: false), '')
-      .trim();
-  return normalized.isEmpty ? null : '$normalized℃';
-}
-
-bool _isVisibleLocation(String value) {
-  final trimmed = value.trim();
-  return trimmed.isNotEmpty &&
-      trimmed != '未选择地点' &&
-      trimmed != '点击选择地点' &&
-      trimmed != '定位中';
-}
 
 class ReviewPage extends StatefulWidget {
   const ReviewPage({super.key, this.active = true, this.activity});
@@ -618,541 +599,6 @@ class _SkeletonBlock extends StatelessWidget {
   }
 }
 
-class _EntryPreviewDialog extends StatefulWidget {
-  const _EntryPreviewDialog({required this.entries, required this.onOpenEntry});
-
-  final List<DiaryEntry> entries;
-  final ValueChanged<String> onOpenEntry;
-
-  @override
-  State<_EntryPreviewDialog> createState() => _EntryPreviewDialogState();
-}
-
-class _EntryPreviewDialogState extends State<_EntryPreviewDialog> {
-  final _insightRepository = const InsightRepository();
-  late final PageController _pageController;
-  late final FocusNode _focusNode;
-  int _index = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _pageController = PageController();
-    _focusNode = FocusNode();
-  }
-
-  @override
-  void dispose() {
-    _pageController.dispose();
-    _focusNode.dispose();
-    super.dispose();
-  }
-
-  void _go(int delta) {
-    final next = (_index + delta).clamp(0, widget.entries.length - 1);
-    if (next == _index) return;
-    _pageController.animateToPage(
-      next,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-    );
-  }
-
-  KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-      _go(-1);
-      return KeyEventResult.handled;
-    }
-    if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-      _go(1);
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final screen = MediaQuery.sizeOf(context);
-    final width = math.min(screen.width * 0.92, 680.0);
-    final height = math.min(screen.height * 0.82, 680.0);
-    final hasPrevious = _index > 0;
-    final hasNext = _index < widget.entries.length - 1;
-    final previousLayerCount = math.min(_index, 3);
-    final nextLayerCount = math.min(widget.entries.length - _index - 1, 3);
-
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-      child: Focus(
-        autofocus: true,
-        focusNode: _focusNode,
-        onKeyEvent: _handleKey,
-        child: SizedBox(
-          width: width,
-          height: height,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              if (hasPrevious)
-                _PaperLayers(
-                  side: _PaperLayerSide.left,
-                  count: previousLayerCount,
-                ),
-              if (hasNext)
-                _PaperLayers(
-                  side: _PaperLayerSide.right,
-                  count: nextLayerCount,
-                ),
-              Padding(
-                padding: const EdgeInsets.all(12),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: PageView.builder(
-                    controller: _pageController,
-                    itemCount: widget.entries.length,
-                    onPageChanged: (value) => setState(() => _index = value),
-                    itemBuilder: (context, index) {
-                      final entry = widget.entries[index];
-                      return _EntryPreviewPage(
-                        entry: entry,
-                        positionLabel: '${index + 1}/${widget.entries.length}',
-                        insightFuture: _insightRepository.getInsight(entry.id),
-                        hasPrevious: hasPrevious,
-                        hasNext: hasNext,
-                        onPrevious: () => _go(-1),
-                        onNext: () => _go(1),
-                        onOpenEntry: () {
-                          Navigator.of(context).pop();
-                          widget.onOpenEntry(entry.id);
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-enum _PaperLayerSide { left, right }
-
-class _PaperLayers extends StatelessWidget {
-  const _PaperLayers({required this.side, required this.count});
-
-  final _PaperLayerSide side;
-  final int count;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return Positioned.fill(
-      child: IgnorePointer(
-        child: Stack(
-          children: [
-            for (var i = count - 1; i >= 0; i--)
-              Positioned(
-                top: 18.0 + i * 7,
-                bottom: 4.0 + i * 7,
-                left: side == _PaperLayerSide.left ? 0.0 + i * 10 : 24.0,
-                right: side == _PaperLayerSide.right ? 0.0 + i * 10 : 24.0,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: colorScheme.surfaceContainerHighest
-                        .withValues(alpha: 0.68 - i * 0.1),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: colorScheme.outlineVariant,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.05),
-                        blurRadius: 8,
-                        offset:
-                            Offset(side == _PaperLayerSide.left ? -2 : 2, 2),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PreviewArrow extends StatelessWidget {
-  const _PreviewArrow(
-      {required this.icon, required this.onPressed, required this.enabled});
-
-  final IconData icon;
-  final VoidCallback onPressed;
-  final bool enabled;
-
-  @override
-  Widget build(BuildContext context) {
-    return IconButton.filledTonal(
-      onPressed: enabled ? onPressed : null,
-      icon: Icon(icon),
-      style: IconButton.styleFrom(
-        visualDensity: VisualDensity.compact,
-      ),
-    );
-  }
-}
-
-class _EntryPreviewPage extends StatelessWidget {
-  const _EntryPreviewPage(
-      {required this.entry,
-      required this.positionLabel,
-      required this.insightFuture,
-      required this.hasPrevious,
-      required this.hasNext,
-      required this.onPrevious,
-      required this.onNext,
-      required this.onOpenEntry});
-
-  final DiaryEntry entry;
-  final String positionLabel;
-  final Future<DiaryInsight?> insightFuture;
-  final bool hasPrevious;
-  final bool hasNext;
-  final VoidCallback onPrevious;
-  final VoidCallback onNext;
-  final VoidCallback onOpenEntry;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final theme = Theme.of(context);
-    final shinen = theme.shinenColors;
-    final meta = [
-      if (_isVisibleLocation(entry.location)) entry.location,
-      if (entry.weather.trim().isNotEmpty && entry.weather != '天气')
-        entry.weather,
-      if (_temperatureLabel(entry.temperature) != null)
-        _temperatureLabel(entry.temperature)!,
-    ].join(' · ');
-
-    return Card(
-      elevation: shinen.cardStyle == ShinenCardStyle.glass ? 1 : 0,
-      shadowColor: Colors.black.withValues(alpha: 0.16),
-      clipBehavior: Clip.antiAlias,
-      margin: EdgeInsets.zero,
-      color: shinen.cardColor(
-          colorScheme.surface, theme.brightness == Brightness.dark),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(shinen.cardRadius),
-        side: shinen.cardBorderSide(colorScheme.outlineVariant),
-      ),
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 14, 8, 10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _dateLabel(entry.date),
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ),
-                Text(
-                  positionLabel,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                ),
-                IconButton(
-                  tooltip: '关闭',
-                  onPressed: () => Navigator.of(context).pop(),
-                  icon: const Icon(Icons.close),
-                ),
-              ],
-            ),
-          ),
-          const Divider(height: 1),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.all(18),
-              children: [
-                if (meta.isNotEmpty) ...[
-                  Text(
-                    meta,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                  ),
-                  const SizedBox(height: 14),
-                ],
-                _EntryMarkdownPreview(text: entry.content),
-                const SizedBox(height: 18),
-                FutureBuilder<DiaryInsight?>(
-                  future: insightFuture,
-                  builder: (context, snapshot) {
-                    final insight = snapshot.data;
-                    if (snapshot.connectionState == ConnectionState.waiting) {
-                      return const LinearProgressIndicator(minHeight: 2);
-                    }
-                    if (insight == null) {
-                      return _InsightPreviewEmpty(onOpenEntry: onOpenEntry);
-                    }
-                    return _InsightPreview(insight: insight);
-                  },
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 16),
-            child: Row(
-              children: [
-                _PreviewArrow(
-                  icon: Icons.chevron_left,
-                  enabled: hasPrevious,
-                  onPressed: onPrevious,
-                ),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: FilledButton.icon(
-                    onPressed: onOpenEntry,
-                    icon: const Icon(Icons.open_in_new),
-                    label: const Text('打开完整日记'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                _PreviewArrow(
-                  icon: Icons.chevron_right,
-                  enabled: hasNext,
-                  onPressed: onNext,
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  static String _dateLabel(DateTime date) {
-    const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-    return '${date.year}年${date.month}月${date.day}日 ${weekdays[date.weekday - 1]}';
-  }
-}
-
-class _InsightPreviewEmpty extends StatelessWidget {
-  const _InsightPreviewEmpty({required this.onOpenEntry});
-
-  final VoidCallback onOpenEntry;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      elevation: 0,
-      margin: EdgeInsets.zero,
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: const Padding(
-        padding: EdgeInsets.all(14),
-        child: Text('还没有 AI 分析。打开完整日记后可以生成分析。'),
-      ),
-    );
-  }
-}
-
-class _InsightPreview extends StatelessWidget {
-  const _InsightPreview({required this.insight});
-
-  final DiaryInsight insight;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      elevation: 0,
-      margin: EdgeInsets.zero,
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('AI 分析', style: Theme.of(context).textTheme.titleSmall),
-            if (insight.reflection.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              SimpleMarkdownText(text: insight.reflection),
-            ],
-            if (insight.emotion.isNotEmpty ||
-                insight.keywords.isNotEmpty ||
-                insight.people.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  if (insight.emotion.isNotEmpty)
-                    Chip(label: Text(insight.emotion)),
-                  for (final keyword in insight.keywords.take(4))
-                    Chip(label: Text(keyword)),
-                  for (final person in insight.people.take(3))
-                    Chip(label: Text(person)),
-                ],
-              ),
-            ],
-            if (insight.stoneTitle.isNotEmpty ||
-                insight.stoneDescription.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              if (insight.stoneTitle.isNotEmpty)
-                SimpleMarkdownText(text: '### ${insight.stoneTitle}'),
-              if (insight.stoneDescription.isNotEmpty)
-                SimpleMarkdownText(text: insight.stoneDescription),
-            ],
-            const SizedBox(height: 12),
-            AiFeedbackBar(entryId: insight.entryId),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _EntryMarkdownPreview extends StatelessWidget {
-  const _EntryMarkdownPreview({required this.text});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final lines = text.trim().isEmpty ? ['空白日记'] : text.split('\n');
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (final line in lines) _EntryMarkdownLine(line: line),
-      ],
-    );
-  }
-}
-
-class _EntryMarkdownLine extends StatelessWidget {
-  const _EntryMarkdownLine({required this.line});
-
-  final String line;
-
-  @override
-  Widget build(BuildContext context) {
-    final trimmed = line.trimRight();
-    if (trimmed.trim().isEmpty) {
-      return const SizedBox(height: 8);
-    }
-
-    final headingMatch = RegExp(r'^(#{1,3})\s+(.+)$').firstMatch(trimmed);
-    if (headingMatch != null) {
-      final level = headingMatch.group(1)!.length;
-      final value = headingMatch.group(2)!.trim();
-      final style = switch (level) {
-        1 => Theme.of(context).textTheme.headlineSmall,
-        2 => Theme.of(context).textTheme.titleLarge,
-        _ => Theme.of(context).textTheme.titleMedium,
-      };
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: _MarkdownInlineText(text: value, style: style),
-      );
-    }
-
-    if (trimmed.startsWith('> ')) {
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: _MarkdownInlineText(text: trimmed.substring(2)),
-          ),
-        ),
-      );
-    }
-
-    final bullet = RegExp(r'^[-*]\s+(.+)$').firstMatch(trimmed);
-    if (bullet != null) {
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 6),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('• '),
-            Expanded(child: _MarkdownInlineText(text: bullet.group(1)!)),
-          ],
-        ),
-      );
-    }
-
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: _MarkdownInlineText(text: trimmed),
-    );
-  }
-}
-
-class _MarkdownInlineText extends StatelessWidget {
-  const _MarkdownInlineText({required this.text, this.style});
-
-  final String text;
-  final TextStyle? style;
-
-  @override
-  Widget build(BuildContext context) {
-    final baseStyle = style ?? Theme.of(context).textTheme.bodyMedium;
-    return RichText(
-      text: TextSpan(
-        style: baseStyle?.copyWith(
-          color: baseStyle.color ?? Theme.of(context).colorScheme.onSurface,
-        ),
-        children: _spans(context, text),
-      ),
-    );
-  }
-
-  List<TextSpan> _spans(BuildContext context, String value) {
-    final spans = <TextSpan>[];
-    final pattern = RegExp(r'(\*\*[^*]+\*\*|`[^`]+`)');
-    var cursor = 0;
-    for (final match in pattern.allMatches(value)) {
-      if (match.start > cursor) {
-        spans.add(TextSpan(text: value.substring(cursor, match.start)));
-      }
-      final token = match.group(0)!;
-      if (token.startsWith('**')) {
-        spans.add(TextSpan(
-          text: token.substring(2, token.length - 2),
-          style: const TextStyle(fontWeight: FontWeight.w700),
-        ));
-      } else if (token.startsWith('`')) {
-        spans.add(TextSpan(
-          text: token.substring(1, token.length - 1),
-          style: TextStyle(
-            fontFamily: 'monospace',
-            backgroundColor:
-                Theme.of(context).colorScheme.surfaceContainerHighest,
-          ),
-        ));
-      }
-      cursor = match.end;
-    }
-    if (cursor < value.length) {
-      spans.add(TextSpan(text: value.substring(cursor)));
-    }
-    return spans;
-  }
-}
-
 enum _YearHeatmapMode { months, continuous }
 
 class _YearList extends StatefulWidget {
@@ -1178,15 +624,15 @@ class _YearList extends StatefulWidget {
 class _YearListState extends State<_YearList> {
   _YearHeatmapMode? _mode;
 
-  Future<void> _openEntryPreview(DateTime date) async {
+  Future<void> _openEntryPreview(DateTime date, BuildContext cell) async {
     final entries = await const DiaryRepository().getEntriesForDate(date);
     if (entries.isEmpty || !mounted) return;
-    await showDialog<void>(
+    await showDiaryPreview(
       context: context,
-      builder: (context) => _EntryPreviewDialog(
-        entries: entries,
-        onOpenEntry: widget.onOpenEntry,
-      ),
+      entryIds: entries.reversed.map((entry) => entry.id).toList(),
+      initialIndex: entries.length - 1,
+      origin: () => cell,
+      onOpenEntry: widget.onOpenEntry,
     );
   }
 
@@ -1407,6 +853,8 @@ class _YearStats extends StatelessWidget {
   }
 }
 
+typedef _OpenDayPreview = void Function(DateTime date, BuildContext cell);
+
 class _YearMonthHeatmap extends StatelessWidget {
   const _YearMonthHeatmap(
       {required this.year,
@@ -1420,7 +868,7 @@ class _YearMonthHeatmap extends StatelessWidget {
   final int month;
   final Map<String, int> dayGroups;
   final Set<String> selectedIds;
-  final ValueChanged<DateTime> onOpenEntries;
+  final _OpenDayPreview onOpenEntries;
   final ValueChanged<String> onLongSelectEntry;
 
   @override
@@ -1493,7 +941,7 @@ class _YearContinuousHeatmap extends StatelessWidget {
   final int year;
   final Map<String, int> dayGroups;
   final Set<String> selectedIds;
-  final ValueChanged<DateTime> onOpenEntries;
+  final _OpenDayPreview onOpenEntries;
   final ValueChanged<String> onLongSelectEntry;
 
   @override
@@ -1552,7 +1000,7 @@ class _HeatmapGrid extends StatelessWidget {
   final List<DateTime> dates;
   final Rect Function(DateTime) rectForDate;
   final Map<String, int> dayGroups;
-  final ValueChanged<DateTime> onOpenEntries;
+  final _OpenDayPreview onOpenEntries;
   final ValueChanged<String> onLongSelectEntry;
   final CustomPainter painter;
 
@@ -1581,19 +1029,21 @@ class _HeatmapGrid extends StatelessWidget {
       message: '$key · $count 篇日记',
       child: Material(
         type: MaterialType.transparency,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(4),
-          hoverColor: colors.onSurface.withValues(alpha: 0.22),
-          splashColor: colors.onSurface.withValues(alpha: 0.30),
-          onTap: count == 0 ? null : () => onOpenEntries(date),
-          onLongPress: count == 0
-              ? null
-              : () async {
-                  final entries =
-                      await const DiaryRepository().getEntriesForDate(date);
-                  if (entries.isNotEmpty) onLongSelectEntry(entries.first.id);
-                },
-          child: const SizedBox.expand(),
+        child: Builder(
+          builder: (cell) => InkWell(
+            borderRadius: BorderRadius.circular(4),
+            hoverColor: colors.onSurface.withValues(alpha: 0.22),
+            splashColor: colors.onSurface.withValues(alpha: 0.30),
+            onTap: count == 0 ? null : () => onOpenEntries(date, cell),
+            onLongPress: count == 0
+                ? null
+                : () async {
+                    final entries =
+                        await const DiaryRepository().getEntriesForDate(date);
+                    if (entries.isNotEmpty) onLongSelectEntry(entries.first.id);
+                  },
+            child: const SizedBox.expand(),
+          ),
         ),
       ),
     );
@@ -2018,8 +1468,8 @@ class _ReviewEntryCard extends StatelessWidget {
         onTap: onTap,
         onLongPress: onLongPress,
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
+          duration: AppMotion.duration(context, AppMotion.response),
+          curve: AppMotion.settle,
           padding: const EdgeInsets.fromLTRB(16, 13, 14, 13),
           color: selected
               ? colorScheme.primary.withValues(alpha: 0.08)
@@ -2057,7 +1507,7 @@ class _ReviewEntryCard extends StatelessWidget {
                 ),
               ),
               AnimatedSwitcher(
-                duration: const Duration(milliseconds: 140),
+                duration: AppMotion.duration(context, AppMotion.response),
                 child: selected
                     ? Padding(
                         key: const ValueKey('selected'),
@@ -3234,11 +2684,11 @@ class _TimelineEntry extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final meta = [
-      if (_isVisibleLocation(entry.location)) entry.location,
+      if (isVisibleDiaryLocation(entry.location)) entry.location,
       if (entry.weather.trim().isNotEmpty && entry.weather != '天气')
         entry.weather,
-      if (_temperatureLabel(entry.temperature) != null)
-        _temperatureLabel(entry.temperature)!,
+      if (diaryTemperatureLabel(entry.temperature) != null)
+        diaryTemperatureLabel(entry.temperature)!,
     ].join(' · ');
 
     final theme = Theme.of(context);
@@ -3269,8 +2719,8 @@ class _TimelineEntry extends StatelessWidget {
         onTap: () => onOpenEntry(entry.id),
         onLongPress: () => onLongSelectEntry(entry.id),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          curve: Curves.easeOutCubic,
+          duration: AppMotion.duration(context, AppMotion.response),
+          curve: AppMotion.settle,
           padding: EdgeInsets.symmetric(
             horizontal: isGlass ? 20 : 16,
             vertical: 16,
@@ -3329,7 +2779,7 @@ class _TimelineEntry extends StatelessWidget {
                 ),
               ),
               AnimatedSwitcher(
-                duration: const Duration(milliseconds: 140),
+                duration: AppMotion.duration(context, AppMotion.response),
                 child: selected
                     ? Padding(
                         key: const ValueKey('selected'),

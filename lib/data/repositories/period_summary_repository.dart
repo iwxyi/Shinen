@@ -60,6 +60,11 @@ class PeriodSummaryRepository {
         '$_statusPrefix${status.id}', jsonEncode(status.toJson()));
   }
 
+  Future<void> deleteStatus(String id) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('$_statusPrefix$id');
+  }
+
   Future<PeriodSummaryStatus?> getStatus(String id) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = _safeGetString(prefs, '$_statusPrefix$id');

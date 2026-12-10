@@ -1,4 +1,6 @@
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show kIsWeb, setEquals;
 
 import '../models/ai_embedding.dart';
 import '../../core/errors/app_error_reporter.dart';
@@ -14,6 +16,7 @@ import '../repositories/ai_analysis_queue_bus.dart';
 import '../repositories/ai_embedding_repository.dart';
 import '../repositories/ai_retrieval_trace_repository.dart';
 import '../repositories/diary_repository.dart';
+import '../repositories/diary_change_bus.dart';
 import '../repositories/entry_summary_repository.dart';
 import '../repositories/insight_repository.dart';
 import '../repositories/period_summary_repository.dart';
@@ -22,6 +25,7 @@ import 'embedding_service.dart';
 import 'entry_summary_service.dart';
 import 'ai_cpu_background.dart';
 import 'ai_client_service.dart';
+import 'ai_queue_storage.dart';
 import 'ai_embedding_text_builder.dart';
 import 'ai_user_profile_service.dart';
 import 'period_summary_service.dart';
@@ -70,7 +74,8 @@ class AiAnalysisQueueRunner {
 
   static Future<void>? _activeRun;
   static DateTime? _activeRunStartedAt;
-  static const _defaultInsightStageTimeout = Duration(minutes: 2);
+  static Timer? _retryTimer;
+  static const _defaultInsightStageTimeout = Duration(minutes: 3);
   static const _defaultJobExecutionTimeout = Duration(minutes: 5);
 
   static bool get isRunning => _activeRun != null;
@@ -155,6 +160,195 @@ class AiAnalysisQueueRunner {
     return enqueued;
   }
 
+  Future<int> enqueueAllDailyAnalysis({bool onlyMissing = false}) async {
+    final startedAt = DateTime.now();
+    final generation = startedAt.microsecondsSinceEpoch;
+    final batchPrefix =
+        onlyMissing ? 'daily-repair:' : AiAnalysisJob.dailyRebuildBatchPrefix;
+    final batchId = '$batchPrefix$generation';
+    final label =
+        '${onlyMissing ? '补齐日记整理' : '重新整理日记'} ${_dateTimeLabel(startedAt)}';
+    final tracked = <String, AiAnalysisJob>{
+      if (onlyMissing)
+        for (final job in await _queueRepository.listJobs())
+          if (job.type == AiAnalysisJobType.diary) job.entryId: job,
+    };
+    var count = 0;
+    await for (final page in _diaryRepository.scanEntries()) {
+      final entries = <DiaryEntry>[];
+      for (final entry in page) {
+        if (entry.content.trim().isEmpty) continue;
+        if (onlyMissing) {
+          final job = tracked[entry.id];
+          if (job != null && job.state != AiAnalysisJobState.completed)
+            continue;
+          final summary = await _summaryRepository.getSummary(entry.id);
+          if (summary?.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt) ==
+                  true &&
+              await _insightRepository.getInsight(entry.id) != null) continue;
+        }
+        entries.add(entry);
+      }
+      final jobs = await _queueRepository.enqueueEntries(
+        entries,
+        batchId: batchId,
+        batchLabel: label,
+        minimumGeneration: generation,
+      );
+      count += jobs.length;
+    }
+    return count;
+  }
+
+  Future<void> prepareToContinue() async {
+    await _queueRepository.enqueueMissingPeriodDependencies(
+        limit: null, whilePaused: true);
+    await _queueRepository.setPaused(false);
+  }
+
+  /// Rebuilds scheduling records from active diaries and existing artifacts.
+  Future<int> rebuildQueue() async {
+    await _queueRepository.setPaused(true);
+    await waitUntilIdle();
+    final revision = DiaryChangeBus.version.value;
+    final now = DateTime.now();
+    final version = now.microsecondsSinceEpoch;
+    final jobs = <AiAnalysisJob>[];
+    final periods = <String, Map<String, DateTime>>{};
+    final previous = await _queueRepository.listJobs();
+    final forcedEmbeddings = {
+      for (final job in previous)
+        if (job.type == AiAnalysisJobType.embeddingRebuild &&
+            job.state != AiAnalysisJobState.completed)
+          job.entryId,
+    };
+    AiAnalysisJob makeJob(String id, String entryId, AiAnalysisJobType type,
+            int inputVersion) =>
+        AiAnalysisJob(
+          id: id,
+          entryId: entryId,
+          targetId: entryId,
+          type: type,
+          pipelineVersion: inputVersion,
+          state: AiAnalysisJobState.pending,
+          currentStage: AiAnalysisStage.queued,
+          createdAt: now,
+          updatedAt: now,
+          batchId: 'queue-rebuild:$version',
+          batchLabel: '重建整理队列 ${_dateTimeLabel(now)}',
+          idempotencyGeneration: version,
+        );
+
+    await for (final page in _diaryRepository.scanEntries()) {
+      for (final entry in page) {
+        if (entry.content.trim().isEmpty) continue;
+        final date = entry.date;
+        periods.putIfAbsent(
+                PeriodSummaryRepository.monthId(date), () => {})[entry.id] =
+            entry.updatedAt;
+        periods.putIfAbsent(
+                PeriodSummaryRepository.yearId(date.year), () => {})[entry.id] =
+            entry.updatedAt;
+        final kind = await _missingDiaryWork(entry,
+            forceIndex: forcedEmbeddings.contains(entry.id));
+        if (kind == null) continue;
+        final id = kind == AiAnalysisJobType.diary
+            ? entry.id
+            : 'embedding:${entry.id}';
+        jobs.add(makeJob(
+            id, entry.id, kind, entry.updatedAt.microsecondsSinceEpoch));
+      }
+    }
+    final summaries = {
+      for (final summary in await _periodSummaryRepository.listSummaries())
+        summary.id: summary,
+    };
+    final statuses = {
+      for (final status in await _periodSummaryRepository.listStatuses())
+        status.id: status,
+    };
+    for (final MapEntry(key: id, value: covered) in periods.entries) {
+      final summary = summaries[id];
+      final previousCoverage = summary?.coveredEntryIds.toSet();
+      final coveredMatches = previousCoverage != null &&
+          (previousCoverage.isEmpty
+              ? summary!.entryCount == covered.length
+              : setEquals(previousCoverage, covered.keys.toSet()));
+      if (coveredMatches &&
+          statuses[id]?.needsUpdate != true &&
+          !covered.values
+              .any((updatedAt) => updatedAt.isAfter(summary!.generatedAt))) {
+        continue;
+      }
+      jobs.add(makeJob(
+          id,
+          id,
+          id.startsWith('month:')
+              ? AiAnalysisJobType.monthSummary
+              : AiAnalysisJobType.yearSummary,
+          version));
+    }
+    final profile = previous
+        .where((job) =>
+            job.type == AiAnalysisJobType.userProfile &&
+            job.state != AiAnalysisJobState.completed)
+        .firstOrNull;
+    if (profile != null)
+      jobs.add(makeJob(profile.id, profile.targetId, profile.type, version));
+
+    await AiQueueStorage.run(() async {
+      if (DiaryChangeBus.version.value != revision) {
+        throw StateError('重建时日记有变动，请再执行一次重建');
+      }
+      await _queueRepository.replaceJobs(jobs);
+    });
+    return jobs.length;
+  }
+
+  Future<void> reconcileRestoredEntries(Iterable<DiaryEntry> entries) async {
+    final now = DateTime.now();
+    final batchId = 'restore:${now.microsecondsSinceEpoch}';
+    const batchLabel = '恢复备份后补齐 AI 资料';
+    final daily = <DiaryEntry>[];
+    for (final entry in entries) {
+      await _queueRepository.deleteJob(entry.id);
+      await _queueRepository.deleteJob('embedding:${entry.id}');
+      if (entry.content.trim().isEmpty) continue;
+      switch (await _missingDiaryWork(entry)) {
+        case AiAnalysisJobType.diary:
+          daily.add(entry);
+        case AiAnalysisJobType.embeddingRebuild:
+          await _queueRepository.enqueueEmbeddingRebuildEntry(entry,
+              batchId: batchId, batchLabel: batchLabel);
+        default:
+          break;
+      }
+    }
+    await _queueRepository.enqueueEntries(daily,
+        batchId: batchId,
+        batchLabel: batchLabel,
+        minimumGeneration: now.microsecondsSinceEpoch);
+  }
+
+  Future<AiAnalysisJobType?> _missingDiaryWork(DiaryEntry entry,
+      {bool forceIndex = false}) async {
+    final summary = await _summaryRepository.getSummary(entry.id);
+    final insight = await _insightRepository.getInsight(entry.id);
+    final segments = await _summaryRepository.listSegments(entry.id);
+    if (summary?.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt) != true ||
+        insight == null ||
+        insight.generatedAt.isBefore(entry.updatedAt) ||
+        segments.isEmpty) {
+      return AiAnalysisJobType.diary;
+    }
+    final ids = (await _embeddingRepository.listForEntry(entry.id))
+        .map((item) => item.id)
+        .toSet();
+    return forceIndex || !_embeddingIds(entry, segments).every(ids.contains)
+        ? AiAnalysisJobType.embeddingRebuild
+        : null;
+  }
+
   Future<int> enqueueOutdatedEmbeddingRebuild({int limit = 5000}) async {
     final signature = await _embeddingService.currentTargetSignature();
     final entryIds = await _embeddingRepository.listOutdatedEntryIds(
@@ -187,7 +381,7 @@ class AiAnalysisQueueRunner {
     return enqueued;
   }
 
-  Future<int> enqueueAllEmbeddingRebuild({int limit = 5000}) async {
+  Future<int> enqueueAllEmbeddingRebuild({int? limit = 5000}) async {
     final entries = await _diaryRepository.listEntries();
     final batchStartedAt = DateTime.now();
     final batchId =
@@ -195,7 +389,7 @@ class AiAnalysisQueueRunner {
     final batchLabel = '全量重建历史相似度 ${_dateTimeLabel(batchStartedAt)}';
     var enqueued = 0;
     for (final entry in entries) {
-      if (enqueued >= limit) break;
+      if (limit != null && enqueued >= limit) break;
       if (entry.content.trim().isEmpty) continue;
       await _queueRepository.enqueueEmbeddingRebuildEntry(
         entry,
@@ -232,8 +426,11 @@ class AiAnalysisQueueRunner {
         continue;
       }
 
+      if (maxJobs != 0) _retryTimer?.cancel();
       late final Future<void> run;
-      run = _drainQueue(maxJobs: maxJobs).whenComplete(() {
+      run = _drainQueue(maxJobs: maxJobs).then((_) async {
+        if (maxJobs != 0) await _scheduleQueueWake();
+      }).whenComplete(() {
         if (identical(_activeRun, run)) {
           _activeRun = null;
           _activeRunStartedAt = null;
@@ -246,47 +443,160 @@ class AiAnalysisQueueRunner {
     }
   }
 
+  Future<void> _scheduleQueueWake() async {
+    final wakeAt = await _queueRepository.nextWakeAt();
+    if (wakeAt == null) return;
+    _retryTimer = Timer(wakeAt.difference(DateTime.now()), () async {
+      try {
+        if (!await _queueRepository.isPaused()) await processUntilIdle();
+      } on Object {
+        // The runner reports processing errors and pauses the queue.
+      }
+    });
+  }
+
   Future<void> _drainQueue({required int? maxJobs}) async {
     await _syncInterruptedStatuses();
-    for (var index = 0; maxJobs == null || index < maxJobs; index++) {
-      // Give the browser a chance to paint and handle input between jobs.
-      if (kIsWeb) await Future<void>.delayed(Duration.zero);
-      var candidate = await _queueRepository.nextRunnableJob();
-      if (candidate == null &&
-          await _queueRepository.enqueueMissingPeriodDependencies() > 0) {
-        candidate = await _queueRepository.nextRunnableJob();
-      }
-      final job = candidate;
-      if (job == null) break;
-      try {
-        await _runJob(job).timeout(
-          _jobExecutionTimeout,
-          onTimeout: () async {
-            final current = await _queueRepository.getJob(job.id);
-            final stage = current?.currentStage.name ?? job.currentStage.name;
-            final message = '队列任务超时（${_jobExecutionTimeout.inSeconds} 秒）：'
-                '任务长时间未完成，已暂停队列。'
-                'jobId=${job.id}；type=${job.type.name}；stage=$stage；'
-                'aiRequest=${AiClientService.debugRequestState}';
-            await _failJob(job, message);
-            throw StateError(message);
+    final active = <String, Future<void>>{};
+    final reservedEntries = <String>{};
+    AsyncError? failure;
+    var started = 0;
+    var finished = 0;
+    final allowDiaryPreparation = maxJobs == null;
+    while (true) {
+      final lastFinished = finished;
+      final lastVersion = AiAnalysisQueueBus.version.value;
+      while (failure == null &&
+          active.length < await _queueRepository.concurrencyLimit() &&
+          (maxJobs == null || started < maxJobs)) {
+        if (kIsWeb) await Future<void>.delayed(Duration.zero);
+        if (await _queueRepository.isPaused()) break;
+        final reservedIds = active.keys.toSet();
+        var job = await _queueRepository.nextRunnableJob(
+          reservedIds: reservedIds,
+          reservedEntryIds: reservedEntries,
+          allowDiaryPreparation: allowDiaryPreparation,
+        );
+        if (job == null &&
+            active.isEmpty &&
+            await _queueRepository.enqueueMissingPeriodDependencies() > 0) {
+          job = await _queueRepository.nextRunnableJob(
+              allowDiaryPreparation: allowDiaryPreparation);
+        }
+        if (job == null ||
+            failure != null ||
+            await _queueRepository.isPaused()) {
+          break;
+        }
+        final selected = job;
+        reservedEntries.add(selected.entryId);
+        started++;
+        active[selected.id] =
+            _executeJob(selected, prepareSeparately: allowDiaryPreparation)
+                .then<void>(
+          (usedSlot) {
+            if (!usedSlot) started--;
           },
-        );
-      } on Object catch (error, stackTrace) {
-        await _queueRepository.setPaused(true);
-        AppErrorReporter.report(error, stackTrace, source: 'AI analysis queue');
-        rethrow;
+          onError: (Object error, StackTrace stack) {
+            failure ??= AsyncError(error, stack);
+          },
+        ).whenComplete(() {
+          active.remove(selected.id);
+          reservedEntries.remove(selected.entryId);
+          finished++;
+          AiQueueProgressBus.clear(selected.id);
+        });
       }
-      final updatedJob = await _queueRepository.getJob(job.id);
-      if (updatedJob?.canRun ?? false) {
-        final error = StateError(
-          '队列任务执行后未进入终态：${job.id}/'
-          '${updatedJob!.state.name}/${updatedJob.currentStage.name}',
-        );
-        await _queueRepository.setPaused(true);
-        throw error;
+      if (finished != lastFinished && failure == null) continue;
+      if (active.isEmpty) break;
+      final running = active.values.toList(growable: false);
+      final wake = Completer<void>();
+      void notify() {
+        if (!wake.isCompleted) wake.complete();
+      }
+
+      AiAnalysisQueueBus.version.addListener(notify);
+      if (AiAnalysisQueueBus.version.value != lastVersion) notify();
+      Timer? timer;
+      try {
+        if ((maxJobs == null || started < maxJobs) &&
+            active.length < await _queueRepository.concurrencyLimit()) {
+          final retryAt = await _queueRepository.nextWakeAt(
+            reservedEntryIds: reservedEntries,
+            includeRunning: false,
+          );
+          if (retryAt != null) {
+            timer = Timer(retryAt.difference(DateTime.now()), notify);
+          }
+        }
+        await Future.any([...running, wake.future]);
+      } finally {
+        timer?.cancel();
+        AiAnalysisQueueBus.version.removeListener(notify);
       }
     }
+    final error = failure;
+    if (error != null) Error.throwWithStackTrace(error.error, error.stackTrace);
+  }
+
+  Future<bool> _executeJob(AiAnalysisJob job,
+      {required bool prepareSeparately}) async {
+    var jobTimedOut = false;
+    try {
+      final claimed = await AiQueueStorage.run(() async {
+        final current = await _queueRepository.getJob(job.id);
+        if (current?.canRun != true || !_matchesAttempt(current, job)) {
+          return false;
+        }
+        await _queueRepository.saveJob(job.copyWith(
+          state: AiAnalysisJobState.running,
+          updatedAt: DateTime.now(),
+          clearNextRetryAt: true,
+        ));
+        return true;
+      });
+      if (!claimed) return false;
+      await _runJob(job,
+              isCancelled: () => jobTimedOut,
+              prepareSeparately: prepareSeparately)
+          .timeout(
+        _jobExecutionTimeout,
+        onTimeout: () async {
+          jobTimedOut = true;
+          final current = await _queueRepository.getJob(job.id);
+          if (!_matchesAttempt(current, job)) return;
+          final stage = current?.currentStage.name ?? job.currentStage.name;
+          final message = '队列任务超时（${_jobExecutionTimeout.inSeconds} 秒）：'
+              '任务长时间未完成，已暂停队列。'
+              'jobId=${job.id}；type=${job.type.name}；stage=$stage；'
+              'aiRequest=${AiClientService.debugRequestState}';
+          await _failJob(job, message);
+          throw StateError(message);
+        },
+      );
+    } on Object catch (error, stackTrace) {
+      await _queueRepository.setPaused(true);
+      AppErrorReporter.report(error, stackTrace, source: 'AI analysis queue');
+      rethrow;
+    }
+    final updatedJob = await _queueRepository.getJob(job.id);
+    if (updatedJob?.canRun == true && !_matchesAttempt(updatedJob, job)) {
+      return false;
+    }
+    if (updatedJob != null &&
+        (updatedJob.state == AiAnalysisJobState.running ||
+            (updatedJob.canRun &&
+                updatedJob.nextRetryAt == null &&
+                !updatedJob.isWaitingForDiaryContext)) &&
+        updatedJob.pipelineVersion == job.pipelineVersion) {
+      final error = StateError(
+        '队列任务执行后未进入终态：${job.id}/'
+        '${updatedJob.state.name}/${updatedJob.currentStage.name}',
+      );
+      await _queueRepository.setPaused(true);
+      throw error;
+    }
+    return true;
   }
 
   Future<bool> _needsBackfill(DiaryEntry entry) async {
@@ -333,7 +643,22 @@ class AiAnalysisQueueRunner {
         continue;
       }
       if (job.state != AiAnalysisJobState.incomplete) continue;
-      if (job.lastError != '上次整理被中断，已等待继续') continue;
+      if (job.lastError?.startsWith('上次任务中断') == true) {
+        if (job.type == AiAnalysisJobType.diary ||
+            job.type == AiAnalysisJobType.embeddingRebuild) {
+          await _insightRepository.saveStatus(DiaryAnalysisStatus(
+            entryId: job.entryId,
+            state: DiaryAnalysisState.incomplete,
+            updatedAt: DateTime.now(),
+            message: '上次任务中断，已安排自动恢复',
+          ));
+          continue;
+        }
+      }
+      if (job.lastError != '上次整理被中断，已等待继续' &&
+          job.lastError?.startsWith('上次任务中断') != true) {
+        continue;
+      }
       if (job.type == AiAnalysisJobType.embeddingRebuild) {
         final status = await _insightRepository.getStatus(job.entryId);
         if (status?.state == DiaryAnalysisState.incomplete) continue;
@@ -375,14 +700,18 @@ class AiAnalysisQueueRunner {
     }
   }
 
-  Future<void> _runJob(AiAnalysisJob job) async {
+  Future<void> _runJob(
+    AiAnalysisJob job, {
+    required bool Function() isCancelled,
+    required bool prepareSeparately,
+  }) async {
     if (job.type == AiAnalysisJobType.embeddingRebuild) {
       await _runEmbeddingRebuildJob(job);
       return;
     }
     if (job.type == AiAnalysisJobType.monthSummary ||
         job.type == AiAnalysisJobType.yearSummary) {
-      await _runPeriodSummaryJob(job);
+      await _runPeriodSummaryJob(job, isCancelled: isCancelled);
       return;
     }
     if (job.type == AiAnalysisJobType.userProfile) {
@@ -396,20 +725,23 @@ class AiAnalysisQueueRunner {
       return;
     }
     if (entry.updatedAt.microsecondsSinceEpoch != job.pipelineVersion) {
-      final refreshedJob = await _queueRepository.enqueueEntry(entry);
-      await _runJob(refreshedJob);
+      if (!isCancelled()) await enqueue(entry, start: false);
       return;
     }
     try {
       await const AiClientService().loadConfig();
     } on AiClientException catch (error) {
+      if (isCancelled() ||
+          !_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
+      if (error.retryable) {
+        await _scheduleAutomaticRetry(job, error);
+        return;
+      }
       await _failJob(job, error.message);
       await _queueRepository.setPaused(true);
       return;
     }
-    await _insightRepository.deleteForEntry(entry.id);
-    await _retrievalTraceRepository.deleteForEntry(entry.id);
-
+    if (isCancelled()) return;
     await _saveStage(
       job,
       state: AiAnalysisJobState.running,
@@ -467,7 +799,8 @@ class AiAnalysisQueueRunner {
             clearLastError: true,
           );
         }
-        await _summaryRepository.saveSegments(entry.id, segments);
+        await AiQueueStorage.run(
+            () => _summaryRepository.saveSegments(entry.id, segments));
       } else {
         await _saveStage(
           job,
@@ -543,7 +876,8 @@ class AiAnalysisQueueRunner {
       var embeddingIds = <String>[];
       try {
         final embeddingsReady =
-            await _hasAllEmbeddings(entry, summary, segments);
+            job.isWaitingForDiaryContext && !staleArtifacts ||
+                await _hasAllEmbeddings(entry, summary, segments);
         embeddingIds = _embeddingIds(entry, segments);
         if (!embeddingsReady) {
           await _saveStage(
@@ -586,12 +920,40 @@ class AiAnalysisQueueRunner {
           outputSummary: 'embeddingSkipped=true error=$error',
           embeddingIds: embeddingIds,
         );
-        throw AiClientException('向量生成失败：$error');
+        throw StateError('向量生成失败：$error');
       }
       completedStages = _markCompleted(
         completedStages,
         AiAnalysisStage.embedding,
       );
+
+      if (isCancelled()) return;
+      Future<bool> isCurrentAttempt() async {
+        final currentJob = await _queueRepository.getJob(job.id);
+        final currentEntry = await _diaryRepository.getEntryById(job.entryId);
+        return !isCancelled() &&
+            currentJob?.state == AiAnalysisJobState.running &&
+            currentJob?.pipelineVersion == job.pipelineVersion &&
+            currentJob?.idempotencyGeneration == job.idempotencyGeneration &&
+            currentEntry?.updatedAt.isAtSameMomentAs(entry.updatedAt) == true;
+      }
+
+      if (prepareSeparately && !job.hasDiaryPreparation) {
+        await _saveStage(
+          job,
+          state: AiAnalysisJobState.pending,
+          stage: AiAnalysisStage.retrieving,
+          analysisState: DiaryAnalysisState.queued,
+          message: '资料已准备，等待按日记顺序接续记忆',
+          retryCount: job.retryCount,
+          completedStages: completedStages,
+          summaryId: summary.entryId,
+          segmentIds: segments.map((segment) => segment.id).toList(),
+          embeddingIds: embeddingIds,
+          clearLastError: true,
+        );
+        return;
+      }
 
       await _saveStage(
         job,
@@ -632,14 +994,34 @@ class AiAnalysisQueueRunner {
         outputSummary: 'request=starting',
         clearLastError: true,
       );
-      final insight = await _analysisService.analyzeEntry(entry).timeout(
-            _insightStageTimeout,
-            onTimeout: () => throw StateError(
-              '今日分析阶段超时（${_insightStageTimeout.inMinutes} 分钟）：'
-              '可能卡在上下文构建、AI 请求或响应解析。'
-              '请复制 aiRequest 和阶段日志诊断。',
-            ),
+      if (isCancelled()) return;
+      if (!await isCurrentAttempt()) {
+        await _queueLatestDiaryVersion(job);
+        return;
+      }
+      var insightTimedOut = false;
+      final pendingInsight = _analysisService.analyzeEntry(
+        entry,
+        retryGeneration: job.idempotencyGeneration,
+        isCancelled: () => insightTimedOut || isCancelled(),
+        canPublish: isCurrentAttempt,
+      );
+      final insight = await pendingInsight.timeout(
+        _insightStageTimeout,
+        onTimeout: () {
+          insightTimedOut = true;
+          throw AiClientException(
+            '今日分析阶段超时（${_insightStageTimeout.inSeconds} 秒）：'
+            '可能卡在上下文构建、AI 请求或响应解析。',
+            kind: AiClientErrorKind.connection,
           );
+        },
+      );
+      if (isCancelled()) return;
+      if (!await isCurrentAttempt()) {
+        await _queueLatestDiaryVersion(job);
+        return;
+      }
       final trace = await _retrievalTraceRepository.getTrace(entry.id);
       await _saveStage(
         job,
@@ -699,15 +1081,28 @@ class AiAnalysisQueueRunner {
         clearLastError: true,
       );
     } on AiClientException catch (error) {
+      if (isCancelled() ||
+          !_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
       if (error.retryable) {
-        await _handleUnexpectedStageError(job, error, now);
-      } else {
-        await _deferJobForAi(job, error);
+        await _scheduleAutomaticRetry(job, error);
+        return;
       }
+      await _deferJobForAi(job, error);
       throw StateError('日记整理失败：${error.message}');
     } on Object catch (error) {
+      if (isCancelled() ||
+          !_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
       await _handleUnexpectedStageError(job, error, now);
       throw StateError('日记整理失败：$error');
+    }
+  }
+
+  Future<void> _queueLatestDiaryVersion(AiAnalysisJob job) async {
+    final latest = await _diaryRepository.getEntryById(job.entryId);
+    if (latest == null) {
+      await _discardMissingEntryJob(job, '日记不存在，已从整理队列移除');
+    } else if (latest.updatedAt.microsecondsSinceEpoch != job.pipelineVersion) {
+      await enqueue(latest, start: false);
     }
   }
 
@@ -746,7 +1141,8 @@ class AiAnalysisQueueRunner {
       if (segments.isEmpty || summary == null || staleArtifacts) {
         segments = await _buildSegments(entry);
         summary = await _buildSummary(entry, segments);
-        await _summaryRepository.saveSegments(entry.id, segments);
+        await AiQueueStorage.run(
+            () => _summaryRepository.saveSegments(entry.id, segments));
         await _summaryRepository.saveSummary(summary);
         await _saveStage(
           job,
@@ -802,21 +1198,47 @@ class AiAnalysisQueueRunner {
         clearLastError: true,
       );
     } on Object catch (error) {
+      if (!_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
       await _failJob(job, '历史相似度重建失败：$error');
       throw StateError('历史相似度重建失败：$error');
     }
   }
 
-  Future<void> _runPeriodSummaryJob(AiAnalysisJob job) async {
+  Future<void> _runPeriodSummaryJob(AiAnalysisJob job,
+      {required bool Function() isCancelled}) async {
     final now = DateTime.now();
     final period = _periodFromJob(job);
     if (period == null) {
       await _failJob(job, '周期任务目标无效：${job.targetId}');
       throw StateError('周期任务目标无效：${job.targetId}');
     }
-    final entries = job.type == AiAnalysisJobType.yearSummary
-        ? await _diaryRepository.listEntriesForYear(period.year)
-        : await _diaryRepository.listEntriesForMonth(period);
+    Future<List<DiaryEntry>> loadInputs() async {
+      final entries = job.type == AiAnalysisJobType.yearSummary
+          ? await _diaryRepository.listEntriesForYear(period.year)
+          : await _diaryRepository.listEntriesForMonth(period);
+      return entries.where((entry) => entry.content.trim().isNotEmpty).toList();
+    }
+
+    final entries = await loadInputs();
+    if (entries.isEmpty) {
+      if (_matchesAttempt(await _queueRepository.getJob(job.id), job)) {
+        await _queueRepository.deleteJob(job.id);
+      }
+      return;
+    }
+    final revisions = {for (final entry in entries) entry.id: entry.updatedAt};
+    Future<bool> canPublish() async {
+      if (isCancelled()) return false;
+      final latest = await _queueRepository.getJob(job.id);
+      if (!_matchesAttempt(latest, job) ||
+          latest?.state != AiAnalysisJobState.running) return false;
+      final active = await loadInputs();
+      return !isCancelled() &&
+          active.length == revisions.length &&
+          active.every((entry) =>
+              revisions[entry.id]?.isAtSameMomentAs(entry.updatedAt) == true);
+    }
+
     await _savePeriodStage(
       job,
       state: AiAnalysisJobState.running,
@@ -838,8 +1260,10 @@ class AiAnalysisQueueRunner {
         completedStages,
       );
       if (job.type == AiAnalysisJobType.yearSummary) {
-        await _ensureMonthlySummariesForYear(job, period.year, entries);
+        await _ensureMonthlySummariesForYear(job, period.year, entries,
+            canPublish: canPublish);
       }
+      if (!await canPublish()) throw const PeriodSummaryInputsChanged();
       await _savePeriodStage(
         job,
         state: AiAnalysisJobState.running,
@@ -851,8 +1275,10 @@ class AiAnalysisQueueRunner {
         clearLastError: true,
       );
       final summary = job.type == AiAnalysisJobType.monthSummary
-          ? await _periodSummaryService.buildMonthSummary(period, entries)
-          : await _periodSummaryService.buildYearSummary(period.year, entries);
+          ? await _periodSummaryService.buildMonthSummary(period, entries,
+              canPublish: canPublish)
+          : await _periodSummaryService.buildYearSummary(period.year, entries,
+              canPublish: canPublish);
       completedStages = _markCompleted(
         completedStages,
         AiAnalysisStage.generatingSummary,
@@ -871,7 +1297,32 @@ class AiAnalysisQueueRunner {
         ].join(' '),
         clearLastError: true,
       );
+    } on PeriodSummaryInputsChanged {
+      await AiQueueStorage.run(() async {
+        final latest = await _queueRepository.getJob(job.id);
+        if (isCancelled() ||
+            !_matchesAttempt(latest, job) ||
+            latest!.state != AiAnalysisJobState.running) {
+          return;
+        }
+        if ((await loadInputs()).isEmpty) {
+          await _queueRepository.deleteJob(job.id);
+          return;
+        }
+        await _queueRepository.saveJob(latest.copyWith(
+          state: AiAnalysisJobState.pending,
+          currentStage: AiAnalysisStage.queued,
+          completedStages: const [],
+          updatedAt: DateTime.now(),
+          retryCount: 0,
+          idempotencyGeneration: latest.idempotencyGeneration + 1,
+          clearLastError: true,
+          clearNextRetryAt: true,
+        ));
+      });
     } on Object catch (error) {
+      if (isCancelled() ||
+          !_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
       await _handlePeriodSummaryError(job, error, now);
       throw StateError('周期总结失败：$error');
     }
@@ -907,7 +1358,8 @@ class AiAnalysisQueueRunner {
           !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt);
       if (segments.isEmpty || stale) {
         segments = await _buildSegments(entry);
-        await _summaryRepository.saveSegments(entry.id, segments);
+        await AiQueueStorage.run(
+            () => _summaryRepository.saveSegments(entry.id, segments));
       }
       if (summary == null || stale) {
         summary = await _buildSummary(entry, segments);
@@ -992,8 +1444,9 @@ class AiAnalysisQueueRunner {
   Future<void> _ensureMonthlySummariesForYear(
     AiAnalysisJob job,
     int year,
-    List<DiaryEntry> entries,
-  ) async {
+    List<DiaryEntry> entries, {
+    required Future<bool> Function() canPublish,
+  }) async {
     final months = entries
         .where((entry) => entry.date.year == year)
         .map((entry) => DateTime(entry.date.year, entry.date.month))
@@ -1003,7 +1456,12 @@ class AiAnalysisQueueRunner {
     for (final month in months) {
       final id = PeriodSummaryRepository.monthId(month);
       final existing = await _periodSummaryRepository.getSummary(id);
-      if (existing != null && existing.generator.startsWith('ai-')) continue;
+      final status = await _periodSummaryRepository.getStatus(id);
+      if (existing != null &&
+          existing.generator.startsWith('ai-') &&
+          status?.needsUpdate != true) {
+        continue;
+      }
       await _savePeriodStage(
         job,
         state: AiAnalysisJobState.running,
@@ -1013,7 +1471,8 @@ class AiAnalysisQueueRunner {
         outputSummary: 'beforeYearSummary=true',
         clearLastError: true,
       );
-      await _periodSummaryService.buildMonthSummary(month, entries);
+      await _periodSummaryService.buildMonthSummary(month, entries,
+          canPublish: canPublish);
     }
   }
 
@@ -1030,6 +1489,7 @@ class AiAnalysisQueueRunner {
       updatedAt: now,
       retryCount: nextRetry,
       lastError: error.toString(),
+      clearNextRetryAt: true,
       stageLogs: _appendStageLog(
         latest.stageLogs,
         AiAnalysisStageLog(
@@ -1151,6 +1611,7 @@ class AiAnalysisQueueRunner {
       stageLogs: logs,
       retryCount: latest.retryCount,
       clearLastError: clearLastError,
+      clearNextRetryAt: clearLastError,
     ));
   }
 
@@ -1163,50 +1624,104 @@ class AiAnalysisQueueRunner {
     bool clearLastError = false,
     String? inputSummary,
     String? outputSummary,
-  }) async {
+  }) =>
+      AiQueueStorage.run(() async {
+        final latest = await _queueRepository.getJob(job.id);
+        if (latest == null ||
+            latest.pipelineVersion != job.pipelineVersion ||
+            latest.idempotencyGeneration != job.idempotencyGeneration) return;
+        final logs = _appendStageLog(
+          latest.stageLogs,
+          AiAnalysisStageLog(
+            stage: stage,
+            startedAt: DateTime.now(),
+            message: message,
+            inputSummary: inputSummary ?? 'target=${job.targetId}',
+            outputSummary: outputSummary ??
+                [
+                  if (completedStages != null)
+                    'completed=${completedStages.map((item) => item.name).join(',')}',
+                  'state=${state.name}',
+                ].join(' '),
+            retryCount: latest.retryCount,
+          ),
+        );
+        await _queueRepository.saveJob(latest.copyWith(
+          state: state,
+          currentStage: stage,
+          updatedAt: DateTime.now(),
+          completedStages: completedStages,
+          stageLogs: logs,
+          retryCount: latest.retryCount,
+          clearLastError: clearLastError,
+          clearNextRetryAt: clearLastError,
+        ));
+        if (state == AiAnalysisJobState.completed) return;
+        final status = await _periodSummaryRepository.getStatus(job.targetId);
+        await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
+          id: job.targetId,
+          state: PeriodSummaryState.generating,
+          updatedAt: DateTime.now(),
+          message: message,
+          needsUpdate: status?.needsUpdate ?? false,
+          changedEntryIds: status?.changedEntryIds ?? const [],
+          baseEntryCount: status?.baseEntryCount ?? 0,
+          currentEntryCount: status?.currentEntryCount ?? 0,
+        ));
+      });
+
+  Future<void> _scheduleAutomaticRetry(
+    AiAnalysisJob job,
+    AiClientException error,
+  ) async {
     final latest = await _queueRepository.getJob(job.id) ?? job;
-    final logs = _appendStageLog(
-      latest.stageLogs,
-      AiAnalysisStageLog(
-        stage: stage,
-        startedAt: DateTime.now(),
-        message: message,
-        inputSummary: inputSummary ?? 'target=${job.targetId}',
-        outputSummary: outputSummary ??
-            [
-              if (completedStages != null)
-                'completed=${completedStages.map((item) => item.name).join(',')}',
-              'state=${state.name}',
-            ].join(' '),
-        retryCount: latest.retryCount,
-      ),
-    );
+    final now = DateTime.now();
+    if (latest.retryCount >= AiAnalysisJob.maxAutomaticRetries) {
+      await _handleUnexpectedStageError(job, error, now,
+          incrementRetryCount: false);
+      return;
+    }
+    final seconds = 5 * (1 << latest.retryCount.clamp(0, 4));
+    final jitter = DateTime.now().microsecond % ((seconds ~/ 4) + 1);
+    final delay = error.retryAfter ?? Duration(seconds: seconds + jitter);
+    final next = now.add(delay > const Duration(minutes: 5)
+        ? const Duration(minutes: 5)
+        : delay);
     await _queueRepository.saveJob(latest.copyWith(
-      state: state,
-      currentStage: stage,
-      updatedAt: DateTime.now(),
-      completedStages: completedStages,
-      stageLogs: logs,
-      retryCount: latest.retryCount,
-      clearLastError: clearLastError,
+      state: AiAnalysisJobState.incomplete,
+      updatedAt: now,
+      retryCount: latest.retryCount + 1,
+      nextRetryAt: next,
+      lastError: error.message,
+      stageLogs: _appendStageLog(
+          latest.stageLogs,
+          AiAnalysisStageLog(
+            stage: latest.currentStage,
+            startedAt: now,
+            message: 'AI 暂时不可用，稍后自动重试',
+            inputSummary: 'entryId=${job.entryId}',
+            outputSummary:
+                'retry=${latest.retryCount + 1}/${AiAnalysisJob.maxAutomaticRetries} nextAt=${next.toIso8601String()}',
+            error: error.message,
+            retryCount: latest.retryCount + 1,
+          )),
     ));
-    await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
-      id: job.targetId,
-      state: state == AiAnalysisJobState.completed
-          ? PeriodSummaryState.completed
-          : PeriodSummaryState.generating,
-      updatedAt: DateTime.now(),
-      message: message,
+    await _insightRepository.saveStatus(DiaryAnalysisStatus(
+      entryId: job.entryId,
+      state: DiaryAnalysisState.incomplete,
+      updatedAt: now,
+      message: 'AI 暂时不可用，稍后自动重试',
     ));
   }
 
   Future<void> _handleUnexpectedStageError(
     AiAnalysisJob job,
     Object error,
-    DateTime now,
-  ) async {
+    DateTime now, {
+    bool incrementRetryCount = true,
+  }) async {
     final latest = await _queueRepository.getJob(job.id) ?? job;
-    final nextRetry = latest.retryCount + 1;
+    final nextRetry = latest.retryCount + (incrementRetryCount ? 1 : 0);
     final hasRecoverableArtifacts = latest.completedStages.isNotEmpty ||
         (latest.summaryId?.isNotEmpty ?? false) ||
         latest.segmentIds.isNotEmpty ||
@@ -1223,6 +1738,7 @@ class AiAnalysisQueueRunner {
       updatedAt: now,
       retryCount: nextRetry,
       lastError: error.toString(),
+      clearNextRetryAt: true,
       stageLogs: _appendStageLog(
         latest.stageLogs,
         AiAnalysisStageLog(
@@ -1266,6 +1782,7 @@ class AiAnalysisQueueRunner {
       currentStage: AiAnalysisStage.generatingInsight,
       updatedAt: now,
       lastError: error.message,
+      clearNextRetryAt: true,
       stageLogs: _appendStageLog(
         latest.stageLogs,
         AiAnalysisStageLog(
@@ -1303,45 +1820,50 @@ class AiAnalysisQueueRunner {
     bool clearLastError = false,
     String? inputSummary,
     String? outputSummary,
-  }) async {
-    final latest = await _queueRepository.getJob(job.id) ?? job;
-    final logs = _appendStageLog(
-      latest.stageLogs,
-      AiAnalysisStageLog(
-        stage: stage,
-        startedAt: DateTime.now(),
-        message: message,
-        inputSummary: inputSummary ?? 'entryId=${job.entryId}',
-        outputSummary: outputSummary ??
-            [
-              if (completedStages != null)
-                'completed=${completedStages.map((item) => item.name).join(',')}',
-              'state=${state.name}',
-            ].join(' '),
-        retryCount: retryCount,
-      ),
-    );
-    await _queueRepository.saveJob(latest.copyWith(
-      state: state,
-      currentStage: stage,
-      updatedAt: DateTime.now(),
-      completedStages: completedStages,
-      stageLogs: logs,
-      summaryId: summaryId,
-      segmentIds: segmentIds,
-      embeddingIds: embeddingIds,
-      insightId: insightId,
-      retrievalTraceId: retrievalTraceId,
-      retryCount: retryCount,
-      clearLastError: clearLastError,
-    ));
-    await _insightRepository.saveStatus(DiaryAnalysisStatus(
-      entryId: job.entryId,
-      state: analysisState,
-      updatedAt: DateTime.now(),
-      message: message,
-    ));
-  }
+  }) =>
+      AiQueueStorage.run(() async {
+        final latest = await _queueRepository.getJob(job.id);
+        if (latest == null ||
+            latest.pipelineVersion != job.pipelineVersion ||
+            latest.idempotencyGeneration != job.idempotencyGeneration) return;
+        final logs = _appendStageLog(
+          latest.stageLogs,
+          AiAnalysisStageLog(
+            stage: stage,
+            startedAt: DateTime.now(),
+            message: message,
+            inputSummary: inputSummary ?? 'entryId=${job.entryId}',
+            outputSummary: outputSummary ??
+                [
+                  if (completedStages != null)
+                    'completed=${completedStages.map((item) => item.name).join(',')}',
+                  'state=${state.name}',
+                ].join(' '),
+            retryCount: retryCount,
+          ),
+        );
+        await _queueRepository.saveJob(latest.copyWith(
+          state: state,
+          currentStage: stage,
+          updatedAt: DateTime.now(),
+          completedStages: completedStages,
+          stageLogs: logs,
+          summaryId: summaryId,
+          segmentIds: segmentIds,
+          embeddingIds: embeddingIds,
+          insightId: insightId,
+          retrievalTraceId: retrievalTraceId,
+          retryCount: retryCount,
+          clearLastError: clearLastError,
+          clearNextRetryAt: clearLastError,
+        ));
+        await _insightRepository.saveStatus(DiaryAnalysisStatus(
+          entryId: job.entryId,
+          state: analysisState,
+          updatedAt: DateTime.now(),
+          message: message,
+        ));
+      });
 
   List<AiAnalysisStageLog> _appendStageLog(
     List<AiAnalysisStageLog> logs,
@@ -1387,9 +1909,14 @@ class AiAnalysisQueueRunner {
     }
 
     report();
-    await _embeddingRepository.deleteForEntry(entry.id);
+    final active = await AiQueueStorage.run(() async {
+      if (!await _isActiveEntryRevision(entry)) return false;
+      await _embeddingRepository.deleteForEntry(entry.id);
+      return true;
+    });
+    if (!active) return;
     await _saveEmbedding(
-      entryId: entry.id,
+      entry: entry,
       sourceType: AiEmbeddingSourceType.entry,
       sourceId: entry.id,
       text: _embeddingTextBuilder.entryText(entry, summary),
@@ -1397,7 +1924,7 @@ class AiAnalysisQueueRunner {
     completed++;
     report();
     await _saveEmbedding(
-      entryId: entry.id,
+      entry: entry,
       sourceType: AiEmbeddingSourceType.summary,
       sourceId: entry.id,
       text: _embeddingTextBuilder.summaryText(summary),
@@ -1406,7 +1933,7 @@ class AiAnalysisQueueRunner {
     report();
     for (final segment in segments) {
       await _saveEmbedding(
-        entryId: entry.id,
+        entry: entry,
         sourceType: AiEmbeddingSourceType.segment,
         sourceId: segment.id,
         text: _embeddingTextBuilder.segmentText(segment),
@@ -1474,24 +2001,33 @@ class AiAnalysisQueueRunner {
   }
 
   Future<void> _saveEmbedding({
-    required String entryId,
+    required DiaryEntry entry,
     required AiEmbeddingSourceType sourceType,
     required String sourceId,
     required String text,
   }) async {
+    if (!await _isActiveEntryRevision(entry)) return;
     final result = await _embeddingService.embedForAi(text);
-    await _embeddingRepository.saveEmbedding(AiEmbedding(
-      id: '${sourceType.name}:$sourceId',
-      sourceType: sourceType,
-      sourceId: sourceId,
-      entryId: entryId,
-      modelId: result.modelId,
-      modelVersion: result.modelVersion,
-      dimensions: result.dimensions,
-      vector: result.vector,
-      generatedAt: DateTime.now(),
-      textHash: result.textHash,
-    ));
+    await AiQueueStorage.run(() async {
+      if (!await _isActiveEntryRevision(entry)) return;
+      await _embeddingRepository.saveEmbedding(AiEmbedding(
+        id: '${sourceType.name}:$sourceId',
+        sourceType: sourceType,
+        sourceId: sourceId,
+        entryId: entry.id,
+        modelId: result.modelId,
+        modelVersion: result.modelVersion,
+        dimensions: result.dimensions,
+        vector: result.vector,
+        generatedAt: DateTime.now(),
+        textHash: result.textHash,
+      ));
+    });
+  }
+
+  Future<bool> _isActiveEntryRevision(DiaryEntry entry) async {
+    final latest = await _diaryRepository.getEntryById(entry.id);
+    return latest?.updatedAt.isAtSameMomentAs(entry.updatedAt) == true;
   }
 
   List<DiarySegment> _fallbackSegments(DiaryEntry entry) {
@@ -1663,9 +2199,14 @@ class AiAnalysisQueueRunner {
     ].join(' ');
   }
 
+  bool _matchesAttempt(AiAnalysisJob? current, AiAnalysisJob job) =>
+      current?.pipelineVersion == job.pipelineVersion &&
+      current?.idempotencyGeneration == job.idempotencyGeneration;
+
   Future<void> _failJob(AiAnalysisJob job, String message) async {
-    final latest = await _queueRepository.getJob(job.id) ?? job;
-    await _queueRepository.saveJob(latest.copyWith(
+    final latest = await _queueRepository.getJob(job.id);
+    if (!_matchesAttempt(latest, job)) return;
+    await _queueRepository.saveJob(latest!.copyWith(
       state: AiAnalysisJobState.failed,
       updatedAt: DateTime.now(),
       retryCount: latest.retryCount + 1,

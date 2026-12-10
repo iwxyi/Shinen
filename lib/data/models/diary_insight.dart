@@ -14,6 +14,9 @@ class DiaryInsight {
     required this.memoryTags,
     this.facts = const [],
     this.signals = const [],
+    this.shortTermContext = const [],
+    this.longTermContext = const [],
+    this.userWishes = const [],
     this.hypotheses = const [],
     this.suggestions = const [],
     this.profileUpdateCandidates = const [],
@@ -35,6 +38,9 @@ class DiaryInsight {
   final List<String> memoryTags;
   final List<InsightClaim> facts;
   final List<InsightClaim> signals;
+  final List<InsightClaim> shortTermContext;
+  final List<InsightClaim> longTermContext;
+  final List<InsightClaim> userWishes;
   final List<InsightClaim> hypotheses;
   final List<InsightClaim> suggestions;
   final List<ProfileUpdateCandidate> profileUpdateCandidates;
@@ -57,6 +63,14 @@ class DiaryInsight {
         'memoryTags': memoryTags,
         'facts': facts.map((item) => item.toJson()).toList(),
         'signals': signals.map((item) => item.toJson()).toList(),
+        if (shortTermContext.isNotEmpty)
+          'shortTermContext':
+              shortTermContext.map((item) => item.toJson()).toList(),
+        if (longTermContext.isNotEmpty)
+          'longTermContext':
+              longTermContext.map((item) => item.toJson()).toList(),
+        if (userWishes.isNotEmpty)
+          'userWishes': userWishes.map((item) => item.toJson()).toList(),
         'hypotheses': hypotheses.map((item) => item.toJson()).toList(),
         'suggestions': suggestions.map((item) => item.toJson()).toList(),
         'profileUpdateCandidates':
@@ -86,6 +100,9 @@ class DiaryInsight {
       memoryTags: _stringList(json['memoryTags']),
       facts: _claimList(json['facts']),
       signals: _claimList(json['signals']),
+      shortTermContext: _claimList(json['shortTermContext']),
+      longTermContext: _claimList(json['longTermContext']),
+      userWishes: _claimList(json['userWishes']),
       hypotheses: _claimList(json['hypotheses']),
       suggestions: _claimList(json['suggestions']),
       profileUpdateCandidates: _profileUpdateList(

@@ -1,7 +1,11 @@
 import 'dart:async';
+import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
+import 'package:trace_stone/core/widgets/ai_queue_retry_countdown.dart';
 
+import '../../../core/theme/app_motion.dart';
+import '../../../core/widgets/animated_queue_progress.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/utils/diary_queue_display.dart';
@@ -9,6 +13,7 @@ import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
+import '../../diary/presentation/diary_preview_dialog.dart';
 
 class AiTaskQueuePage extends StatefulWidget {
   const AiTaskQueuePage({super.key});
@@ -64,6 +69,7 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
   Future<_AiTaskQueueData> _loadData() async {
     return _AiTaskQueueData(
       snapshot: await _queueRepository.snapshotForDisplay(),
+      concurrency: await _queueRepository.concurrencyLimit(),
     );
   }
 
@@ -113,7 +119,7 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
       _isStartingQueue = true;
     });
     try {
-      await _queueRepository.setPaused(false);
+      await _queueRunner.prepareToContinue();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('开始整理')),
@@ -185,12 +191,130 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
     await _refreshAsync();
   }
 
+  Future<void> _chooseThreadLimit() async {
+    final current = await _queueRepository.concurrencyLimit();
+    if (!mounted) return;
+    final selected = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('线程上限'),
+        children: [
+          for (var limit = 1;
+              limit <= AiAnalysisQueueRepository.maxConcurrency;
+              limit++)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(context).pop(limit),
+              child: Semantics(
+                selected: limit == current,
+                child: Row(
+                  children: [
+                    Expanded(child: Text('$limit 线程')),
+                    if (limit == current) const Icon(Icons.check, size: 20),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+    if (selected != null) await _queueRepository.setConcurrencyLimit(selected);
+  }
+
+  Future<void> _repairMissingDiaries() async {
+    if (_isStartingQueue) return;
+    setState(() => _isStartingQueue = true);
+    try {
+      await _queueRepository.setPaused(true);
+      await AiAnalysisQueueRunner.waitUntilIdle();
+      final count =
+          await _queueRunner.enqueueAllDailyAnalysis(onlyMissing: true);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content:
+              Text(count == 0 ? '没有漏排的日记' : '已补齐 $count 篇待整理日记。继续后开始整理。')));
+      await _refreshAsync();
+    } on Object catch (error) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('无法补齐日记队列：$error')));
+    } finally {
+      if (mounted) setState(() => _isStartingQueue = false);
+    }
+  }
+
+  Future<void> _rebuildQueue() async {
+    if (_isStartingQueue) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('重建整理队列'),
+        content:
+            const Text('根据现有日记和 AI 资料重新排队，替换旧任务与进度记录。日记和已有分析会保留，队列会暂停，等你手动继续。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('重建队列'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || _isStartingQueue) return;
+    setState(() => _isStartingQueue = true);
+    try {
+      final count = await _queueRunner.rebuildQueue();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content:
+            Text(count == 0 ? '队列已重建，目前没有待整理任务' : '已重新安排 $count 项任务。继续后开始整理。'),
+      ));
+      await _refreshAsync();
+    } on Object catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('无法重建整理队列：$error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isStartingQueue = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-          title:
-              Text('AI 整理进度', style: Theme.of(context).textTheme.titleLarge)),
+        title: Text('AI 整理进度', style: Theme.of(context).textTheme.titleLarge),
+        actions: [
+          PopupMenuButton<String>(
+            key: const ValueKey('ai-queue-concurrency'),
+            tooltip: '更多选项',
+            icon: const Icon(Icons.more_vert),
+            onSelected: (action) => switch (action) {
+              'threadLimit' => _chooseThreadLimit(),
+              'rebuildQueue' => _rebuildQueue(),
+              _ => _repairMissingDiaries(),
+            },
+            itemBuilder: (context) => const [
+              PopupMenuItem(
+                value: 'threadLimit',
+                child: Text('线程上限'),
+              ),
+              PopupMenuItem(
+                value: 'repairMissingDiaries',
+                child: Text('补齐缺失日记'),
+              ),
+              PopupMenuItem(
+                value: 'rebuildQueue',
+                child: Text('重建整理队列'),
+              ),
+            ],
+          ),
+        ],
+      ),
       body: RefreshIndicator(
         onRefresh: _refreshAsync,
         child: FutureBuilder<_AiTaskQueueData>(
@@ -224,10 +348,14 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
                       _ => true,
                     })
                 .toList();
-            final current = queue.jobs
-                    .where((j) => j.state == AiAnalysisJobState.running)
-                    .firstOrNull ??
-                queue.jobs.where((j) => j.canRun).firstOrNull;
+            final runningJobs = queue.runningJobs;
+            final waitingJob =
+                (!queue.isPaused ? queue.nextScheduledRetry : null) ??
+                    queue.currentJob ??
+                    queue.jobs.where((job) => job.canRun).firstOrNull;
+            final displayedJobs = runningJobs.isNotEmpty
+                ? runningJobs
+                : [if (waitingJob != null) waitingJob];
             return CustomScrollView(slivers: [
               SliverPadding(
                   padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
@@ -242,15 +370,19 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
                                     _QueueOverview(
                                         snapshot: queue,
                                         starting: _isStartingQueue,
+                                        concurrency: data.concurrency,
                                         onContinue: _continueQueue,
                                         onPause: () => _togglePaused(true),
                                         onRetry: _retryFailed),
                                     const SizedBox(height: 20),
-                                    if (current != null)
+                                    for (final job in displayedJobs)
                                       _CurrentTask(
-                                          job: current,
-                                          paused: queue.isPaused,
-                                          entry: _entry(current.entryId)),
+                                        key:
+                                            ValueKey('queue-current-${job.id}'),
+                                        job: job,
+                                        paused: queue.isPaused,
+                                        entry: _entry(job.entryId),
+                                      ),
                                     if (queue.batches.isNotEmpty) ...[
                                       const SizedBox(height: 16),
                                       Card(
@@ -356,7 +488,9 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
 }
 
 class _AiTaskQueueData {
-  const _AiTaskQueueData({required this.snapshot});
+  const _AiTaskQueueData({required this.snapshot, required this.concurrency});
+
+  final int concurrency;
 
   final AiAnalysisQueueSnapshot snapshot;
 }
@@ -365,11 +499,13 @@ class _QueueOverview extends StatelessWidget {
   const _QueueOverview(
       {required this.snapshot,
       required this.starting,
+      required this.concurrency,
       required this.onContinue,
       required this.onPause,
       required this.onRetry});
   final AiAnalysisQueueSnapshot snapshot;
   final bool starting;
+  final int concurrency;
   final VoidCallback onContinue, onPause, onRetry;
   @override
   Widget build(BuildContext context) {
@@ -377,100 +513,127 @@ class _QueueOverview extends StatelessWidget {
     final total = snapshot.jobs.length;
     final done = snapshot.completedCount;
     final fraction = total == 0 ? 0.0 : done / total;
-    final running = AiAnalysisQueueRunner.isRunning && !snapshot.isPaused;
-    final stats = LayoutBuilder(builder: (context, size) {
-      final width = size.maxWidth < 520 ? (size.maxWidth - 16) / 3 : 150.0;
-      return Wrap(spacing: 8, runSpacing: 8, children: [
-        _StatTile(
-            label: '运行/待处理',
-            count: snapshot.runnableCount +
-                snapshot.jobs
-                    .where((j) => j.state == AiAnalysisJobState.running)
-                    .length,
-            icon: Icons.hourglass_empty,
-            width: width),
-        _StatTile(
-            label: '已完成',
-            count: done,
-            icon: Icons.check_circle_outline,
-            width: width),
-        _StatTile(
-            label: '失败',
-            count: snapshot.failedCount,
-            icon: Icons.error_outline,
-            width: width),
-      ]);
-    });
+    final waitingForRetry =
+        !snapshot.isPaused && snapshot.nextScheduledRetry != null;
+    final runningCount = snapshot.runningJobs.length;
+    final running = (runningCount > 0 || AiAnalysisQueueRunner.isRunning) &&
+        !snapshot.isPaused;
+    final canPause = running || waitingForRetry;
+    final status = snapshot.isPaused
+        ? '整理已暂停'
+        : running
+            ? '运行中 $runningCount/$concurrency'
+            : waitingForRetry
+                ? '等待自动重试'
+                : '等待继续整理';
+    final stats = Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Expanded(
+        child: _QueueStat(
+          label: '运行/待处理',
+          count: snapshot.runnableCount + runningCount,
+        ),
+      ),
+      Expanded(child: _QueueStat(label: '已完成', count: done)),
+      Expanded(
+        child: _QueueStat(
+          label: '失败',
+          count: snapshot.failedCount,
+          emphasis: snapshot.failedCount > 0 ? theme.colorScheme.error : null,
+        ),
+      ),
+    ]);
     final ring = SizedBox(
-        width: 120,
-        height: 120,
+        width: 96,
+        height: 96,
         child: Stack(alignment: Alignment.center, children: [
           SizedBox.expand(
-              child: CircularProgressIndicator(
-                  value: fraction,
-                  strokeWidth: 9,
-                  backgroundColor: theme.colorScheme.surfaceContainerHighest)),
-          Column(mainAxisSize: MainAxisSize.min, children: [
-            Text('${(fraction * 100).round()}%',
-                style: theme.textTheme.headlineMedium),
-            const Text('记录完成率')
-          ]),
+            child: AnimatedQueueProgress(
+              value: fraction,
+              builder: (value) => CircularProgressIndicator(
+                value: value,
+                strokeWidth: 7,
+                backgroundColor: theme.colorScheme.surfaceContainerHighest,
+                semanticsLabel: '记录完成率',
+                semanticsValue: '${(fraction * 100).round()}%',
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text('${(fraction * 100).round()}%',
+                    style: theme.textTheme.titleLarge),
+                Text('记录完成率', style: theme.textTheme.bodySmall),
+              ]),
+            ),
+          ),
         ]));
     return Card(
         color: theme.colorScheme.primaryContainer.withValues(alpha: .35),
         child: Padding(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.all(20),
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('AI 整理队列', style: theme.textTheme.headlineSmall),
-              const SizedBox(height: 4),
-              Text(snapshot.isPaused
-                  ? snapshot.jobs
-                          .any((job) => job.state == AiAnalysisJobState.running)
-                      ? '暂停中 · 当前任务完成后停止领取新任务'
-                      : '整理已暂停，可随时继续'
-                  : running
-                      ? '正在后台整理，可以离开此页面'
-                      : '等待继续整理'),
-              const SizedBox(height: 24),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(status, style: theme.textTheme.headlineSmall),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    onPressed: starting
+                        ? null
+                        : canPause
+                            ? onPause
+                            : onContinue,
+                    icon: Icon(canPause ? Icons.pause : Icons.play_arrow),
+                    label: Text(starting
+                        ? '启动中'
+                        : canPause
+                            ? '暂停整理'
+                            : '继续整理'),
+                  ),
+                ],
+              ),
+              if (snapshot.isPaused && runningCount > 0)
+                Text('已开始的任务会继续收尾', style: theme.textTheme.bodySmall),
+              const SizedBox(height: 12),
+              Divider(height: 1, color: theme.colorScheme.outlineVariant),
+              const SizedBox(height: 16),
               LayoutBuilder(
-                  builder: (context, size) => size.maxWidth >= 600
+                  builder: (context, size) => size.maxWidth >=
+                          120 +
+                              250 *
+                                  MediaQuery.textScalerOf(context).scale(12) /
+                                  12
                       ? Row(children: [
                           ring,
-                          const SizedBox(width: 32),
+                          const SizedBox(width: 24),
                           Expanded(child: stats)
                         ])
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                               Center(child: ring),
-                              const SizedBox(height: 24),
+                              const SizedBox(height: 16),
                               stats
                             ])),
-              const SizedBox(height: 20),
-              Text('已完成 $done / $total 项 · 全部任务记录',
-                  style: theme.textTheme.titleMedium),
-              const SizedBox(height: 16),
-              Wrap(spacing: 12, runSpacing: 8, children: [
-                FilledButton.icon(
-                    onPressed: starting
-                        ? null
-                        : running
-                            ? onPause
-                            : onContinue,
-                    icon: Icon(running ? Icons.pause : Icons.play_arrow),
-                    label: Text(starting
-                        ? '启动中'
-                        : running
-                            ? '暂停整理'
-                            : '继续整理')),
-                if (snapshot.failedCount > 0)
-                  OutlinedButton.icon(
+              if (snapshot.failedCount > 0)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: OutlinedButton.icon(
                       onPressed: starting ? null : onRetry,
                       icon: const Icon(Icons.replay),
-                      label: const Text('重试失败项')),
-              ]),
-              if (snapshot.estimatedRemainingLabel.isNotEmpty)
+                      label: const Text('重试失败项'),
+                    ),
+                  ),
+                ),
+              if (concurrency == 1 &&
+                  snapshot.estimatedRemainingLabel.isNotEmpty)
                 Padding(
                     padding: const EdgeInsets.only(top: 12),
                     child: Text('预计剩余 ${snapshot.estimatedRemainingLabel}',
@@ -479,29 +642,33 @@ class _QueueOverview extends StatelessWidget {
   }
 }
 
-class _StatTile extends StatelessWidget {
-  const _StatTile(
-      {required this.label,
-      required this.count,
-      required this.icon,
-      required this.width});
+class _QueueStat extends StatelessWidget {
+  const _QueueStat({required this.label, required this.count, this.emphasis});
   final String label;
   final int count;
-  final IconData icon;
-  final double width;
+  final Color? emphasis;
+
   @override
-  Widget build(BuildContext context) => Container(
-      width: width,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surface,
-          borderRadius: BorderRadius.circular(16)),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Icon(icon, size: 20),
-        const SizedBox(height: 8),
-        Text('$count', style: Theme.of(context).textTheme.headlineSmall),
-        Text(label, style: Theme.of(context).textTheme.bodySmall)
-      ]));
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Column(children: [
+        Text('$count',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.headlineSmall?.copyWith(
+              color: emphasis,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            )),
+        const SizedBox(height: 2),
+        Text(label,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            )),
+      ]),
+    );
+  }
 }
 
 bool _isDiary(AiAnalysisJob job) =>
@@ -520,6 +687,24 @@ String _subject(AiAnalysisJob job, DiaryEntry? entry) {
   };
 }
 
+Widget _subjectTitle(
+  BuildContext context,
+  AiAnalysisJob job,
+  DiaryEntry? entry, {
+  String prefix = '',
+}) {
+  final label = '$prefix${_subject(job, entry)}';
+  if (_isDiary(job) && entry != null) {
+    return DiaryPreviewLink(entryId: entry.id, title: label);
+  }
+  return Text(
+    label,
+    maxLines: 2,
+    overflow: TextOverflow.ellipsis,
+    style: Theme.of(context).textTheme.bodyMedium,
+  );
+}
+
 String _stateLabel(AiAnalysisJobState state) => switch (state) {
       AiAnalysisJobState.pending => '等待中',
       AiAnalysisJobState.incomplete => '待恢复',
@@ -530,38 +715,27 @@ String _stateLabel(AiAnalysisJobState state) => switch (state) {
 
 class _CurrentTask extends StatelessWidget {
   const _CurrentTask(
-      {required this.job, required this.paused, required this.entry});
+      {super.key,
+      required this.job,
+      required this.paused,
+      required this.entry});
   final AiAnalysisJob job;
   final bool paused;
   final Future<DiaryEntry?> entry;
+
   @override
   Widget build(BuildContext context) {
-    final stages = switch (job.type) {
-      AiAnalysisJobType.diary => [
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.segmenting,
-          AiAnalysisStage.generatingSummary,
-          AiAnalysisStage.embedding,
-          AiAnalysisStage.retrieving,
-          AiAnalysisStage.generatingInsight,
-          AiAnalysisStage.updatingMemory
-        ],
-      AiAnalysisJobType.embeddingRebuild => [
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.generatingSummary,
-          AiAnalysisStage.embedding
-        ],
-      AiAnalysisJobType.userProfile => [
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.generatingSummary
-        ],
-      _ => [
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.segmenting,
-          AiAnalysisStage.embedding,
-          AiAnalysisStage.generatingSummary
-        ],
-    };
+    final theme = Theme.of(context);
+    final running = job.state == AiAnalysisJobState.running;
+    final retrying = !paused && job.canRun && job.nextRetryAt != null;
+    final stages = job.plannedStages;
+    final status = running
+        ? '运行中'
+        : retrying
+            ? '等待重试的任务'
+            : paused
+                ? '待继续的任务'
+                : '待处理';
     const labels = {
       AiAnalysisStage.preparing: '准备资料',
       AiAnalysisStage.segmenting: '拆分片段',
@@ -576,88 +750,179 @@ class _CurrentTask extends StatelessWidget {
             padding: const EdgeInsets.all(20),
             child:
                 Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(paused ? '待继续的任务' : '当前任务',
-                  style: Theme.of(context).textTheme.titleMedium),
-              const SizedBox(height: 12),
-              FutureBuilder<DiaryEntry?>(
-                  future: entry,
-                  builder: (context, value) => Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                                _isDiary(job)
-                                    ? '${paused ? '待继续' : '正在整理'}${_subject(job, value.data)}'
-                                    : _subject(job, value.data),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context)
-                                    .textTheme
-                                    .bodyMedium
-                                    ?.copyWith(
-                                        fontWeight: FontWeight.normal,
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .onSurface)),
-                            if (value.data != null &&
-                                diaryQueueDisplay(value.data!)
-                                    .preview
-                                    .isNotEmpty) ...[
-                              const SizedBox(height: 4),
-                              Text(diaryQueueDisplay(value.data!).preview,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.copyWith(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .onSurfaceVariant)),
-                            ],
-                          ])),
-              const SizedBox(height: 16),
-              ValueListenableBuilder<AiQueueTaskProgress?>(
-                  valueListenable: AiQueueProgressBus.current,
-                  builder: (context, progress, _) {
+              Row(children: [
+                Expanded(
+                  flex: 3,
+                  child: FutureBuilder<DiaryEntry?>(
+                    future: entry,
+                    builder: (context, value) => _subjectTitle(
+                      context,
+                      job,
+                      value.data,
+                      prefix: !_isDiary(job) || retrying
+                          ? ''
+                          : paused
+                              ? '待继续'
+                              : running
+                                  ? '正在整理'
+                                  : '待整理',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Flexible(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(status,
+                        textAlign: TextAlign.end,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: running
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.onSurfaceVariant,
+                        )),
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 6),
+              if (retrying) ...[
+                AiQueueRetryCountdown(job: job),
+                const SizedBox(height: 12),
+              ],
+              ValueListenableBuilder<Map<String, AiQueueTaskProgress>>(
+                  valueListenable: AiQueueProgressBus.byJob,
+                  builder: (context, progressByJob, _) {
+                    final progress = progressByJob[job.id];
                     final matches = job.state == AiAnalysisJobState.running &&
                         progress?.jobId == job.id &&
                         progress?.stage == job.currentStage.name;
                     return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(matches
-                              ? '${progress!.label} · ${progress.completed}/${progress.total}${_isDiary(job) ? ' 个索引' : ' 篇日记'}'
-                              : job.stageLabel),
+                          Text(
+                            matches
+                                ? '${progress!.label} · ${progress.completed}/${progress.total}${_isDiary(job) ? ' 个索引' : ' 篇日记'}'
+                                : job.stageLabel,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
                           if (matches && progress!.total > 0)
                             Padding(
                                 padding: const EdgeInsets.only(top: 8),
-                                child: LinearProgressIndicator(
-                                    value:
-                                        progress.completed / progress.total)),
+                                child: AnimatedQueueProgress(
+                                  key: ValueKey(progress.stage),
+                                  value: progress.completed / progress.total,
+                                  builder: (value) =>
+                                      LinearProgressIndicator(value: value),
+                                )),
                         ]);
                   }),
-              const SizedBox(height: 16),
-              Wrap(spacing: 8, runSpacing: 8, children: [
+              const SizedBox(height: 10),
+              Wrap(spacing: 3, runSpacing: 6, children: [
                 for (final stage in stages)
-                  Chip(
-                      labelStyle: Theme.of(context).textTheme.bodySmall,
-                      avatar: Icon(
-                          job.completedStages.contains(stage)
-                              ? Icons.check_circle
-                              : job.currentStage == stage
-                                  ? Icons.autorenew
-                                  : Icons.circle_outlined,
-                          size: 16),
-                      backgroundColor: job.currentStage == stage
-                          ? Theme.of(context).colorScheme.secondaryContainer
-                          : null,
-                      label: Text(stage == AiAnalysisStage.generatingSummary &&
-                              !_isDiary(job)
-                          ? '生成总结'
-                          : labels[stage]!))
+                  _StageArrow(
+                    label: stage == AiAnalysisStage.generatingSummary &&
+                            !_isDiary(job)
+                        ? '生成总结'
+                        : labels[stage]!,
+                    current: job.currentStage == stage,
+                    completed: job.completedStages.contains(stage),
+                    first: stage == stages.first,
+                    last: stage == stages.last,
+                  ),
               ]),
             ])));
   }
+}
+
+class _StageArrow extends StatelessWidget {
+  const _StageArrow({
+    required this.label,
+    required this.current,
+    required this.completed,
+    required this.first,
+    required this.last,
+  });
+
+  final String label;
+  final bool current;
+  final bool completed;
+  final bool first;
+  final bool last;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final (fill, ink, status) = switch ((current, completed)) {
+      (true, _) => (colors.primary, colors.onPrimary, '当前阶段'),
+      (_, true) => (
+          colors.secondaryContainer,
+          colors.onSecondaryContainer,
+          '已完成',
+        ),
+      _ => (colors.surfaceContainer, colors.onSurfaceVariant, '待执行'),
+    };
+    return Semantics(
+      label: '$label，$status',
+      excludeSemantics: true,
+      child: ClipPath(
+        clipper: _StageArrowClip(first: first, last: last),
+        clipBehavior: Clip.antiAlias,
+        child: AnimatedContainer(
+          duration: AppMotion.duration(context, AppMotion.response),
+          curve: AppMotion.settle,
+          color: fill,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Text(
+            label,
+            style: theme.textTheme.bodySmall?.copyWith(color: ink),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StageArrowClip extends CustomClipper<Path> {
+  const _StageArrowClip({required this.first, required this.last});
+
+  final bool first;
+  final bool last;
+
+  @override
+  Path getClip(Size size) {
+    const tip = 4.5;
+    const inset = 3.0;
+    final shoulder = last ? size.width : size.width - tip;
+    final corners = [
+      Offset.zero,
+      Offset(shoulder, 0),
+      if (!last) Offset(size.width, size.height / 2),
+      Offset(shoulder, size.height),
+      Offset(0, size.height),
+      if (!first) Offset(tip, size.height / 2),
+    ];
+    final path = Path();
+    for (var i = 0; i < corners.length; i++) {
+      final corner = corners[i];
+      final incoming = corners[(i - 1) % corners.length] - corner;
+      final outgoing = corners[(i + 1) % corners.length] - corner;
+      final start = corner + incoming * (inset / incoming.distance);
+      final end = corner + outgoing * (inset / outgoing.distance);
+      if (i == 0) {
+        path.moveTo(start.dx, start.dy);
+      } else {
+        path.lineTo(start.dx, start.dy);
+      }
+      path.quadraticBezierTo(corner.dx, corner.dy, end.dx, end.dy);
+    }
+    return path..close();
+  }
+
+  @override
+  bool shouldReclip(_StageArrowClip oldClipper) =>
+      first != oldClipper.first || last != oldClipper.last;
 }
 
 class _QueueJobCard extends StatefulWidget {
@@ -712,12 +977,7 @@ class _QueueJobCardState extends State<_QueueJobCard> {
                           borderRadius: BorderRadius.circular(12)),
                       child: Icon(_jobStateIcon(job.state),
                           color: accent, size: 20)),
-                  title: Text(_subject(job, value.data),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.normal,
-                          color: scheme.onSurface)),
+                  title: _subjectTitle(context, job, value.data),
                   subtitle: Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: Wrap(
@@ -767,6 +1027,10 @@ class _QueueJobCardState extends State<_QueueJobCard> {
                               const SizedBox(height: 6),
                               Text(job.stageLabel,
                                   style: theme.textTheme.bodyMedium),
+                              if (job.canRun && job.nextRetryAt != null) ...[
+                                const SizedBox(height: 8),
+                                AiQueueRetryCountdown(job: job),
+                              ],
                               if (job.batchLabel?.trim().isNotEmpty ??
                                   false) ...[
                                 const SizedBox(height: 10),
@@ -918,7 +1182,12 @@ class _BatchLine extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 4),
-        LinearProgressIndicator(value: batch.progress, minHeight: 3),
+        AnimatedQueueProgress(
+          key: ValueKey(batch.id),
+          value: batch.progress,
+          builder: (value) =>
+              LinearProgressIndicator(value: value, minHeight: 3),
+        ),
       ],
     );
   }

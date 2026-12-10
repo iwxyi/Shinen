@@ -16,10 +16,14 @@ void main() {
   var defaultPlatform = 1;
   var embeddingDefaultAvailable = true;
   var chatContent = '{"reflection":"ok"}';
+  final chatFailureStatuses = <int>[];
+  Map<String, Object>? chatFailureBody;
   setUp(() async {
     HttpOverrides.global = null;
     SharedPreferences.setMockInitialValues({});
     requests.clear();
+    chatFailureStatuses.clear();
+    chatFailureBody = null;
     vector = [3, 4];
     defaultPlatform = 1;
     embeddingDefaultAvailable = true;
@@ -65,6 +69,15 @@ void main() {
           }
         };
       } else if (request.uri.path.endsWith('/chat')) {
+        if (chatFailureStatuses.isNotEmpty) {
+          request.response.statusCode = chatFailureStatuses.removeAt(0);
+          request.response.headers.set('Retry-After', '0');
+          request.response.write(chatFailureBody == null
+              ? 'temporary upstream error'
+              : jsonEncode(chatFailureBody));
+          await request.response.close();
+          return;
+        }
         data = {
           'content': chatContent,
           'requestId': 'backend-123',
@@ -147,6 +160,94 @@ void main() {
         userPrompt: '日记',
         maxTokens: 8192);
     expect(jsonDecode(result)['reflection'], '正常洞察');
+  });
+
+  test('official chat retries transient failures with the same key', () async {
+    chatFailureStatuses.addAll([429, 503]);
+    chatContent = '{"reflection":"recovered"}';
+
+    final result = await const AiClientService().completeJsonWithConfig(
+      config: AiClientConfig.official(
+          const OfficialAiModel('chat-test', 2, 'moacode')),
+      systemPrompt: '输出 JSON',
+      userPrompt: '日记',
+      maxTokens: 8192,
+      idempotencyKey: 'stable-request-key',
+    );
+
+    expect(jsonDecode(result)['reflection'], 'recovered');
+    expect(requests.map((request) => request['key']),
+        List.filled(3, 'stable-request-key'));
+    expect(requests.map((request) => request['body']),
+        everyElement(requests.first['body']));
+  });
+
+  test('official queued chat exposes transient failure without an inline retry',
+      () async {
+    chatFailureStatuses.add(429);
+    await expectLater(
+      const AiClientService().completeJsonWithConfig(
+        config: AiClientConfig.official(
+            const OfficialAiModel('chat-test', 2, 'moacode')),
+        systemPrompt: '输出 JSON',
+        userPrompt: '日记',
+        maxTokens: 8192,
+        retryTransientFailures: false,
+      ),
+      throwsA(isA<AiClientException>()
+          .having((error) => error.retryable, 'retryable', true)
+          .having((error) => error.retryAfter, 'retryAfter', Duration.zero)),
+    );
+    expect(requests, hasLength(1));
+  });
+
+  for (final (status, code, message, retryable) in [
+    (200, 500, 'provider temporarily unavailable', true),
+    (200, 1001, 'MoaCode 调用失败', true),
+    (200, 1001, '上游服务暂时异常', true),
+    (200, 1001, '余额不足', false),
+    (200, 400, '模型配置无效', false),
+    (400, 400, 'MoaCode 调用失败', true),
+    (400, 400, 'AceData 调用失败', true),
+    (200, 403, 'MoaCode 调用失败', false),
+    (400, 400, '模型配置无效', false),
+  ]) {
+    test('official chat classifies HTTP $status / $code / $message', () async {
+      chatFailureStatuses.add(status);
+      chatFailureBody = {'code': code, 'message': message};
+
+      await expectLater(
+        const AiClientService().completeJsonWithConfig(
+          config: AiClientConfig.official(
+              const OfficialAiModel('chat-test', 2, 'moacode')),
+          systemPrompt: '输出 JSON',
+          userPrompt: '日记',
+          maxTokens: 8192,
+          retryTransientFailures: false,
+        ),
+        throwsA(isA<AiClientException>()
+            .having((error) => error.retryable, 'retryable', retryable)
+            .having((error) => error.message, 'message',
+                contains('$message（HTTP $status，code=$code）'))),
+      );
+      expect(requests, hasLength(1));
+    });
+  }
+
+  test('official chat retries an invalid gateway body delivered as HTTP 200',
+      () async {
+    chatFailureStatuses.add(200);
+    chatContent = '{"reflection":"recovered"}';
+    final result = await const AiClientService().completeJsonWithConfig(
+      config: AiClientConfig.official(
+          const OfficialAiModel('chat-test', 2, 'moacode')),
+      systemPrompt: '输出 JSON',
+      userPrompt: '日记',
+      maxTokens: 8192,
+    );
+    expect(jsonDecode(result)['reflection'], 'recovered');
+    expect(requests, hasLength(2));
+    expect(requests.last['key'], requests.first['key']);
   });
 
   test('official catalogs and typed defaults stay separate', () async {

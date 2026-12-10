@@ -13,6 +13,7 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/widgets/simple_markdown_text.dart';
+import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_attachment.dart';
@@ -1597,6 +1598,15 @@ class DiaryReadingSequence {
   final List<String> ids;
 }
 
+ScrollBehavior diaryPageScrollBehavior(BuildContext context) {
+  final inherited = ScrollConfiguration.of(context);
+  return inherited.copyWith(dragDevices: {
+    ...inherited.dragDevices,
+    PointerDeviceKind.mouse,
+    PointerDeviceKind.trackpad,
+  });
+}
+
 class DiaryReader extends StatefulWidget {
   const DiaryReader({super.key, required this.sequence});
 
@@ -1632,8 +1642,7 @@ class _DiaryReaderState extends State<DiaryReader> {
       return;
     }
     _controller.animateToPage(next,
-        duration: const Duration(milliseconds: 240),
-        curve: Curves.easeOutCubic);
+        duration: AppMotion.page, curve: AppMotion.settle);
   }
 
   void _close() {
@@ -1663,23 +1672,21 @@ class _DiaryReaderState extends State<DiaryReader> {
       child: NotificationListener<ScrollEndNotification>(
         onNotification: (notification) {
           if (notification.depth == 0 && _controller.page == 0 && !_leaving) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
+            final binding = WidgetsBinding.instance;
+            binding.addPostFrameCallback((_) {
               if (mounted && _controller.hasClients && _controller.page == 0) {
                 _close();
               }
             });
+            // A drag ending at the page edge may leave no frame scheduled.
+            binding.ensureVisualUpdate();
           }
           return false;
         },
         child: PageView.builder(
           controller: _controller,
           physics: _editing ? const NeverScrollableScrollPhysics() : null,
-          scrollBehavior: ScrollConfiguration.of(context).copyWith(
-            dragDevices: {
-              ...ScrollConfiguration.of(context).dragDevices,
-              PointerDeviceKind.mouse
-            },
-          ),
+          scrollBehavior: diaryPageScrollBehavior(context),
           itemCount: _ids.length + 1,
           onPageChanged: (page) => _page = page,
           itemBuilder: (context, index) {

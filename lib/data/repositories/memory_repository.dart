@@ -172,6 +172,7 @@ class MemoryRepository {
   Future<List<MemoryRetrievalResult>> findRelatedWithReasons({
     required DiaryEntry entry,
     int limit = 8,
+    bool Function(MemoryEntry)? include,
   }) async {
     final memories = await listMemories();
     AiEmbeddingResult? queryEmbedding;
@@ -198,6 +199,7 @@ class MemoryRepository {
       await UiWorkBudget.checkpoint();
       if (memory.allSourceEntryIds.contains(entry.id)) continue;
       if (memory.archived || memory.confidence < 0.2) continue;
+      if (include != null && !include(memory)) continue;
       final memoryText = [
         memory.summary,
         memory.emotion,

@@ -3,12 +3,15 @@ import 'dart:async';
 import 'package:flutter/foundation.dart'
     show kIsWeb, ValueListenable, ValueNotifier;
 import 'package:flutter/material.dart';
+import 'package:trace_stone/core/widgets/ai_queue_retry_countdown.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import 'diary_edit_page.dart';
+import 'diary_preview_dialog.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/animated_queue_progress.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_analysis_status.dart';
@@ -27,6 +30,7 @@ import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/services/location_weather_service.dart';
 import '../../ai_insight/presentation/ai_feedback_bar.dart';
+import '../../companion/presentation/companion_page.dart';
 
 class TodayPage extends StatefulWidget {
   const TodayPage(
@@ -256,7 +260,7 @@ class _TodayPageState extends State<TodayPage> {
       await const AiClientService().loadConfig();
       if (!mounted) return;
       await queueRepository.retryFailedJobs();
-      await queueRepository.setPaused(false);
+      await queueRunner.prepareToContinue();
       unawaited(_runQueuedAnalysis());
     } on Object catch (error) {
       if (!mounted) return;
@@ -278,8 +282,7 @@ class _TodayPageState extends State<TodayPage> {
     try {
       await const AiClientService().loadConfig();
       if (!mounted) return;
-      await queueRepository.setPaused(false);
-      // The runner repairs dependencies after existing runnable work is drained.
+      await queueRunner.prepareToContinue();
       if (!mounted) return;
       setState(() {
         _queueActionDebug = '队列已恢复，正在后台整理';
@@ -537,7 +540,7 @@ class _TodayPageState extends State<TodayPage> {
           includeMonthSummaries: false,
         );
       }
-      await queueRepository.setPaused(false);
+      await queueRunner.prepareToContinue();
       if (mounted) {
         final updated = await _loadPendingSummaryData();
         if (mounted) {
@@ -645,10 +648,7 @@ class _TodayPageState extends State<TodayPage> {
         if (items.isEmpty) return const SizedBox.shrink();
         return Padding(
           padding: const EdgeInsets.only(bottom: 16),
-          child: _TodayEchoCard(
-            items: items,
-            onTap: (entry) => _openEditor(entry.id),
-          ),
+          child: _TodayEchoCard(items: items),
         );
       },
     );
@@ -1161,10 +1161,9 @@ class _TodayEchoItem {
 }
 
 class _TodayEchoCard extends StatelessWidget {
-  const _TodayEchoCard({required this.items, required this.onTap});
+  const _TodayEchoCard({required this.items});
 
   final List<_TodayEchoItem> items;
-  final ValueChanged<DiaryEntry> onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -1177,7 +1176,7 @@ class _TodayEchoCard extends StatelessWidget {
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
           const SizedBox(height: 10),
           for (var index = 0; index < items.length; index++) ...[
-            _TodayEchoTile(item: items[index], onTap: onTap),
+            _TodayEchoTile(item: items[index]),
             if (index != items.length - 1)
               Divider(
                 height: 18,
@@ -1191,16 +1190,19 @@ class _TodayEchoCard extends StatelessWidget {
 }
 
 class _TodayEchoTile extends StatelessWidget {
-  const _TodayEchoTile({required this.item, required this.onTap});
+  const _TodayEchoTile({required this.item});
 
   final _TodayEchoItem item;
-  final ValueChanged<DiaryEntry> onTap;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return InkWell(
-      onTap: () => onTap(item.entry),
+      onTap: () => showDiaryTimelinePreview(
+        context: context,
+        entryId: item.entry.id,
+        origin: () => context,
+      ),
       borderRadius: BorderRadius.circular(8),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1365,11 +1367,28 @@ class _AiQueueCardState extends State<_AiQueueCard> {
     final theme = Theme.of(context);
     final jobs = snapshot.jobs;
     final job = snapshot.currentJob ?? jobs.where((j) => j.canRun).firstOrNull;
-    final running = AiAnalysisQueueRunner.isRunning ||
-        job?.state == AiAnalysisJobState.running;
-    final resume = snapshot.isPaused || !running;
-    final total = jobs.length;
-    final done = snapshot.completedCount;
+    final runningJobs = snapshot.runningJobs;
+    final running = AiAnalysisQueueRunner.isRunning || runningJobs.isNotEmpty;
+    final retryJob = snapshot.isPaused ? null : snapshot.nextScheduledRetry;
+    final resume = snapshot.isPaused || (!running && retryJob == null);
+    final rebuildBatch = jobs
+        .where((item) =>
+            item.type == AiAnalysisJobType.diary &&
+            item.state != AiAnalysisJobState.completed &&
+            (item.batchId?.startsWith(AiAnalysisJob.dailyRebuildBatchPrefix) ??
+                false))
+        .firstOrNull
+        ?.batchId;
+    final tracked = rebuildBatch == null
+        ? jobs
+        : jobs.where((item) => item.batchId == rebuildBatch).toList();
+    final total = tracked.length;
+    final done = tracked
+        .where((item) => item.state == AiAnalysisJobState.completed)
+        .length;
+    final completionLabel = rebuildBatch == null
+        ? '已完成 $done / $total 项'
+        : '已整理 $done / $total 篇日记';
     final counts = <String>[];
     for (final type in AiAnalysisJobType.values) {
       final items = jobs.where((j) => j.type == type).toList();
@@ -1395,7 +1414,7 @@ class _AiQueueCardState extends State<_AiQueueCard> {
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Text('已完成 $done / $total 项',
+            Text(completionLabel,
                 style: theme.textTheme.bodySmall
                     ?.copyWith(color: theme.colorScheme.onSurface)),
             const SizedBox(width: 2),
@@ -1411,7 +1430,13 @@ class _AiQueueCardState extends State<_AiQueueCard> {
             color: theme.colorScheme.primary),
         const SizedBox(width: 10),
         Expanded(
-            child: Text(snapshot.isPaused ? '整理已暂停' : '后台整理',
+            child: Text(
+                snapshot.isPaused
+                    ? '整理已暂停'
+                    : runningJobs
+                            .any((job) => job.type == AiAnalysisJobType.diary)
+                        ? '正在整理日记'
+                        : '后台整理',
                 style: theme.textTheme.titleMedium
                     ?.copyWith(fontWeight: FontWeight.w600))),
         TextButton(
@@ -1427,21 +1452,30 @@ class _AiQueueCardState extends State<_AiQueueCard> {
                     : '暂停')),
       ]),
       const SizedBox(height: 8),
-      if (job != null) ...[
-        _QueueTaskDescription(
-            key: ValueKey(job.id),
-            job: job,
-            paused: snapshot.isPaused,
-            completion: completion),
+      if (runningJobs.isNotEmpty)
+        for (final active in runningJobs)
+          _QueueTaskDescription(key: ValueKey(active.id), job: active)
+      else if (snapshot.isPaused && job != null) ...[
+        if (job.type == AiAnalysisJobType.diary) const Text('待继续日记：'),
+        _QueueTaskDescription(key: ValueKey(job.id), job: job),
       ] else
-        Row(children: [
-          Expanded(
-              child: Text(snapshot.isPaused ? '继续后将从已完成的位置恢复' : '等待可执行的任务',
-                  style: theme.textTheme.bodySmall)),
-          completion,
-        ]),
-      LinearProgressIndicator(
-          value: total == 0 ? 0 : done / total, minHeight: 4),
+        Text(snapshot.isPaused ? '继续后将从已完成的位置恢复' : '等待可执行的任务',
+            style: theme.textTheme.bodySmall),
+      Align(alignment: Alignment.centerRight, child: completion),
+      if (retryJob != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: AiQueueRetryCountdown(job: retryJob),
+        ),
+      AnimatedQueueProgress(
+        value: total == 0 ? 0 : done / total,
+        builder: (value) => LinearProgressIndicator(
+          value: value,
+          minHeight: 4,
+          semanticsLabel: '整理进度，$completionLabel',
+          semanticsValue: '${total == 0 ? 0 : (done * 100 / total).round()}%',
+        ),
+      ),
       if (_showCounts) ...[
         const SizedBox(height: 8),
         Text(counts.join(' · '),
@@ -1486,94 +1520,88 @@ class _AiQueueCardState extends State<_AiQueueCard> {
 }
 
 class _QueueTaskDescription extends StatefulWidget {
-  const _QueueTaskDescription(
-      {super.key,
-      required this.job,
-      required this.paused,
-      required this.completion});
+  const _QueueTaskDescription({super.key, required this.job});
+
   final AiAnalysisJob job;
-  final bool paused;
-  final Widget completion;
+
   @override
   State<_QueueTaskDescription> createState() => _QueueTaskDescriptionState();
 }
 
 class _QueueTaskDescriptionState extends State<_QueueTaskDescription> {
+  final _repository = const DiaryRepository();
   late final Future<DiaryEntry?> _entry =
       widget.job.type == AiAnalysisJobType.diary ||
               widget.job.type == AiAnalysisJobType.embeddingRebuild
-          ? const DiaryRepository().getEntryById(widget.job.entryId)
+          ? _repository.getEntryById(widget.job.entryId)
           : Future.value(null);
+
   @override
   Widget build(BuildContext context) {
     final job = widget.job;
     final theme = Theme.of(context);
     return FutureBuilder<DiaryEntry?>(
-        future: _entry,
-        builder: (context, result) {
-          final entry = result.data;
-          final display = entry == null ? null : diaryQueueDisplay(entry);
-          final date = display?.heading ?? '正在读取日记…';
-          final period =
-              job.targetId.replaceFirst(RegExp(r'^(month:|year:)'), '');
-          final subject = switch (job.type) {
-            AiAnalysisJobType.diary => date,
-            AiAnalysisJobType.embeddingRebuild => date,
-            AiAnalysisJobType.monthSummary =>
-              '${period.replaceFirst('-', '年')}月总结',
-            AiAnalysisJobType.yearSummary => '$period年总结',
-            AiAnalysisJobType.userProfile => '用户画像',
-          };
-          final stage = switch (job.currentStage) {
-            AiAnalysisStage.embedding => '建立相似记忆索引',
-            AiAnalysisStage.segmenting => '拆分日记片段',
-            AiAnalysisStage.generatingSummary =>
-              job.type == AiAnalysisJobType.diary ? '生成日记摘要' : job.stageLabel,
-            AiAnalysisStage.generatingInsight => '生成日记洞察',
-            _ => job.stageLabel,
-          };
-          return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                    '${widget.paused ? '待继续' : '正在整理'}${job.type == AiAnalysisJobType.diary || job.type == AiAnalysisJobType.embeddingRebuild ? '日记' : ''}：$subject',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                        color: theme.colorScheme.onSurface,
-                        fontWeight: FontWeight.normal),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis),
-                if (display != null && display.preview.isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Text(display.preview,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant)),
+      future: _entry,
+      builder: (context, result) {
+        final entry = result.data;
+        final heading = entry == null
+            ? result.connectionState == ConnectionState.done
+                ? '日记不可用'
+                : '正在读取日记…'
+            : diaryQueueDisplay(entry).heading;
+        final period =
+            job.targetId.replaceFirst(RegExp(r'^(month:|year:)'), '');
+        final subject = switch (job.type) {
+          AiAnalysisJobType.diary ||
+          AiAnalysisJobType.embeddingRebuild =>
+            heading,
+          AiAnalysisJobType.monthSummary =>
+            '${period.replaceFirst('-', '年')}月总结',
+          AiAnalysisJobType.yearSummary => '$period年总结',
+          AiAnalysisJobType.userProfile => '用户画像',
+        };
+        final stage = switch (job.currentStage) {
+          AiAnalysisStage.embedding => '建立相似记忆索引',
+          AiAnalysisStage.generatingInsight => '生成日记洞察',
+          _ => job.stageLabel,
+        };
+        return ValueListenableBuilder<Map<String, AiQueueTaskProgress>>(
+          valueListenable: AiQueueProgressBus.byJob,
+          builder: (context, activeProgress, _) {
+            final progress = activeProgress[job.id];
+            final position =
+                job.plannedStages.toList().indexOf(job.currentStage) + 1;
+            final label = job.state != AiAnalysisJobState.running
+                ? stage
+                : progress != null &&
+                        progress.stage == job.currentStage.name &&
+                        progress.total > 0
+                    ? '${progress.label} ${progress.completed}/${progress.total}'
+                    : position > 0
+                        ? '$stage $position/${job.plannedStages.length}'
+                        : stage;
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 6,
+                children: [
+                  if (entry != null)
+                    DiaryPreviewLink(
+                      key: ValueKey('home-queue-diary-${entry.id}'),
+                      entryId: entry.id,
+                      title: subject,
+                    )
+                  else
+                    Text(subject, style: theme.textTheme.bodyMedium),
+                  Text('（$label）', style: theme.textTheme.bodySmall),
                 ],
-                const SizedBox(height: 4),
-                ValueListenableBuilder<AiQueueTaskProgress?>(
-                    valueListenable: AiQueueProgressBus.current,
-                    builder: (context, progress, _) {
-                      final valid = job.state == AiAnalysisJobState.running &&
-                          progress?.jobId == job.id &&
-                          progress?.stage == job.currentStage.name;
-                      final periodJob =
-                          job.type == AiAnalysisJobType.monthSummary ||
-                              job.type == AiAnalysisJobType.yearSummary;
-                      final label = valid
-                          ? '${progress!.label} · 已${periodJob ? '处理' : '完成'} ${progress.completed}/${progress.total}${periodJob ? ' 篇日记' : ''}'
-                          : stage;
-                      return Row(children: [
-                        Expanded(
-                            child: Text(label,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                    color: theme.colorScheme.onSurface))),
-                        const SizedBox(width: 8),
-                        widget.completion,
-                      ]);
-                    }),
-              ]);
-        });
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 }
 
@@ -1629,7 +1657,19 @@ class _HomeQueueDebug extends StatelessWidget {
   }
 
   List<String> _debugLines() {
-    final job = snapshot.currentJob ?? snapshot.jobs.firstOrNull;
+    final latestFailed =
+        snapshot.jobs.fold<AiAnalysisJob?>(null, (latest, job) {
+      if (job.state == AiAnalysisJobState.failed &&
+          (latest == null || job.updatedAt.isAfter(latest.updatedAt))) {
+        return job;
+      }
+      return latest;
+    });
+    final job = (snapshot.isPaused ? latestFailed : null) ??
+        snapshot.nextScheduledRetry ??
+        latestFailed ??
+        snapshot.currentJob ??
+        snapshot.jobs.firstOrNull;
     final dependency = snapshot.dependencyReasons.entries.firstOrNull;
     final dependencyJob = dependency == null ? null : _jobById(dependency.key);
     final lastLog = job?.stageLogs.lastOrNull;
@@ -1640,6 +1680,8 @@ class _HomeQueueDebug extends StatelessWidget {
         'type: ${type.name} ${snapshot.jobs.where((job) => job.type == type).length}',
       if (job != null)
         'job: ${job.id} type=${job.type.name} state=${job.state.name} stage=${job.currentStage.name} canRun=${job.canRun} retry=${job.retryCount}',
+      if (job?.nextRetryAt case final retryAt?)
+        'nextRetryAt: ${retryAt.toLocal().toIso8601String()}',
       if ((job?.lastError ?? '').isNotEmpty) 'error: ${job!.lastError}',
       if (dependency != null)
         'dependency: ${dependency.key}=${dependency.value}${dependencyJob == null ? '' : ' state=${dependencyJob.state.name} type=${dependencyJob.type.name} canRun=${dependencyJob.canRun}'}',
@@ -1823,9 +1865,33 @@ class _AnalysisResultCard extends StatelessWidget {
             const SizedBox(height: 6),
             for (final memory in insight.relatedMemories.take(2))
               Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                    '· ${memory.title}${memory.reason.isEmpty ? '' : '：${memory.reason}'}'),
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (memory.entryId case final String id when id.isNotEmpty)
+                      Row(children: [
+                        Expanded(
+                            child: DiaryPreviewLink(
+                                entryId: id, title: memory.title)),
+                        TextButton(
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                                builder: (_) => CompanionPage(
+                                      initialDraft:
+                                          '我想把这两篇日记放在一起回看。当时和现在有哪些相似的地方，哪些地方已经变了？',
+                                      draftDiaryIds: [insight.entryId, id],
+                                    )),
+                          ),
+                          child: const Text('继续聊'),
+                        ),
+                      ])
+                    else
+                      Text(memory.title,
+                          style: Theme.of(context).textTheme.titleSmall),
+                    if (memory.reason.isNotEmpty) Text(memory.reason),
+                  ],
+                ),
               ),
           ],
           if (insight.stoneTitle.isNotEmpty ||

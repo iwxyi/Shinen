@@ -1,6 +1,7 @@
 import 'ai_retrieval_trace.dart';
 import 'ai_profile.dart';
 import 'diary_entry.dart';
+import 'diary_insight.dart';
 import 'diary_segment.dart';
 import 'entry_summary.dart';
 import 'memory_retrieval_result.dart';
@@ -16,8 +17,11 @@ class AiContextPackage {
     this.currentSegments = const [],
     this.periodEntries = const [],
     this.periodSummaries = const [],
+    this.periodInsights = const [],
     this.recentEntries = const [],
     this.recentSummaries = const [],
+    this.recentInsights = const [],
+    this.userCorrections = const {},
     this.calendarMatches = const [],
     this.searchMatches = const [],
     this.relatedMemories = const [],
@@ -37,8 +41,11 @@ class AiContextPackage {
   final List<DiarySegment> currentSegments;
   final List<DiaryEntry> periodEntries;
   final List<EntrySummary> periodSummaries;
+  final List<DiaryInsight> periodInsights;
   final List<DiaryEntry> recentEntries;
   final List<EntrySummary> recentSummaries;
+  final List<DiaryInsight> recentInsights;
+  final Map<String, String> userCorrections;
   final List<AiCalendarMatch> calendarMatches;
   final List<AiSearchMatch> searchMatches;
   final List<MemoryRetrievalResult> relatedMemories;
@@ -57,8 +64,11 @@ class AiContextPackage {
       currentSegments.length +
       periodEntries.length +
       periodSummaries.length +
+      periodInsights.length +
       recentEntries.length +
       recentSummaries.length +
+      recentInsights.length +
+      userCorrections.length +
       calendarMatches.length +
       searchMatches.length +
       relatedMemories.length +
@@ -142,6 +152,7 @@ class AiSearchMatch {
     required this.score,
     required this.reasons,
     required this.matchedTokens,
+    this.date,
     this.rerankSignals = const {},
   });
 
@@ -153,5 +164,6 @@ class AiSearchMatch {
   final int score;
   final List<String> reasons;
   final List<String> matchedTokens;
+  final DateTime? date;
   final Map<String, double> rerankSignals;
 }

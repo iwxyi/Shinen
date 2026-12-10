@@ -42,7 +42,12 @@ class AiAnalysisJob {
     this.lastError,
     this.batchId,
     this.batchLabel,
+    this.nextRetryAt,
+    this.idempotencyGeneration = 0,
   }) : _targetId = targetId;
+
+  static const maxAutomaticRetries = 5;
+  static const dailyRebuildBatchPrefix = 'daily-rebuild:';
 
   final String id;
   final String entryId;
@@ -65,10 +70,55 @@ class AiAnalysisJob {
   final String? lastError;
   final String? batchId;
   final String? batchLabel;
+  final DateTime? nextRetryAt;
+  final int idempotencyGeneration;
+
+  Set<AiAnalysisStage> get plannedStages {
+    switch (type) {
+      case AiAnalysisJobType.diary:
+        return const {
+          AiAnalysisStage.preparing,
+          AiAnalysisStage.segmenting,
+          AiAnalysisStage.generatingSummary,
+          AiAnalysisStage.embedding,
+          AiAnalysisStage.retrieving,
+          AiAnalysisStage.generatingInsight,
+          AiAnalysisStage.updatingMemory,
+        };
+      case AiAnalysisJobType.embeddingRebuild:
+        return const {
+          AiAnalysisStage.preparing,
+          AiAnalysisStage.generatingSummary,
+          AiAnalysisStage.embedding,
+        };
+      case AiAnalysisJobType.monthSummary:
+      case AiAnalysisJobType.yearSummary:
+        return const {
+          AiAnalysisStage.preparing,
+          AiAnalysisStage.segmenting,
+          AiAnalysisStage.embedding,
+          AiAnalysisStage.generatingSummary,
+        };
+      case AiAnalysisJobType.userProfile:
+        return const {
+          AiAnalysisStage.preparing,
+          AiAnalysisStage.generatingSummary,
+        };
+    }
+  }
 
   bool get canRun =>
       state == AiAnalysisJobState.pending ||
       state == AiAnalysisJobState.incomplete;
+
+  bool get hasDiaryPreparation =>
+      type == AiAnalysisJobType.diary &&
+      completedStages.contains(AiAnalysisStage.embedding);
+
+  bool get isWaitingForDiaryContext =>
+      canRun &&
+      hasDiaryPreparation &&
+      currentStage == AiAnalysisStage.retrieving;
 
   bool get canRetry => state == AiAnalysisJobState.failed && retryCount < 3;
 
@@ -140,7 +190,7 @@ class AiAnalysisJob {
       case AiAnalysisStage.embedding:
         return '生成多级向量';
       case AiAnalysisStage.retrieving:
-        return '关联历史记录';
+        return isWaitingForDiaryContext ? '等待按顺序关联历史记录' : '关联历史记录';
       case AiAnalysisStage.generatingInsight:
         return '生成今日分析';
       case AiAnalysisStage.updatingMemory:
@@ -168,6 +218,9 @@ class AiAnalysisJob {
     AiAnalysisJobType? type,
     String? targetId,
     bool clearLastError = false,
+    DateTime? nextRetryAt,
+    bool clearNextRetryAt = false,
+    int? idempotencyGeneration,
   }) {
     return AiAnalysisJob(
       id: id,
@@ -190,6 +243,9 @@ class AiAnalysisJob {
       lastError: clearLastError ? null : lastError ?? this.lastError,
       batchId: batchId ?? this.batchId,
       batchLabel: batchLabel ?? this.batchLabel,
+      nextRetryAt: clearNextRetryAt ? null : nextRetryAt ?? this.nextRetryAt,
+      idempotencyGeneration:
+          idempotencyGeneration ?? this.idempotencyGeneration,
     );
   }
 
@@ -214,6 +270,8 @@ class AiAnalysisJob {
         'lastError': lastError,
         'batchId': batchId,
         'batchLabel': batchLabel,
+        'nextRetryAt': nextRetryAt?.toIso8601String(),
+        'idempotencyGeneration': idempotencyGeneration,
       };
 
   static AiAnalysisJob fromJson(Map<String, dynamic> json) {
@@ -264,6 +322,8 @@ class AiAnalysisJob {
       lastError: _nullableString(json['lastError']),
       batchId: _nullableString(json['batchId']),
       batchLabel: _nullableString(json['batchLabel']),
+      nextRetryAt: DateTime.tryParse(_stringValue(json['nextRetryAt'])),
+      idempotencyGeneration: _intValue(json['idempotencyGeneration']),
     );
   }
 
@@ -369,6 +429,22 @@ class AiAnalysisQueueSnapshot {
   });
 
   final List<AiAnalysisJob> jobs;
+  AiAnalysisJob? get nextScheduledRetry {
+    AiAnalysisJob? earliest;
+    for (final job in jobs) {
+      final retryAt = job.nextRetryAt;
+      if (job.canRun &&
+          retryAt != null &&
+          (earliest == null || retryAt.isBefore(earliest.nextRetryAt!))) {
+        earliest = job;
+      }
+    }
+    return earliest;
+  }
+
+  List<AiAnalysisJob> get runningJobs =>
+      jobs.where((job) => job.state == AiAnalysisJobState.running).toList();
+
   final AiAnalysisJob? currentJob;
   final bool isPaused;
   final Map<String, String> dependencyReasons;
@@ -411,7 +487,7 @@ class AiAnalysisQueueSnapshot {
         .fold(
       0,
       (total, job) {
-        final expectedStages = _expectedStagesFor(job.type);
+        final expectedStages = job.plannedStages;
         final completed =
             job.completedStages.where(expectedStages.contains).toSet().length;
         final remaining =
@@ -604,7 +680,7 @@ class AiAnalysisQueueSnapshot {
         .where((job) => job.state == AiAnalysisJobState.completed)
         .map((job) {
           final duration = job.updatedAt.difference(job.createdAt);
-          final stageCount = _expectedStagesFor(job.type).length;
+          final stageCount = job.plannedStages.length;
           return Duration(
             milliseconds: (duration.inMilliseconds / stageCount).round(),
           );
@@ -617,7 +693,7 @@ class AiAnalysisQueueSnapshot {
       duration.inMilliseconds > 0 && duration < const Duration(days: 1);
 
   List<AiAnalysisStage> _remainingStagesFor(AiAnalysisJob job) {
-    final expectedStages = _expectedStagesFor(job.type).toList(growable: false);
+    final expectedStages = job.plannedStages.toList(growable: false);
     final completed = job.completedStages.toSet();
     final remaining = expectedStages
         .where((stage) => !completed.contains(stage))
@@ -713,40 +789,6 @@ class AiAnalysisQueueSnapshot {
           case AiAnalysisStage.completed:
             return const Duration(seconds: 5);
         }
-    }
-  }
-
-  static Set<AiAnalysisStage> _expectedStagesFor(AiAnalysisJobType type) {
-    switch (type) {
-      case AiAnalysisJobType.diary:
-        return const {
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.generatingSummary,
-          AiAnalysisStage.segmenting,
-          AiAnalysisStage.embedding,
-          AiAnalysisStage.retrieving,
-          AiAnalysisStage.generatingInsight,
-          AiAnalysisStage.updatingMemory,
-        };
-      case AiAnalysisJobType.embeddingRebuild:
-        return const {
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.generatingSummary,
-          AiAnalysisStage.embedding,
-        };
-      case AiAnalysisJobType.monthSummary:
-      case AiAnalysisJobType.yearSummary:
-        return const {
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.segmenting,
-          AiAnalysisStage.embedding,
-          AiAnalysisStage.generatingSummary,
-        };
-      case AiAnalysisJobType.userProfile:
-        return const {
-          AiAnalysisStage.preparing,
-          AiAnalysisStage.generatingSummary,
-        };
     }
   }
 

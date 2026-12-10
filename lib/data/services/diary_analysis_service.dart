@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
+
 import '../models/diary_analysis_status.dart';
 import '../models/diary_entry.dart';
 import '../models/diary_insight.dart';
@@ -17,6 +19,7 @@ import '../repositories/insight_repository.dart';
 import '../repositories/memory_repository.dart';
 import '../utils/ai_source_formatter.dart';
 import 'ai_client_service.dart';
+import 'ai_queue_storage.dart';
 import 'ai_context_builder.dart';
 
 class DiaryAnalysisService {
@@ -43,17 +46,24 @@ class DiaryAnalysisService {
   final MemoryRepository _memoryRepository;
   final InsightRepository _insightRepository;
 
-  Future<DiaryInsight> analyzeEntry(DiaryEntry entry) async {
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+      {int? retryGeneration,
+      bool Function()? isCancelled,
+      Future<bool> Function()? canPublish}) async {
     await _insightRepository.saveStatus(DiaryAnalysisStatus(
       entryId: entry.id,
       state: DiaryAnalysisState.analyzing,
       updatedAt: DateTime.now(),
     ));
-    final context = await _contextBuilder.buildForTodayInsight(entry);
-    final feedback = await _feedbackRepository.getFeedback(entry.id);
+    final context = await AiQueueStorage.run(() {
+      _checkCancelled(isCancelled);
+      return _contextBuilder.buildForTodayInsight(entry);
+    });
+    final feedback = await _feedbackRepository.getCorrection(entry.id);
     const systemPrompt =
         '你是拾年的日记洞察助手。你要先读懂今天这篇日记，再谨慎参考历史记忆、关系档案、长期画像和成长线索，帮助用户看见真实感受、生活脉络和可能的变化。当前日记永远优先，历史只能辅助；不做成长评分、任务催促或空洞说教，不虚构事实。若日记出现轻生、自伤、无法保证安全、极端绝望、被伤害或可能伤害他人的信号，必须进入用户关怀/危机安全模式：先稳定、温暖、直接地回应痛苦，鼓励联系身边可信任的人和当地紧急/危机支持资源，不做成长解读或任务式建议。输出必须是 JSON。';
     final userPrompt = _buildPrompt(context, feedback: feedback);
+    _checkCancelled(isCancelled);
     await _savePromptTrace(
       id: entry.id,
       scenario: context.scenario.name,
@@ -66,7 +76,10 @@ class DiaryAnalysisService {
       context: context,
       systemPrompt: systemPrompt,
       userPrompt: userPrompt,
+      retryGeneration: retryGeneration,
+      isCancelled: isCancelled,
     );
+    _checkCancelled(isCancelled);
     await _savePromptTrace(
       id: entry.id,
       scenario: context.scenario.name,
@@ -89,14 +102,20 @@ class DiaryAnalysisService {
         rawResponse: jsonText,
       );
     }
-    await _insightRepository.saveInsight(insight);
-    await _memoryRepository.applyContradictions(
-      contradictions: insight.contradictions,
-    );
-    final memory = _memoryFromInsight(insight);
-    if (memory != null) {
-      await _memoryRepository.saveGeneratedMemory(memory);
-    }
+    await AiQueueStorage.run(() async {
+      _checkCancelled(isCancelled);
+      if (canPublish != null && !await canPublish()) return;
+      await _insightRepository.saveInsight(insight);
+      _checkCancelled(isCancelled);
+      await _memoryRepository.applyContradictions(
+        contradictions: insight.contradictions,
+      );
+      final memory = _memoryFromInsight(insight);
+      _checkCancelled(isCancelled);
+      if (memory != null) {
+        await _memoryRepository.saveGeneratedMemory(memory);
+      }
+    });
     return insight;
   }
 
@@ -105,26 +124,43 @@ class DiaryAnalysisService {
     required AiContextPackage context,
     required String systemPrompt,
     required String userPrompt,
+    required int? retryGeneration,
+    bool Function()? isCancelled,
   }) async {
+    final key = retryGeneration == null
+        ? null
+        : sha256.convert(utf8.encode(
+            '${entry.id}:${entry.updatedAt.microsecondsSinceEpoch}:$retryGeneration',
+          ));
+    _checkCancelled(isCancelled);
     try {
       return await _client.completeJson(
         systemPrompt: systemPrompt,
         userPrompt: userPrompt,
         maxTokens: 8192,
+        idempotencyKey: key == null ? null : 'diary-insight:$key',
+        retryTransientFailures: retryGeneration == null,
       );
     } on AiClientException catch (error) {
       if (!error.message.contains('finish_reason=length') &&
           !error.message.contains('choices[0].message.content 为空')) {
         rethrow;
       }
+      _checkCancelled(isCancelled);
       return _client.completeJson(
         systemPrompt: '你是拾年的日记助手。只分析当前日记，不引用未提供的历史。'
             '必须在 message.content 中直接输出一个紧凑且有效的 JSON 对象。'
             '不要只进行推理；不要输出 Markdown、代码围栏或任何 JSON 以外的内容。',
         userPrompt: _truncatedInsightRetryPrompt(entry, context),
         maxTokens: 8192,
+        idempotencyKey: key == null ? null : 'diary-insight-retry:$key',
+        retryTransientFailures: retryGeneration == null,
       );
     }
+  }
+
+  void _checkCancelled(bool Function()? isCancelled) {
+    if (isCancelled?.call() == true) throw StateError('日记分析已超时');
   }
 
   String _truncatedInsightRetryPrompt(
@@ -139,7 +175,7 @@ class DiaryAnalysisService {
 本地摘要：${context.currentSummary?.brief ?? '无'}
 
 只输出下列键，不能增加键：
-{"reflection":"120字以内","related_memories":[],"facts":[{"text":"","evidence":[{"type":"current_entry","id":"$sourceId"}]}],"signals":[],"hypotheses":[],"suggestions":[],"emotion":"","keywords":[],"people":[],"stone_suggestion":{"title":"","description":""},"memory_update":{"summary":"","tags":[]},"profile_update_candidates":[],"relationship_updates":[],"contradictions":[]}''';
+{"reflection":"120字以内","related_memories":[],"facts":[{"text":"","evidence":[{"type":"current_entry","id":"$sourceId"}]}],"signals":[],"short_term_context":[],"long_term_context":[],"user_wishes":[],"hypotheses":[],"suggestions":[],"emotion":"","keywords":[],"people":[],"stone_suggestion":{"title":"","description":""},"memory_update":{"summary":"","tags":[]},"profile_update_candidates":[],"relationship_updates":[],"contradictions":[]}''';
   }
 
   String _buildPrompt(AiContextPackage context, {AiFeedback? feedback}) {
@@ -153,6 +189,9 @@ class DiaryAnalysisService {
   "related_memories": [{"title": "过往经历标题", "reason": "为什么和今天有关", "entry_id": "必须来自上方 entry/sourceEntry/evidenceEntries 中的一个 ID"}],
   "facts": [{"text": "明确发生的事实", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
   "signals": [{"text": "较稳妥的情绪或主题信号", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
+  "short_term_context": [{"text": "近期仍相关的处境、事件、互动、负担、需要、安排或变化，保留时间条件", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
+  "long_term_context": [{"text": "可能长期有用的经历、关系、价值、偏好、边界、习惯、承诺或转折，说明依据和适用条件", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
+  "user_wishes": [{"text": "日记里亲口表达愿想的原句，逐字引用", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
   "hypotheses": [{"text": "谨慎表达的模式推测", "confidence": 0.6, "evidence": [{"type": "memory", "id": "memoryId"}]}],
   "suggestions": [{"text": "低压力、可选择、具体的一小步", "evidence": [{"type": "current_entry", "id": "entryId"}]}],
   "emotion": "主要情绪",
@@ -180,8 +219,14 @@ ${context.currentSegments.isEmpty ? '无' : context.currentSegments.map(_segment
 最近日记摘要：
 ${context.recentEntries.isEmpty ? '无' : context.recentEntries.map((entry) => _recentEntryLine(context, entry)).join('\n')}
 
+先前洞察（AI 整理的线索，需回到日记证据核对）：
+${context.recentInsights.isEmpty ? '无' : context.recentInsights.map(_priorInsightLine).join('\n')}
+
 相关历史记忆：
 ${context.relatedMemories.isEmpty ? '无' : context.relatedMemories.map(_memoryLine).join('\n')}
+
+按日期排列的相关日记证据：
+${context.searchMatches.isEmpty ? '无' : context.searchMatches.map(_historicalEvidenceLine).join('\n')}
 
 多年今日：
 ${context.calendarMatches.isEmpty ? '无' : context.calendarMatches.map(_calendarLine).join('\n')}
@@ -198,9 +243,12 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
 用户反馈：
 $feedbackBlock
 
+其他相关日记中的用户纠正（只用于标明的日记）：
+${context.userCorrections.isEmpty ? '无' : context.userCorrections.entries.map((item) => '- entry:${item.key}｜${item.value}').join('\n')}
+
 要求：
 1. 先理解今天日记本身；历史记忆、画像、关系档案和成长线索只能辅助解释，不能覆盖今天的表达；
-2. related_memories 只能来自“最近日记摘要”或“相关历史记忆”；如果历史材料不足，就诚实少引用，不要编造；
+2. related_memories 只能来自“最近日记摘要”、“相关历史记忆”或“按日期排列的相关日记证据”。引用日记时使用 entry 后的日记 ID；如果历史材料不足，就诚实少引用，不要编造；
 3. stone_suggestion 必须微小、具体、可选择，不要像任务、打卡或要求用户必须完成；
 4. 如果今天日记包含多个事件，请先分别理解，再给整体读后感，不要让其中一个事件代表整篇日记；
 5. facts 只能写当前日记或历史材料明确给出的事实；
@@ -217,7 +265,35 @@ $feedbackBlock
 16. memory_update.summary 不超过 80 字；
 17. 如果“用户反馈”指出了上次洞察不准确，本次必须避开该错误，并优先重新核对当前日记原文和证据；
 18. 如果今天日记出现轻生、自伤、想消失、无法保证安全、极端绝望、被伤害或可能伤害他人的信号，reflection 必须优先表达关怀和即时安全支持；suggestions/stone_suggestion 不要写成长任务，可以写“现在先联系一个可信任的人/当地紧急或危机支持资源”这类低压力安全下一步；不要把痛苦包装成成长；
- 19. 不输出成长评分、完成率、打卡、任务催促或“你应该”。''';
+19. 不输出成长评分、完成率、打卡、任务催促或“你应该”。
+20. 遇到跨日记的线索，区分短期感受、用户明确表达的长期愿想和仍待确认的联系。旧洞察不能作事实证据，用户的新表述可修正旧判断。
+21. 先回应用户在意的事。材料只适合倾听时，可将 suggestions 设为空数组、stone_suggestion 设为空内容。
+22. user_wishes 只收录这篇日记中用户自己表达愿望、在意的方向或价值的连续原话，最多四条，必须附原文或片段 ID。转述别人的愿望、AI 推测和只剩词组的断章不要填；没有就留空。
+23. short_term_context 和 long_term_context 按信息的时间适用范围选择，没有固定主题。各最多四条，每条最多160字，必须引用本篇证据。短期信息标明何时、在什么情况下成立；信息后来改变时保留前后区别。长期经历和用户明确表达的长期偏好可以收录；把短期状态推成稳定特征或尚待验证的模式时，只能放入 hypotheses。
+24. 对照同一件事在不同日期的原文片段或摘要，区分持续、改变和例外。相关程度不能证明存在因果；只有多条证据支持时才描述跨时间的模式。''';
+  }
+
+  String _historicalEvidenceLine(AiSearchMatch match) => [
+        '- ${formatAiSourceId(match.sourceType, match.sourceId)}',
+        'entry:${match.entryId}',
+        if (match.date != null) _dateLabel(match.date!),
+        match.summary,
+      ].join('｜');
+
+  String _priorInsightLine(DiaryInsight insight) {
+    final text = insight.memorySummary.isNotEmpty
+        ? insight.memorySummary
+        : insight.reflection;
+    final observation = String.fromCharCodes(
+        text.replaceAll(RegExp(r'\s+'), ' ').runes.take(240));
+    final wishes =
+        insight.userWishes.map((wish) => wish.text).take(2).join('；');
+    return [
+      '- entry:${insight.entryId}｜${_dateLabel(insight.entryDate)}｜${insight.emotion}｜$observation',
+      for (final item in insight.shortTermContext.take(2)) '当时的处境：${item.text}',
+      for (final item in insight.longTermContext.take(2)) '长期线索：${item.text}',
+      if (wishes.isNotEmpty) '当时的原话：$wishes',
+    ].join('｜');
   }
 
   String _feedbackBlock(AiFeedback? feedback) {
@@ -347,6 +423,12 @@ $feedbackBlock
       memoryTags: _stringList(memory['tags']),
       facts: _claimList(parsed['facts'], allowedSourceIds, evidenceStats),
       signals: _claimList(parsed['signals'], allowedSourceIds, evidenceStats),
+      shortTermContext: _continuityClaims(
+          parsed['short_term_context'], context, evidenceStats),
+      longTermContext: _continuityClaims(
+          parsed['long_term_context'], context, evidenceStats),
+      userWishes:
+          _explicitWishes(parsed['user_wishes'], context, evidenceStats),
       hypotheses:
           _claimList(parsed['hypotheses'], allowedSourceIds, evidenceStats),
       suggestions: suggestions.isNotEmpty
@@ -368,6 +450,43 @@ $feedbackBlock
         evidenceStats,
       ),
     );
+  }
+
+  List<InsightClaim> _explicitWishes(
+      Object? value, AiContextPackage context, _EvidenceFilterStats stats) {
+    final entry = context.currentEntry!;
+    final sources = {
+      entry.id: entry.content,
+      for (final segment in context.currentSegments) segment.id: segment.text,
+    };
+    final ids = {
+      ...sources.keys,
+      for (final id in sources.keys) formatAiSourceId('current_entry', id),
+    };
+    return _claimList(value, ids, stats)
+        .where((wish) =>
+            wish.text.runes.length <= 160 &&
+            wish.evidence.any((evidence) =>
+                evidence.type == 'current_entry' &&
+                sources[evidence.id]?.contains(wish.text) == true))
+        .take(4)
+        .toList(growable: false);
+  }
+
+  List<InsightClaim> _continuityClaims(
+      Object? value, AiContextPackage context, _EvidenceFilterStats stats) {
+    final currentIds = {
+      context.currentEntry!.id,
+      ...context.currentSegments.map((segment) => segment.id),
+    };
+    return _claimList(value, _allowedSourceIds(context), stats)
+        .where((claim) =>
+            claim.text.runes.length <= 160 &&
+            claim.evidence.any((source) =>
+                source.type == 'current_entry' &&
+                currentIds.contains(source.id)))
+        .take(4)
+        .toList(growable: false);
   }
 
   List<InsightClaim> _claimList(
@@ -485,6 +604,12 @@ $feedbackBlock
     final trimmed = sourceId.trim();
     if (trimmed.isEmpty) return null;
     final withoutPrefix = _stripKnownSourcePrefix(trimmed);
+    for (final match in context.searchMatches) {
+      if (trimmed == formatAiSourceId(match.sourceType, match.sourceId) ||
+          withoutPrefix == match.sourceId) {
+        return match.entryId;
+      }
+    }
     for (final result in context.relatedMemories) {
       final memory = result.memory;
       if (trimmed == memory.id ||
@@ -572,6 +697,12 @@ $feedbackBlock
         summary.entryId,
         formatAiSourceId('entry_summary', summary.entryId),
       ],
+      for (final match in context.searchMatches) ...[
+        match.sourceId,
+        match.entryId,
+        formatAiSourceId(match.sourceType, match.sourceId),
+        formatAiSourceId('entry', match.entryId),
+      ],
       for (final match in context.calendarMatches) ...[
         match.entry.id,
         formatAiSourceId('calendar', match.entry.id),
@@ -637,7 +768,15 @@ $feedbackBlock
   }
 
   MemoryEntry? _memoryFromInsight(DiaryInsight insight) {
-    final summary = insight.memorySummary.trim();
+    final baseSummary = insight.memorySummary.trim();
+    final lastingDetails = insight.longTermContext
+        .map((item) => item.text)
+        .where((text) => !baseSummary.contains(text))
+        .toSet();
+    final summary = [
+      if (baseSummary.isNotEmpty) baseSummary,
+      if (lastingDetails.isNotEmpty) '长期线索：${lastingDetails.join('；')}',
+    ].join('\n');
     if (summary.isEmpty) return null;
     return MemoryEntry(
       id: insight.entryId,

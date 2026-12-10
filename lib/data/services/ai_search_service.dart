@@ -1,6 +1,7 @@
 import '../models/ai_context_package.dart';
 import '../models/ai_embedding.dart';
 import '../models/ai_profile.dart';
+import '../models/diary_entry.dart';
 import '../models/diary_insight.dart';
 import '../models/memory_entry.dart';
 import '../models/stone_task.dart';
@@ -54,6 +55,79 @@ class AiSearchService {
 
   Future<List<AiSearchMatch>> search(String query, {int limit = 12}) async {
     return (await searchWithDiagnostics(query, limit: limit)).matches;
+  }
+
+  /// Reuses the current diary's index for historical evidence. The caller
+  /// supplies eligible IDs in newest-first order for the bounded fallback.
+  Future<List<AiSearchMatch>> searchDiaryEvidence({
+    required DiaryEntry entry,
+    required Set<String> eligibleEntryIds,
+    int limit = 4,
+  }) async {
+    if (eligibleEntryIds.isEmpty || limit <= 0) return const [];
+    final queryTokens =
+        _tokens(String.fromCharCodes(entry.content.runes.take(3600)));
+    if (queryTokens.isEmpty) return const [];
+    final indexed = await _embeddingRepository.getBySource(
+      sourceType: AiEmbeddingSourceType.entry,
+      sourceId: entry.id,
+    );
+    final candidates = <AiSearchMatch>[
+      if (indexed != null)
+        ...await _vectorMatches(
+          entry.content,
+          queryTokens,
+          limit: limit,
+          diagnostics: _AiSearchDiagnosticsBuilder(),
+          indexedQuery: AiEmbeddingResult(
+            modelId: indexed.modelId,
+            modelVersion: indexed.modelVersion,
+            dimensions: indexed.dimensions,
+            vector: indexed.vector,
+            textHash: indexed.textHash,
+          ),
+          onlyDiaryIds: eligibleEntryIds,
+        ),
+    ];
+    final indexedIds = candidates.map((match) => match.entryId).toSet();
+    if (indexedIds.length < limit) {
+      final fallbackIds =
+          eligibleEntryIds.where((id) => !indexedIds.contains(id)).take(24);
+      final entries = await _diaryRepository.getEntriesByIds(fallbackIds);
+      final texts = entries.map((entry) => entry.bodyPreview).toList();
+      final tokens = texts.isEmpty
+          ? const <List<String>>[]
+          : await tokenizeInBackground(texts);
+      for (final (index, earlier) in entries.indexed) {
+        final text = texts[index];
+        final match = _matchSource(
+          queryTokens: queryTokens,
+          precomputedTokens: tokens[index].toSet(),
+          source: _SearchSource(
+            sourceType: 'entry',
+            sourceId: earlier.id,
+            entryId: earlier.id,
+            title: earlier.title ?? earlier.excerpt,
+            summary: _historicalExcerpt(text, queryTokens),
+            importance: 0,
+            date: earlier.date,
+            text: text,
+          ),
+        );
+        if (match != null &&
+            (match.matchedTokens.length > 1 ||
+                match.matchedTokens.any((token) => token.length >= 4))) {
+          candidates.add(match);
+        }
+      }
+    }
+    candidates.sort((a, b) => b.score.compareTo(a.score));
+    final seen = <String>{};
+    return candidates
+        .where((match) => seen.add(match.entryId))
+        .take(limit)
+        .toList()
+      ..sort((a, b) => a.date!.compareTo(b.date!));
   }
 
   Future<AiSearchResponse> searchWithDiagnostics(
@@ -111,28 +185,39 @@ class AiSearchService {
     Set<String> queryTokens, {
     required int limit,
     required _AiSearchDiagnosticsBuilder diagnostics,
+    AiEmbeddingResult? indexedQuery,
+    Set<String>? onlyDiaryIds,
   }) async {
-    final AiEmbeddingResult queryEmbedding;
-    queryEmbedding = await _embeddingService.embedForAi(query);
-    final profileSources = await _profileSearchSources();
-    final stoneSources = await _stoneSearchSources();
-    await _ensureProfileEmbeddings(profileSources);
-    await _ensureStoneEmbeddings(stoneSources);
+    final queryEmbedding =
+        indexedQuery ?? await _embeddingService.embedForAi(query);
+    final profileSources = onlyDiaryIds == null
+        ? await _profileSearchSources()
+        : const _ProfileSearchSources();
+    final stoneSources = onlyDiaryIds == null
+        ? await _stoneSearchSources()
+        : const <String, StoneTask>{};
+    if (onlyDiaryIds == null) {
+      await _ensureProfileEmbeddings(profileSources);
+      await _ensureStoneEmbeddings(stoneSources);
+    }
     final memories = {
-      for (final memory in await _memoryRepository.listMemories())
-        memory.id: memory,
+      if (onlyDiaryIds == null)
+        for (final memory in await _memoryRepository.listMemories())
+          memory.id: memory,
     };
     final candidates = <AiSearchMatch>[];
     final candidateBudget = _vectorCandidateBudget(limit);
     final stream = _embeddingRepository.scanByTypes(
-      const [
+      [
         AiEmbeddingSourceType.summary,
         AiEmbeddingSourceType.segment,
         AiEmbeddingSourceType.entry,
-        AiEmbeddingSourceType.memory,
-        AiEmbeddingSourceType.profile,
-        AiEmbeddingSourceType.relationship,
-        AiEmbeddingSourceType.stone,
+        if (onlyDiaryIds == null) ...[
+          AiEmbeddingSourceType.memory,
+          AiEmbeddingSourceType.profile,
+          AiEmbeddingSourceType.relationship,
+          AiEmbeddingSourceType.stone,
+        ],
       ],
     );
     await for (final page in stream) {
@@ -142,7 +227,9 @@ class AiSearchService {
           .where((embedding) =>
               embedding.modelId == queryEmbedding.modelId &&
               embedding.modelVersion == queryEmbedding.modelVersion &&
-              embedding.dimensions == queryEmbedding.dimensions)
+              embedding.dimensions == queryEmbedding.dimensions &&
+              (onlyDiaryIds == null ||
+                  onlyDiaryIds.contains(embedding.entryId)))
           .toList();
       if (eligible.isEmpty) continue;
       final similarities = await scoreVectorsInBackground(queryEmbedding.vector,
@@ -158,6 +245,7 @@ class AiSearchService {
           memories: memories,
           profileSources: profileSources,
           stoneSources: stoneSources,
+          requireCurrentDiarySource: onlyDiaryIds != null,
         );
         if (source == null) continue;
         final tokenized =
@@ -181,12 +269,18 @@ class AiSearchService {
             importanceBonus +
             recencyBonus +
             lifecycleScore;
-        candidates.add(AiSearchMatch(
+        final match = AiSearchMatch(
           sourceType: source.sourceType,
           sourceId: source.sourceId,
           entryId: source.entryId,
           title: source.title,
-          summary: source.summary,
+          summary: onlyDiaryIds == null
+              ? source.summary
+              : _historicalExcerpt(
+                  source.sourceType == 'segment' ? source.summary : source.text,
+                  queryTokens,
+                ),
+          date: source.date,
           score: score,
           reasons: [
             '向量相似度 ${similarity.toStringAsFixed(2)}',
@@ -206,7 +300,18 @@ class AiSearchService {
             recency: recencyBonus,
             lifecycle: _memoryLifecycleSignals(source),
           ),
-        ));
+        );
+        if (onlyDiaryIds == null) {
+          candidates.add(match);
+        } else {
+          final existing =
+              candidates.indexWhere((item) => item.entryId == match.entryId);
+          if (existing < 0) {
+            candidates.add(match);
+          } else if (match.score > candidates[existing].score) {
+            candidates[existing] = match;
+          }
+        }
       }
       diagnostics.vectorCandidatesTrimmed +=
           _trimVectorCandidates(candidates, candidateBudget);
@@ -214,6 +319,24 @@ class AiSearchService {
     diagnostics.vectorCandidatesTrimmed +=
         _trimVectorCandidates(candidates, candidateBudget);
     return candidates;
+  }
+
+  String _historicalExcerpt(String text, Set<String> queryTokens) {
+    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    const width = 320;
+    if (normalized.length <= width) return normalized;
+    final words = queryTokens.toList()
+      ..sort((a, b) => b.length.compareTo(a.length));
+    var center = 0;
+    for (final word in words) {
+      final offset = normalized.indexOf(word);
+      if (offset < 0) continue;
+      center = offset;
+      break;
+    }
+    final start = (center - 64).clamp(0, normalized.length - width);
+    final end = start + width;
+    return '${start == 0 ? '' : '…'}${normalized.substring(start, end)}${end == normalized.length ? '' : '…'}';
   }
 
   Future<List<AiSearchMatch>> _keywordMatches(
@@ -556,6 +679,7 @@ class AiSearchService {
     Map<String, MemoryEntry> memories = const {},
     _ProfileSearchSources profileSources = const _ProfileSearchSources(),
     Map<String, StoneTask> stoneSources = const {},
+    bool requireCurrentDiarySource = false,
   }) async {
     if (embedding.sourceType == AiEmbeddingSourceType.memory) {
       return _sourceForMemory(memories[embedding.sourceId]);
@@ -578,7 +702,10 @@ class AiSearchService {
     switch (embedding.sourceType) {
       case AiEmbeddingSourceType.summary:
         final summary = await _summaryRepository.getSummary(embedding.entryId);
-        if (summary == null) return null;
+        if (summary == null ||
+            (requireCurrentDiarySource &&
+                !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)))
+          return null;
         return _SearchSource(
           sourceType: 'entry_summary',
           sourceId: embedding.sourceId,
@@ -605,7 +732,9 @@ class AiSearchService {
         );
         final segment =
             segments.where((item) => item.id == embedding.sourceId).firstOrNull;
-        if (segment == null) return null;
+        if (segment == null ||
+            (requireCurrentDiarySource &&
+                segment.createdAt.isBefore(entry.updatedAt))) return null;
         return _SearchSource(
           sourceType: 'segment',
           sourceId: segment.id,
@@ -793,6 +922,7 @@ class AiSearchService {
       entryId: source.entryId,
       title: source.title,
       summary: source.summary,
+      date: source.date,
       score: score,
       reasons: [
         '关键词重合：${matchedTokens.take(6).join('、')}',
@@ -820,6 +950,7 @@ class AiSearchService {
       entryId: first.entryId,
       title: first.title,
       summary: first.summary,
+      date: first.date,
       score: first.score,
       reasons: {...first.reasons, ...second.reasons}.toList(),
       matchedTokens: {...first.matchedTokens, ...second.matchedTokens}.toList(),

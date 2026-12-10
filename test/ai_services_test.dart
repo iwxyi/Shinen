@@ -51,6 +51,7 @@ import 'package:trace_stone/data/services/ai_artifact_rebuild_service.dart';
 import 'package:trace_stone/data/services/ai_client_service.dart';
 import 'package:trace_stone/data/services/ai_data_inventory_service.dart';
 import 'package:trace_stone/data/services/ai_feedback_service.dart';
+import 'package:trace_stone/data/services/ai_diary_timeline_service.dart';
 import 'package:trace_stone/data/services/ai_profile_decision_service.dart';
 import 'package:trace_stone/data/services/ai_retrieval_evaluation_service.dart';
 import 'package:trace_stone/data/services/ai_search_service.dart';
@@ -62,6 +63,7 @@ import 'package:trace_stone/data/services/dev_seed_data_service.dart';
 import 'package:trace_stone/data/services/ai_user_profile_service.dart';
 import 'package:trace_stone/data/services/diary_analysis_service.dart';
 import 'package:trace_stone/data/services/embedding_service.dart';
+import 'package:trace_stone/data/services/local_data_cleanup.dart';
 import 'package:trace_stone/data/services/entry_summary_service.dart';
 import 'package:trace_stone/data/services/period_summary_service.dart';
 import 'package:trace_stone/data/services/profile_projection_service.dart';
@@ -2652,6 +2654,210 @@ void main() {
   });
 
   group('AiAnalysisQueueRepository', () {
+    test('a rebuilt queue displays and claims the oldest pending diary first',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const queue = AiAnalysisQueueRepository();
+      const runner = AiAnalysisQueueRunner();
+      final newest = _entry(id: 'newest', date: DateTime(2026, 7, 21));
+      final oldest = _entry(id: 'oldest', date: DateTime(2026, 7, 1));
+      await const DiaryRepository().saveImportedEntries([newest, oldest]);
+      await runner.rebuildQueue();
+
+      expect((await queue.snapshotForDisplay()).jobs.first.id, oldest.id);
+      expect(
+          (await queue.snapshot(liveDisplay: true)).jobs.first.id, oldest.id);
+
+      await queue.setPaused(false);
+      expect((await queue.nextRunnableJob())?.id, oldest.id);
+      expect((await queue.snapshotForDisplay()).currentJob?.id, oldest.id);
+    });
+
+    test('an index-only queue displays and claims the oldest diary first',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const queue = AiAnalysisQueueRepository();
+      final newest = _entry(id: 'index-newest', date: DateTime(2026, 7, 21));
+      final oldest = _entry(id: 'index-oldest', date: DateTime(2026, 7, 1));
+      await const DiaryRepository().saveImportedEntries([newest, oldest]);
+      await queue.enqueueEmbeddingRebuildEntry(newest);
+      final oldestJob = await queue.enqueueEmbeddingRebuildEntry(oldest);
+
+      expect((await queue.snapshotForDisplay()).currentJob?.id, oldestJob.id);
+      expect((await queue.nextRunnableJob())?.id, oldestJob.id);
+    });
+
+    test('backups requeue missing daily work even when a vector survives',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const queue = AiAnalysisQueueRepository();
+      await queue.setPaused(true);
+      final partial = _entry(id: 'restored-partial');
+      final fresh = _entry(id: 'restored-new');
+      final local = _entry(id: 'unchanged-local');
+      await const DiaryRepository()
+          .saveImportedEntries([partial, fresh, local]);
+      await queue.enqueueEntry(local, batchId: 'local-batch');
+      await queue.enqueueEmbeddingRebuildEntry(partial);
+      await _saveTestEmbedding(
+        repository: const AiEmbeddingRepository(),
+        service: const EmbeddingService(),
+        entryId: partial.id,
+        sourceType: AiEmbeddingSourceType.entry,
+        sourceId: partial.id,
+        text: partial.content,
+        generatedAt: partial.updatedAt,
+      );
+
+      await const AiAnalysisQueueRunner()
+          .reconcileRestoredEntries([partial, fresh]);
+
+      final partialJob = await queue.getJob(partial.id);
+      expect(partialJob?.type, AiAnalysisJobType.diary);
+      expect(partialJob?.batchId, startsWith('restore:'));
+      expect((await queue.getJob(fresh.id))?.batchId, partialJob?.batchId);
+      expect(await queue.getJob('embedding:${partial.id}'), isNull);
+      expect((await queue.getJob(local.id))?.batchId, 'local-batch');
+      expect(await queue.isPaused(), isTrue);
+    });
+
+    test('rebuild replaces old progress with work for current diaries',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      const queue = AiAnalysisQueueRepository();
+      const summaries = EntrySummaryRepository();
+      final entry = _entry(id: 'needs-daily');
+      final indexed = _entry(id: 'needs-vectors');
+      final removed = _entry(id: 'orphan', date: DateTime(2025, 1));
+      await diaries.saveImportedEntries([entry, indexed]);
+      await queue.enqueueEntry(removed);
+      await queue.enqueueMonthSummary(removed.date);
+      final old = await queue.enqueueEntry(entry);
+      await queue.saveJob(
+          old.copyWith(state: AiAnalysisJobState.failed, retryCount: 4));
+      await summaries.saveSummary(
+          _summaryForTest(entry: indexed, brief: '已有摘要', importance: 0.5));
+      await summaries.saveSegments(
+          indexed.id, const EntrySummaryService().buildSegments(indexed));
+      await const InsightRepository()
+          .saveInsight(_insight(entryId: indexed.id, date: indexed.date));
+
+      final count = await const AiAnalysisQueueRunner().rebuildQueue();
+      final jobs = await queue.listJobs();
+
+      expect(count, 4);
+      expect(
+          jobs.map((job) => job.id),
+          unorderedEquals([
+            entry.id,
+            'embedding:${indexed.id}',
+            PeriodSummaryRepository.monthId(entry.date),
+            PeriodSummaryRepository.yearId(entry.date.year),
+          ]));
+      expect(jobs.map((job) => job.batchId).toSet(), hasLength(1));
+      expect(jobs.every((job) => job.canRun && job.retryCount == 0), isTrue);
+      expect(await queue.isPaused(), isTrue);
+      expect(await summaries.getSummary(indexed.id), isNotNull);
+      expect(await const InsightRepository().getInsight(indexed.id), isNotNull);
+    });
+
+    test(
+        'clearing daily analysis and vectors queues every eligible diary in one paused batch',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      const queue = AiAnalysisQueueRepository();
+      final now = DateTime(2025, 7, 1);
+      final entries = [
+        for (var i = 0; i < 361; i++)
+          _entry(
+              id: 'reset-full-$i',
+              date: now.add(Duration(days: i ~/ 13)),
+              content: '日记正文 $i'),
+      ];
+      final blank = _entry(id: 'reset-blank', date: now, content: '   ');
+      await diaries.saveImportedEntries([...entries, blank]);
+      await queue.enqueueEntries(entries.take(193), batchId: 'old-partial');
+      final first = (await queue.getJob(entries.first.id))!;
+      await queue.saveJob(first.copyWith(
+          state: AiAnalysisJobState.completed,
+          currentStage: AiAnalysisStage.completed));
+      await const InsightRepository()
+          .saveInsight(_insight(entryId: first.id, date: now));
+      const embeddingRepository = AiEmbeddingRepository();
+      await _saveTestEmbedding(
+          repository: embeddingRepository,
+          service: const EmbeddingService(),
+          entryId: first.id,
+          sourceType: AiEmbeddingSourceType.entry,
+          sourceId: first.id,
+          text: entries.first.content,
+          generatedAt: now);
+
+      final queued =
+          await clearLocalData({LocalDataKind.daily, LocalDataKind.embeddings});
+      final jobs = await queue.listJobs();
+      expect(queued, 361);
+      expect(jobs.map((job) => job.entryId).toSet(),
+          entries.map((entry) => entry.id).toSet());
+      expect(jobs.map((job) => job.batchId).toSet().single,
+          startsWith(AiAnalysisJob.dailyRebuildBatchPrefix));
+      expect(
+          jobs.every((job) =>
+              job.state == AiAnalysisJobState.pending && job.retryCount == 0),
+          isTrue);
+      expect((await queue.getJob(first.id))!.idempotencyGeneration,
+          greaterThan(first.idempotencyGeneration));
+      expect(await queue.isPaused(), isTrue);
+      expect(await const InsightRepository().getInsight(first.id), isNull);
+      expect(await embeddingRepository.listByType(AiEmbeddingSourceType.entry),
+          isEmpty);
+      expect(await diaries.listEntryDates(), hasLength(362));
+    });
+
+    test('continue fills a legacy partial period queue before releasing pause',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      const queue = AiAnalysisQueueRepository();
+      final month = DateTime(2025, 7);
+      final entries = List.generate(
+          361,
+          (i) => _entry(
+              id: 'legacy-reset-$i',
+              date: month.add(Duration(days: i ~/ 13)),
+              content: '旧版日记 $i'));
+      await diaries.saveImportedEntries(entries);
+      await queue.enqueueEntries(entries.take(193), batchId: 'legacy');
+      final period = PeriodSummaryRepository.yearId(month.year);
+      await queue.saveJob(AiAnalysisJob(
+          id: period,
+          entryId: period,
+          targetId: period,
+          type: AiAnalysisJobType.yearSummary,
+          pipelineVersion: 1,
+          state: AiAnalysisJobState.pending,
+          currentStage: AiAnalysisStage.queued,
+          createdAt: month,
+          updatedAt: month));
+      await queue.setPaused(true);
+
+      await const AiAnalysisQueueRunner().prepareToContinue();
+
+      final snapshot = await queue.snapshot();
+      final diaryJobs =
+          snapshot.jobs.where((job) => job.type == AiAnalysisJobType.diary);
+      expect(diaryJobs, hasLength(361));
+      expect(diaryJobs.where((job) => job.batchId == 'legacy'), hasLength(193));
+      expect(
+          snapshot.jobs
+              .where((job) => job.type == AiAnalysisJobType.monthSummary),
+          hasLength(1));
+      expect(snapshot.runningJobs, isEmpty);
+      expect(snapshot.isPaused, isFalse);
+    });
+
     test('display snapshots never fail a running task based on its age',
         () async {
       SharedPreferences.setMockInitialValues({});
@@ -3226,10 +3432,11 @@ void main() {
       expect(prefs.getStringList('ai.analysis.jobs.index'), isEmpty);
     });
 
-    test('fails stale running jobs with a timeout stage log', () async {
+    test('schedules stale running jobs for recovery with a stage log',
+        () async {
       SharedPreferences.setMockInitialValues(_localAiConfig);
       const repository = AiAnalysisQueueRepository();
-      final old = DateTime.now().subtract(const Duration(minutes: 11));
+      final old = DateTime.now().subtract(const Duration(minutes: 21));
       final job = AiAnalysisJob(
         id: 'stale-running',
         entryId: 'stale-running',
@@ -3254,20 +3461,22 @@ void main() {
       final repaired = await repository.getJob(job.id);
 
       expect(runnable, isNull);
-      expect(repaired?.state, AiAnalysisJobState.failed);
+      expect(repaired?.state, AiAnalysisJobState.incomplete);
       expect(repaired?.currentStage, AiAnalysisStage.embedding);
       expect(repaired?.retryCount, 1);
-      expect(repaired?.lastError, '队列任务超时，需手动重试');
-      expect(repaired?.stageLogs.last.message, '队列任务超时');
-      expect(repaired?.stageLogs.last.stage, AiAnalysisStage.embedding);
-      expect(repaired?.stageLogs.last.error, contains('超过 100 秒未更新'));
+      expect(repaired!.nextRetryAt,
+          repaired.updatedAt.add(const Duration(seconds: 5)));
+      expect(repaired.stageLogs.last.message, '检测到上次任务中断，自动恢复');
+      expect(repaired.stageLogs.last.stage, AiAnalysisStage.embedding);
+      expect(repaired.stageLogs.last.error, contains('超过 20 分钟未更新'));
     });
 
-    test('runner preserves failed status for stale queue jobs', () async {
+    test('runner updates diary status when restoring stale queue jobs',
+        () async {
       SharedPreferences.setMockInitialValues(_localAiConfig);
       const queueRepository = AiAnalysisQueueRepository();
       const insightRepository = InsightRepository();
-      final old = DateTime.now().subtract(const Duration(minutes: 11));
+      final old = DateTime.now().subtract(const Duration(minutes: 21));
       final job = AiAnalysisJob(
         id: 'interrupted-status',
         entryId: 'interrupted-status',
@@ -3290,9 +3499,9 @@ void main() {
       final repairedJob = await queueRepository.getJob(job.id);
       final status = await insightRepository.getStatus(job.entryId);
 
-      expect(repairedJob?.state, AiAnalysisJobState.failed);
-      expect(status?.state, DiaryAnalysisState.failed);
-      expect(status?.message, '队列任务超时，需手动重试');
+      expect(repairedJob?.state, AiAnalysisJobState.incomplete);
+      expect(status?.state, DiaryAnalysisState.incomplete);
+      expect(status?.message, '上次任务中断，已安排自动恢复');
     });
 
     test('runner discards queued jobs for missing diary entries', () async {
@@ -3370,6 +3579,47 @@ void main() {
       expect(job?.stageLogs.map((log) => log.message), contains('补齐当期多级向量'));
       expect(summary?.generator, 'ai-month-summary-v1');
       expect(status?.state, PeriodSummaryState.completed);
+    });
+
+    test(
+        'runner rebuilds a month if a source diary is trashed while generating',
+        () async {
+      SharedPreferences.setMockInitialValues(_localAiConfig);
+      const diaries = DiaryRepository();
+      const queue = AiAnalysisQueueRepository();
+      const periods = PeriodSummaryRepository();
+      final requested = Completer<void>();
+      final release = Completer<void>();
+      final client = _PeriodSummaryAiClientService(beforeReply: () async {
+        if (!requested.isCompleted) {
+          requested.complete();
+          await release.future;
+        }
+      });
+      final kept = _entry(id: 'period-kept');
+      final removed = _entry(id: 'period-removed', date: DateTime(2026, 7, 4));
+      for (final entry in [kept, removed]) {
+        await diaries.saveEntry(entry);
+        await const EntrySummaryRepository().saveSummary(
+            _summaryForTest(entry: entry, brief: entry.id, importance: 0.5));
+      }
+      final month = await queue.enqueueMonthSummary(kept.date);
+      final processing = AiAnalysisQueueRunner(
+        periodSummaryService: PeriodSummaryService(client: client),
+      ).processUntilIdle(maxJobs: 1);
+      try {
+        await requested.future.timeout(const Duration(seconds: 5));
+        await diaries.moveToTrash(removed.id);
+        expect(await periods.getSummary(month.id), isNull);
+      } finally {
+        release.complete();
+        await processing;
+      }
+      expect(client.requestCount, 2);
+      expect((await periods.getSummary(month.id))?.coveredEntryIds, [kept.id]);
+      expect(
+          (await queue.getJob(month.id))?.state, AiAnalysisJobState.completed);
+      expect(await queue.isPaused(), isFalse);
     });
 
     test('runner completes missing month summaries before year summary',
@@ -3559,7 +3809,7 @@ void main() {
     });
 
     test(
-        'period dependency repair does not reset completed diary jobs with missing artifacts',
+        'period dependency repair resets completed diary jobs with missing artifacts',
         () async {
       SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
@@ -3594,9 +3844,9 @@ void main() {
       final repaired = await queueRepository.enqueueMissingPeriodDependencies();
       final after = await queueRepository.getJob(entry.id);
 
-      expect(repaired, 0);
-      expect(after?.state, AiAnalysisJobState.completed);
-      expect(after?.currentStage, AiAnalysisStage.completed);
+      expect(repaired, 1);
+      expect(after?.state, AiAnalysisJobState.pending);
+      expect(after?.currentStage, AiAnalysisStage.queued);
     });
 
     test('period dependency reason exposes failed diary error', () async {
@@ -4415,7 +4665,146 @@ void main() {
       expect(await queueRepository.isPaused(), isTrue);
     });
 
-    test('runner fails retryable AI errors after preserving local artifacts',
+    test('parallel queue waits for scoped diary and month dependencies',
+        () async {
+      SharedPreferences.setMockInitialValues(_localAiConfig);
+      const queue = AiAnalysisQueueRepository();
+      const diaries = DiaryRepository();
+      const summaries = EntrySummaryRepository();
+      const periods = PeriodSummaryRepository();
+      await queue.setConcurrencyLimit(6);
+      final entries = [
+        _entry(
+            id: 'concurrent-july-1', date: DateTime(2026, 7, 1), content: '散步'),
+        _entry(
+            id: 'concurrent-july-2', date: DateTime(2026, 7, 2), content: '阅读'),
+        _entry(
+            id: 'concurrent-august',
+            date: DateTime(2026, 8, 1),
+            content: '看电影'),
+      ];
+      for (final entry in entries.reversed) {
+        await diaries.saveEntry(entry);
+        await queue.enqueueEntry(entry);
+        await summaries.saveSummary(_summaryForTest(
+            entry: entry, brief: entry.content, importance: 0.6));
+      }
+      final july = await queue.enqueueMonthSummary(DateTime(2026, 7));
+      final august = await queue.enqueueMonthSummary(DateTime(2026, 8));
+      final year = await queue.enqueueYearSummary(2026);
+      final analysis = _ConcurrentDiaryAnalysisService(1);
+      final drain = AiAnalysisQueueRunner(
+        analysisService: analysis,
+        periodSummaryService:
+            PeriodSummaryService(client: _PeriodSummaryAiClientService()),
+      ).processUntilIdle();
+      try {
+        await analysis.allStarted.future.timeout(const Duration(seconds: 5));
+        var snapshot = await queue.snapshot();
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (
+            snapshot.jobs.where((job) => job.isWaitingForDiaryContext).length <
+                    2 &&
+                DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          snapshot = await queue.snapshot();
+        }
+        expect(snapshot.runningJobs.map((job) => job.id).toSet(),
+            {entries.first.id});
+        expect(
+            snapshot.jobs.where((job) => job.isWaitingForDiaryContext).length,
+            2);
+        expect(analysis.started, 1);
+        expect(snapshot.dependencyReasons[july.id], contains('等待 2 篇日记'));
+        expect(snapshot.dependencyReasons[august.id], contains('等待 1 篇日记'));
+        expect(snapshot.dependencyReasons[year.id], contains('等待 2 个月度总结'));
+      } finally {
+        analysis.release.complete();
+        await drain;
+      }
+      expect(analysis.entryIds, entries.map((entry) => entry.id));
+      for (final job in [july, august, year]) {
+        expect(
+            (await queue.getJob(job.id))?.state, AiAnalysisJobState.completed);
+        expect(await periods.getSummary(job.id), isNotNull);
+      }
+    });
+
+    test(
+        'raising the limit prepares more diaries without skipping context order',
+        () async {
+      SharedPreferences.setMockInitialValues(_localAiConfig);
+      const queue = AiAnalysisQueueRepository();
+      await queue.setConcurrencyLimit(2);
+      for (var i = 0; i < 3; i++) {
+        final entry = _entry(
+          id: 'concurrency-limit-$i',
+          date: DateTime(2026, 9, i + 1),
+          content: '并发整理测试',
+        );
+        await const DiaryRepository().saveEntry(entry);
+        await queue.enqueueEntry(entry);
+      }
+      final analysis = _ConcurrentDiaryAnalysisService(1);
+      final drain =
+          AiAnalysisQueueRunner(analysisService: analysis).processUntilIdle();
+      try {
+        await analysis.allStarted.future.timeout(const Duration(seconds: 5));
+        await queue.setConcurrencyLimit(3);
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while ((await queue.listJobs())
+                    .where((job) => job.isWaitingForDiaryContext)
+                    .length <
+                2 &&
+            DateTime.now().isBefore(deadline)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(
+            (await queue.listJobs())
+                .where((job) => job.isWaitingForDiaryContext),
+            hasLength(2));
+        expect(analysis.started, 1);
+      } finally {
+        analysis.release.complete();
+        await drain;
+      }
+      expect(analysis.started, 3);
+    });
+
+    test('single-step processing wakes up and retries a deferred diary',
+        () async {
+      SharedPreferences.setMockInitialValues(_localAiConfig);
+      const diaryRepository = DiaryRepository();
+      const queueRepository = AiAnalysisQueueRepository();
+      final entry = _entry(
+        id: 'scheduled-ai-retry',
+        date: DateTime(2026, 7, 3),
+        content: '稍后重试一次。',
+      );
+      await diaryRepository.saveEntry(entry);
+      await queueRepository.enqueueEntry(entry);
+      final analysis = _FailOnceDiaryAnalysisService();
+      final runner = AiAnalysisQueueRunner(analysisService: analysis);
+      addTearDown(() async {
+        await queueRepository.setPaused(true);
+        await runner.processNext();
+      });
+
+      await runner.processNext();
+      final deferred = await queueRepository.getJob(entry.id);
+      expect(deferred?.state, AiAnalysisJobState.incomplete);
+      expect(deferred?.nextRetryAt, isNotNull);
+      expect(deferred?.retryCount, 1);
+
+      await analysis.retried.future.timeout(const Duration(seconds: 5));
+      await AiAnalysisQueueRunner.waitUntilIdle();
+      final completed = await queueRepository.getJob(entry.id);
+      expect(completed?.state, AiAnalysisJobState.completed);
+      expect(completed?.nextRetryAt, isNull);
+      expect(analysis.generations, [0, 0]);
+    });
+
+    test('runner exhausts five automatic retries and preserves local artifacts',
         () async {
       SharedPreferences.setMockInitialValues(_localAiConfig);
       const diaryRepository = DiaryRepository();
@@ -4432,19 +4821,15 @@ void main() {
         analysisService: const _RetryableAiErrorAnalysisService(),
       );
 
-      for (var attempt = 0; attempt < 3; attempt++) {
-        if (attempt > 0) {
-          await queueRepository.retryFailedJobs();
-          await queueRepository.setPaused(false);
-        }
-        await expectLater(runner.processNext(), throwsA(isA<StateError>()));
-      }
+      await runner.processUntilIdle();
 
       final job = await queueRepository.getJob(entry.id);
       final status = await insightRepository.getStatus(entry.id);
 
       expect(job?.state, AiAnalysisJobState.failed);
-      expect(job?.retryCount, 1);
+      expect(job?.retryCount, AiAnalysisJob.maxAutomaticRetries);
+      expect(job?.nextRetryAt, isNull);
+      expect(await queueRepository.isPaused(), isFalse);
       expect(job?.currentStage, AiAnalysisStage.generatingInsight);
       expect(job?.lastError, contains('AI 请求失败'));
       expect(job?.summaryId, entry.id);
@@ -5706,6 +6091,328 @@ void main() {
   });
 
   group('Companion agent', () {
+    test('brings only explicitly attached diary references into a draft turn',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final one = _entry(id: 'pin-one', content: '去年我经常接临时晚班。');
+      final two = _entry(id: 'pin-two', content: '这次我问了值班怎么安排。');
+      for (final diary in [one, two]) {
+        await const DiaryRepository().saveEntry(diary);
+      }
+      final client = _AgentClient([
+        {
+          'action': 'answer',
+          'answer': '这次你先问了安排。',
+          'citations': ['P1', 'P2', 'P3']
+        },
+      ]);
+      final answer =
+          await CompanionAnswerService(client: client).answerInConversation(
+        '我想把这两篇放在一起读。',
+        startingDiaryIds: [one.id, two.id, one.id],
+      );
+      final prompt = jsonDecode(client.prompts.single) as Map<String, dynamic>;
+      final items =
+          (prompt['results'] as List).single['attached_diaries'] as List;
+      expect(items.map((item) => item['excerpt']), [one.content, two.content]);
+      expect(answer.sources.map((source) => source.sourceId), [one.id, two.id]);
+    });
+
+    test('timeline counts a multi-year corpus while keeping evidence bounded',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const repo = DiaryRepository();
+      final start = DateTime(2017, 1, 1);
+      final entries = List.generate(
+          2400,
+          (i) => _entry(
+                id: 'timeline-volume-$i',
+                date: DateTime(start.year, start.month, start.day + i),
+                content: i % 4 == 0 ? '今天下班后又回了几封邮件。' : '日常记录。',
+              ));
+      await repo.saveImportedEntries(entries);
+      final result = await const AiDiaryTimelineService().query(terms: ['下班']);
+      expect(result.granularity, 'quarter');
+      expect(
+          result.periods.fold<int>(0, (sum, period) => sum + period.diaryCount),
+          2400);
+      expect(
+          result.periods
+              .fold<int>(0, (sum, period) => sum + period.matchingCount),
+          600);
+      expect(result.firstMatch, DiaryEntry.dateKey(entries.first.date));
+      expect(result.lastMatch, DiaryEntry.dateKey(entries[2396].date));
+      expect(result.evidence.length, lessThanOrEqualTo(10));
+      expect(result.evidence.first.entryId, entries.first.id);
+      expect(result.evidence.last.entryId, entries[2396].id);
+    });
+
+    test(
+        'joins period evidence, corrections and checked citations in a new conversation',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const repo = DiaryRepository();
+      const feedback = AiFeedbackRepository();
+      for (final (id, month, text) in [
+        ('work-baseline', 1, '我18:30下班，路上顺便买了菜。'),
+        ('work-transition', 3, '我20:30才下班，刚接到发布任务。'),
+        ('work-now', 5, '我21:00才下班，连续几周在赶发布。'),
+        ('work-plan', 5, '明天计划22:00下班。'),
+        ('work-gap', 4, '种的花开了。'),
+      ]) {
+        await repo.saveEntry(_entry(
+            id: id,
+            date: DateTime(2025, month, id == 'work-plan' ? 4 : 3),
+            content: text));
+      }
+      await feedback.saveFeedback(AiFeedback(
+        entryId: 'work-transition',
+        value: AiFeedbackValue.inaccurate,
+        createdAt: DateTime(2025, 5, 4),
+        note: '发布临时救火，三月那次只持续了一天。',
+      ));
+      await feedback.saveFeedback(AiFeedback(
+        entryId: 'work-transition',
+        value: AiFeedbackValue.helpful,
+        createdAt: DateTime(2025, 5, 5),
+      ));
+      final client = _AgentClient([
+        {
+          'action': 'timeline',
+          'terms': ['下班', '加班'],
+          'measure': 'work_end'
+        },
+        {
+          'action': 'answer',
+          'answer': '没有依据的回答。',
+          'citations': ['T99']
+        },
+        {'action': 'read', 'ref': 'T2'},
+        {
+          'action': 'answer',
+          'answer': '假引文。',
+          'citations': ['T2'],
+          'claims': [
+            {
+              'text': '假引文。',
+              'refs': ['T2'],
+              'quote': '计划辞职。',
+              'quote_ref': 'T2'
+            },
+          ],
+        },
+        {
+          'action': 'answer',
+          'answer': '三月有一次临时救火，五月记录了持续晚下班。',
+          'citations': ['T2', 'T3'],
+          'claims': [
+            {
+              'text': '三月有一次临时救火',
+              'refs': ['T2'],
+              'quote': '发布临时救火，三月那次只持续了一天。',
+              'quote_ref': 'T2'
+            },
+            {
+              'text': '五月记录了持续晚下班。',
+              'refs': ['T3']
+            },
+          ],
+        },
+      ]);
+      final answer = await CompanionAnswerService(client: client)
+          .answer('我是什么时候开始持续晚下班的？');
+      final prompt = jsonDecode(client.prompts[1]) as Map<String, dynamic>;
+      final timeline =
+          (prompt['results'] as List).first as Map<String, dynamic>;
+      expect(timeline['first_recorded_match'], '2025-01-03');
+      final periods = timeline['periods'] as List<dynamic>;
+      expect(periods.map((item) => item['period']),
+          ['2025-01', '2025-03', '2025-04', '2025-05']);
+      expect(periods[2]['matching_count'], 0);
+      expect(periods.last['clock_samples'], 1);
+      expect(periods.last['median_recorded_work_end'], '21:00');
+      expect(client.prompts[2], contains('当前仍有效'));
+      expect(client.prompts[3], contains('发布临时救火，三月那次只持续了一天。'));
+      expect(client.prompts[4], contains('逐字引用'));
+      expect(answer.sources.map((source) => source.sourceId),
+          ['work-transition', 'work-now']);
+    });
+
+    test(
+        'timeline follows confirmed aliases and invalidates edited source versions',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const repo = DiaryRepository();
+      const timeline = AiDiaryTimelineService();
+      await const AiProfilePreferenceRepository().setMergedRelationship(
+          sourcePersonName: '小林', targetPersonName: '林晓');
+      final first = _entry(
+          id: 'alias-first',
+          date: DateTime(2025, 1, 1),
+          content: '我和小林聊天时什么都愿意说。');
+      for (final record in [
+        first,
+        _entry(
+            id: 'alias-mid',
+            date: DateTime(2025, 4, 1),
+            content: '和林晓聊天时，我把打好的字删了。'),
+        _entry(
+            id: 'other-mid',
+            date: DateTime(2025, 4, 2),
+            content: '和林医生聊天是预约的事。'),
+      ]) {
+        await repo.saveEntry(record);
+      }
+      final original = await timeline.query(terms: ['聊天'], personNames: ['林晓']);
+      expect(original.evidence.map((item) => item.entryId),
+          ['alias-first', 'alias-mid']);
+      final oldSource = original.evidence.first;
+      await repo.saveEntry(DiaryEntry(
+          id: first.id,
+          date: first.date,
+          createdAt: first.createdAt,
+          updatedAt: first.updatedAt.add(const Duration(minutes: 1)),
+          content: '这天只记录了天气。',
+          location: '',
+          weather: '',
+          temperature: null));
+      expect(await timeline.isCurrent(oldSource), isFalse);
+      final updated = await timeline.query(terms: ['聊天'], personNames: ['林晓']);
+      expect(updated.firstMatch, '2025-04-01');
+      expect(updated.evidence.single.entryId, 'alias-mid');
+    });
+
+    test('discarding a superseded response preserves published diary data',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      final entry = _entry(id: 'superseded-publication', content: '晚饭后散步。');
+      await const DiaryRepository().saveEntry(entry);
+      final client = _AgentClient([
+        {
+          'reflection': '已经保存的洞察',
+          'memory_update': {'summary': '已经保存的记忆'}
+        },
+        {
+          'reflection': '迟到的洞察',
+          'memory_update': {'summary': '迟到的记忆'}
+        },
+      ]);
+      final service = DiaryAnalysisService(client: client);
+      await service.analyzeEntry(entry);
+      await service.analyzeEntry(entry, canPublish: () async => false);
+      final insight = await const InsightRepository().getInsight(entry.id);
+      final memories = await const MemoryRepository().listMemories();
+      expect(insight?.reflection, '已经保存的洞察');
+      expect(memories.single.summary, '已经保存的记忆');
+      expect((await const DiaryRepository().getEntryById(entry.id))?.content,
+          entry.content);
+    });
+
+    test('short and long term context carry over with original wishes',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const quote = '我想留一点晚上给自己。';
+      const shortTerm = '这周在替同事值晚班。';
+      const longTerm = '长期照顾外婆，周日通常会留给家人。';
+      final earlier = _entry(
+          id: 'continuity-earlier',
+          date: DateTime(2025, 1, 1),
+          content: '最近下班很晚。$shortTerm$longTerm$quote');
+      final later = _entry(
+          id: 'continuity-later',
+          date: DateTime(2025, 1, 2),
+          content: '我去了散步。');
+      const diaries = DiaryRepository();
+      await diaries.saveEntry(earlier);
+      await diaries.saveEntry(later);
+      final analysisClient = _AgentClient([
+        {
+          'reflection': '下班晚让你觉得生活被挤压。',
+          'emotion': '疲惫',
+          'short_term_context': [
+            {
+              'text': shortTerm,
+              'evidence': [
+                {'type': 'current_entry', 'id': earlier.id}
+              ]
+            },
+          ],
+          'long_term_context': [
+            {
+              'text': longTerm,
+              'evidence': [
+                {'type': 'current_entry', 'id': earlier.id}
+              ]
+            },
+            {
+              'text': '用户长期喜欢值晚班。',
+              'evidence': [
+                {'type': 'current_entry', 'id': 'missing-entry'}
+              ]
+            },
+          ],
+          'user_wishes': [
+            {
+              'text': quote,
+              'evidence': [
+                {'type': 'current_entry', 'id': earlier.id}
+              ]
+            },
+            {
+              'text': '我想马上辞职。',
+              'evidence': [
+                {'type': 'current_entry', 'id': earlier.id}
+              ]
+            },
+          ],
+        },
+      ]);
+      await DiaryAnalysisService(client: analysisClient).analyzeEntry(earlier);
+      final insight = await const InsightRepository().getInsight(earlier.id);
+      expect(insight?.userWishes.map((wish) => wish.text), [quote]);
+      expect(insight?.shortTermContext.single.text, shortTerm);
+      expect(insight?.longTermContext.single.text, longTerm);
+      final memories = await const MemoryRepository().listMemories();
+      expect(memories.single.summary, contains(longTerm));
+      expect(memories.single.summary, isNot(contains(shortTerm)));
+      final recalled = await const MemoryRepository().findRelated(
+        entry: _entry(id: 'continuity-query', content: longTerm),
+      );
+      expect(recalled.single.sourceEntryId, earlier.id);
+      final a = await const AiContextBuilder().buildForTodayInsight(earlier);
+      final b = await const AiContextBuilder().buildForTodayInsight(later);
+      expect(a.recentEntries, isEmpty);
+      expect(b.recentInsights.single.userWishes.single.text, quote);
+      expect(b.recentInsights.single.shortTermContext.single.text, shortTerm);
+      expect(b.recentInsights.single.longTermContext.single.text, longTerm);
+      final client = _AgentClient([
+        {'action': 'answer', 'answer': '今天发生了什么？'}
+      ]);
+      await CompanionAnswerService(client: client).answer('又有那种感觉了');
+      final prompt = jsonDecode(client.prompts.single) as Map<String, dynamic>;
+      expect(prompt['history'], isEmpty);
+      final observations =
+          prompt['companion_context']['recent_observations'] as List;
+      expect(observations.single['user_quotes'], [quote]);
+      expect(observations.single['emotion'], '疲惫');
+      expect(observations.single['short_term_context'], [shortTerm]);
+      expect(observations.single['long_term_context'], [longTerm]);
+      expect(client.prompts.single, isNot(contains('我想马上辞职。')));
+      final monthClient = _AgentClient([
+        {'brief': '本月有工作和家庭安排。'}
+      ]);
+      await PeriodSummaryService(client: monthClient)
+          .buildMonthSummary(earlier.date, [earlier, later]);
+      expect(monthClient.prompts.single, contains('当时的处境：$shortTerm'));
+      expect(monthClient.prompts.single, contains('长期线索：$longTerm'));
+      final profileClient = _AgentClient([
+        {'overview': '用户重视留给家人的时间。'}
+      ]);
+      await AiUserProfileService(client: profileClient).rebuildProfile();
+      expect(profileClient.prompts.single, contains('当时的处境：$shortTerm'));
+      expect(profileClient.prompts.single, contains('长期线索：$longTerm'));
+    });
+
     test('searches and reads only the selected record and filters citations',
         () async {
       SharedPreferences.setMockInitialValues({});
@@ -6517,6 +7224,116 @@ void main() {
   });
 
   group('AiSearchService', () {
+    test('unavailable diary evidence leaves the current insight context usable',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      final prior = _entry(
+          id: 'offline-prior', date: DateTime(2025, 1, 1), content: '早上散步。');
+      final current = _entry(
+          id: 'offline-current',
+          date: DateTime(2025, 1, 2),
+          content: '今天也去了散步。');
+      await diaries.saveEntry(prior);
+      await diaries.saveEntry(current);
+      final context = await const AiContextBuilder(
+              searchService: _UnavailableDiaryEvidenceSearch())
+          .buildForTodayInsight(current);
+      expect(context.currentEntry?.id, current.id);
+      expect(context.recentEntries.single.id, prior.id);
+      expect(context.searchMatches, isEmpty);
+      expect(context.budgetNotes, contains('diaryEvidence=unavailable'));
+    });
+
+    test('diary insight recalls old indexed evidence in chronological order',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      const summaries = EntrySummaryRepository();
+      const embeddings = AiEmbeddingRepository();
+      final earlier = _entry(
+          id: 'history-old',
+          date: DateTime(2024, 1),
+          content: '以前常接临时晚班，后来我很需要可预期的休息。');
+      final sameDay = _entry(
+          id: 'history-morning',
+          date: DateTime(2025, 8, 1, 8),
+          content: '晨间记录，临时晚班使我调整了晚饭。');
+      final current = _entry(
+          id: 'history-current',
+          date: DateTime(2025, 8, 1, 12),
+          content: '今天临时晚班又来了，我在想休息时间。');
+      final future = _entry(
+          id: 'history-night',
+          date: DateTime(2025, 8, 1, 22),
+          content: '夜间记录，我最终答应了临时晚班。');
+      for (final entry in [earlier, sameDay, current, future]) {
+        await diaries.saveEntry(entry);
+      }
+      for (var i = 1; i <= 25; i++) {
+        await diaries.saveEntry(_entry(
+            id: 'history-filler-$i',
+            date: DateTime(2025, 7, i),
+            content: '记录植物的叶片和花纹。'));
+      }
+      final segment = const EntrySummaryService().buildSegments(earlier).first;
+      await summaries.saveSegments(earlier.id, [segment]);
+      for (final (type, id, entry) in [
+        (AiEmbeddingSourceType.segment, segment.id, earlier),
+        (AiEmbeddingSourceType.entry, earlier.id, earlier),
+        (AiEmbeddingSourceType.entry, current.id, current),
+        (AiEmbeddingSourceType.entry, future.id, future),
+      ]) {
+        await embeddings.saveEmbedding(AiEmbedding(
+          id: '${type.name}:$id',
+          sourceType: type,
+          sourceId: id,
+          entryId: entry.id,
+          modelId: 'history-test',
+          modelVersion: '1',
+          dimensions: 2,
+          vector: type == AiEmbeddingSourceType.entry && entry.id == earlier.id
+              ? const [0.8, 0.6]
+              : const [1, 0],
+          generatedAt: entry.date,
+          textHash: id,
+        ));
+      }
+
+      final package =
+          await const AiContextBuilder().buildForTodayInsight(current);
+      expect(package.recentEntries.map((entry) => entry.id),
+          isNot(contains(earlier.id)));
+      expect(package.relatedMemories, isEmpty);
+      expect(package.searchMatches.map((match) => match.entryId),
+          [earlier.id, sameDay.id]);
+      expect(package.searchMatches.first.reasons.first, contains('向量相似度'));
+      expect(package.searchMatches.last.date, sameDay.date);
+
+      final selected = package.searchMatches.first;
+      expect(selected.sourceType, 'segment');
+      final client = _AgentClient([
+        {
+          'reflection': '你以前也面对过临时晚班。',
+          'related_memories': [
+            {
+              'title': '以前的晚班',
+              'reason': '核对当时的处境',
+              'entry_id': '${selected.sourceType}:${selected.sourceId}'
+            },
+            {'title': '还没有发生的记录', 'entry_id': future.id},
+          ],
+        },
+      ]);
+      final insight =
+          await DiaryAnalysisService(client: client).analyzeEntry(current);
+      expect(client.prompts.single, contains('按日期排列的相关日记证据'));
+      expect(client.prompts.single, contains(earlier.content));
+      expect(client.prompts.single, isNot(contains(future.content)));
+      expect(insight.relatedMemories.first.entryId, earlier.id);
+      expect(insight.relatedMemories.last.entryId, isNull);
+    });
+
     test('returns vector matches with similarity reasons', () async {
       SharedPreferences.setMockInitialValues({});
       const diaryRepository = DiaryRepository();
@@ -7049,6 +7866,29 @@ void main() {
   });
 
   group('PeriodSummaryService', () {
+    test('year summary skips months that no longer have active diaries',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      const periods = PeriodSummaryRepository();
+      final removed = _entry(id: 'last-june-entry', date: DateTime(2026, 6, 3));
+      final kept = _entry(id: 'kept-july-entry');
+      await diaries.saveImportedEntries([removed, kept]);
+      await periods.saveSummary(_periodSummaryForTest(
+        id: PeriodSummaryRepository.monthId(removed.date),
+        type: PeriodSummaryType.month,
+        start: DateTime(2026, 6),
+        brief: 'removed month evidence',
+      ));
+      await diaries.moveToTrash(removed.id);
+      final client = _PeriodSummaryAiClientService();
+
+      await PeriodSummaryService(client: client)
+          .buildYearSummary(2026, await diaries.listEntriesForYear(2026));
+
+      expect(client.lastUserPrompt, isNot(contains('removed month evidence')));
+    });
+
     test('period summary keeps context debug summary and legacy defaults',
         () async {
       final date = DateTime(2026, 7, 3);
@@ -7278,7 +8118,8 @@ void main() {
       expect(yearStatus?.needsUpdate, isTrue);
     });
 
-    test('diary content edits do not mark period summaries stale', () async {
+    test('diary content edits invalidate the relevant saved period summary',
+        () async {
       SharedPreferences.setMockInitialValues({});
       const diaryRepository = DiaryRepository();
       const periodRepository = PeriodSummaryRepository();
@@ -7317,7 +8158,8 @@ void main() {
       final status = await periodRepository.getStatus(
         PeriodSummaryRepository.monthId(DateTime(2026, 7)),
       );
-      expect(status?.needsUpdate, isNot(isTrue));
+      expect(status?.needsUpdate, isTrue);
+      expect(status?.changedEntryIds, ['edited-period-entry']);
     });
 
     test('builds month summary for scoped entries only', () async {
@@ -7865,7 +8707,9 @@ void main() {
       expect(match.reason, contains('外婆生日'));
       expect(match.score, 11);
       expect(
-        package.retrievalTrace?.items.single.matchedTokens,
+        package.retrievalTrace?.items
+            .singleWhere((item) => item.sourceType == 'calendar')
+            .matchedTokens,
         contains('外婆生日'),
       );
     });
@@ -8034,6 +8878,12 @@ void main() {
         content: '今天和妈妈聊完以后去散步，感觉恢复了一些。',
       );
       await diaryRepository.saveEntry(current);
+      await diaryRepository.saveEntry(_entry(
+          id: 'profile-1', date: DateTime(2026, 7, 1), content: '散步后感觉轻松。'));
+      await diaryRepository.saveEntry(_entry(
+          id: 'relationship-1',
+          date: DateTime(2026, 7, 2),
+          content: '晚饭后和妈妈聊了会儿。'));
       for (final item in [
         _insight(
           entryId: 'profile-1',
@@ -8452,6 +9302,27 @@ void main() {
   });
 
   group('DiaryRepository trash', () {
+    test('removing the only diary cancels its diary, index and period jobs',
+        () async {
+      SharedPreferences.setMockInitialValues({});
+      const diaries = DiaryRepository();
+      const queue = AiAnalysisQueueRepository();
+      final entry = _entry(id: 'only-diary-in-period');
+      await diaries.saveEntry(entry);
+      final month = await queue.enqueueMonthSummary(entry.date);
+      final year = await queue.enqueueYearSummary(entry.date.year);
+      final index = await queue.enqueueEmbeddingRebuildEntry(entry);
+      expect(await queue.getJob(entry.id), isNotNull);
+
+      await diaries.moveToTrash(entry.id);
+
+      for (final id in [entry.id, index.id, month.id, year.id]) {
+        expect(await queue.getJob(id), isNull);
+      }
+      expect(await queue.listJobs(), isEmpty);
+      expect(await diaries.listTrashEntries(), hasLength(1));
+    });
+
     test('ignores trash index key when scanning trash items', () async {
       SharedPreferences.setMockInitialValues({
         'diary.trash.index': <String>['index'],
@@ -9570,7 +10441,10 @@ class _FakeDiaryAnalysisService extends DiaryAnalysisService {
   const _FakeDiaryAnalysisService();
 
   @override
-  Future<DiaryInsight> analyzeEntry(DiaryEntry entry) async {
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+      {int? retryGeneration,
+      bool Function()? isCancelled,
+      Future<bool> Function()? canPublish}) async {
     final insight = DiaryInsight(
       entryId: entry.id,
       entryDate: entry.date,
@@ -9613,7 +10487,10 @@ class _ThrowingDiaryAnalysisService extends DiaryAnalysisService {
   const _ThrowingDiaryAnalysisService();
 
   @override
-  Future<DiaryInsight> analyzeEntry(DiaryEntry entry) async {
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+      {int? retryGeneration,
+      bool Function()? isCancelled,
+      Future<bool> Function()? canPublish}) async {
     throw StateError('simulated insight failure');
   }
 }
@@ -9622,16 +10499,63 @@ class _HangingDiaryAnalysisService extends DiaryAnalysisService {
   const _HangingDiaryAnalysisService();
 
   @override
-  Future<DiaryInsight> analyzeEntry(DiaryEntry entry) =>
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+          {int? retryGeneration,
+          bool Function()? isCancelled,
+          Future<bool> Function()? canPublish}) =>
       Completer<DiaryInsight>().future;
+}
+
+class _ConcurrentDiaryAnalysisService extends _FakeDiaryAnalysisService {
+  _ConcurrentDiaryAnalysisService(this.expected);
+
+  final int expected;
+  final allStarted = Completer<void>();
+  final release = Completer<void>();
+  var started = 0;
+  final entryIds = <String>[];
+
+  @override
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+      {int? retryGeneration,
+      bool Function()? isCancelled,
+      Future<bool> Function()? canPublish}) async {
+    entryIds.add(entry.id);
+    if (++started == expected) allStarted.complete();
+    await release.future;
+    return super.analyzeEntry(entry);
+  }
+}
+
+class _FailOnceDiaryAnalysisService extends _FakeDiaryAnalysisService {
+  final generations = <int?>[];
+  final retried = Completer<void>();
+
+  @override
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+      {int? retryGeneration,
+      bool Function()? isCancelled,
+      Future<bool> Function()? canPublish}) async {
+    generations.add(retryGeneration);
+    if (generations.length == 1) {
+      throw const AiClientException('AI 请求失败：429',
+          retryAfter: Duration(milliseconds: 350));
+    }
+    final result = await super.analyzeEntry(entry);
+    retried.complete();
+    return result;
+  }
 }
 
 class _RetryableAiErrorAnalysisService extends DiaryAnalysisService {
   const _RetryableAiErrorAnalysisService();
 
   @override
-  Future<DiaryInsight> analyzeEntry(DiaryEntry entry) async {
-    throw const AiClientException('AI 请求失败：500');
+  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
+      {int? retryGeneration,
+      bool Function()? isCancelled,
+      Future<bool> Function()? canPublish}) async {
+    throw const AiClientException('AI 请求失败：500', retryAfter: Duration.zero);
   }
 }
 
@@ -9685,6 +10609,8 @@ class _CapturingAiClientService extends AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     lastSystemPrompt = systemPrompt;
     lastUserPrompt = userPrompt;
@@ -9769,6 +10695,10 @@ class _CapturingAiClientService extends AiClientService {
 }
 
 class _PeriodSummaryAiClientService extends AiClientService {
+  _PeriodSummaryAiClientService({this.beforeReply});
+
+  final Future<void> Function()? beforeReply;
+  int requestCount = 0;
   String? lastSystemPrompt;
   String? lastUserPrompt;
 
@@ -9777,7 +10707,11 @@ class _PeriodSummaryAiClientService extends AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
+    requestCount++;
+    await beforeReply?.call();
     lastSystemPrompt = systemPrompt;
     lastUserPrompt = userPrompt;
     final isYear = userPrompt.contains('年度定位');
@@ -9807,6 +10741,8 @@ class _PipelineAiClientService extends AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     return jsonEncode({
       'reflection': '散步后状态更轻松。',
@@ -9877,6 +10813,8 @@ class _NoMemoryUpdateAiClientService extends AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     return jsonEncode({
       'reflection': '今天是普通记录。',
@@ -9905,6 +10843,8 @@ class _MalformedAnalysisAiClientService extends AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     return jsonEncode({
       'reflection': 42,
@@ -9962,6 +10902,8 @@ class _CompanionAiClientService extends AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     userPrompts.add(userPrompt);
     if (systemPrompt.contains('研究规划器')) {
@@ -10053,6 +10995,19 @@ class _FakeAiUserProfileService extends AiUserProfileService {
   }
 }
 
+class _UnavailableDiaryEvidenceSearch extends AiSearchService {
+  const _UnavailableDiaryEvidenceSearch();
+
+  @override
+  Future<List<AiSearchMatch>> searchDiaryEvidence({
+    required DiaryEntry entry,
+    required Set<String> eligibleEntryIds,
+    int limit = 4,
+  }) async {
+    throw StateError('index unavailable');
+  }
+}
+
 class _FakeAiSearchService extends AiSearchService {
   _FakeAiSearchService(this.responses);
 
@@ -10112,7 +11067,9 @@ class _AgentClient extends AiClientService {
   Future<String> completeJson(
       {required String systemPrompt,
       required String userPrompt,
-      required int maxTokens}) async {
+      required int maxTokens,
+      String? idempotencyKey,
+      bool retryTransientFailures = true}) async {
     prompts.add(userPrompt);
     return jsonEncode(decisions[prompts.length - 1]);
   }

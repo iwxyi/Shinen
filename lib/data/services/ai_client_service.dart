@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import 'ai_backend_preference.dart';
+import 'app_backend_client.dart';
 import 'official_ai_service.dart';
 
 class AiClientService {
@@ -52,6 +53,15 @@ class AiClientService {
         if (selected != null) {
           return AiClientConfig.official(selected);
         }
+      } on AppBackendException catch (error) {
+        throw AiClientException(
+          '无法读取官方 AI 模型：${error.message}',
+          retryable: error.retryable,
+          retryAfter: error.retryAfter,
+          kind: error.retryable
+              ? AiClientErrorKind.connection
+              : AiClientErrorKind.configuration,
+        );
       } on Exception catch (error) {
         throw AiClientException('无法读取官方 AI 模型：$error', retryable: false);
       }
@@ -81,6 +91,8 @@ class AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     final config = await loadConfig();
     return completeJsonWithConfig(
@@ -88,6 +100,8 @@ class AiClientService {
       systemPrompt: systemPrompt,
       userPrompt: userPrompt,
       maxTokens: maxTokens,
+      idempotencyKey: idempotencyKey,
+      retryTransientFailures: retryTransientFailures,
     );
   }
 
@@ -96,11 +110,13 @@ class AiClientService {
     required String systemPrompt,
     required String userPrompt,
     required int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures = true,
   }) async {
     final officialModel = config.officialModel;
     if (officialModel != null) {
-      return _completeOfficialJson(
-          officialModel, systemPrompt, userPrompt, maxTokens);
+      return _completeOfficialJson(officialModel, systemPrompt, userPrompt,
+          maxTokens, idempotencyKey, retryTransientFailures);
     }
     return _completeCustomJson(
       config: config,
@@ -115,6 +131,8 @@ class AiClientService {
     String systemPrompt,
     String userPrompt,
     int maxTokens,
+    String? idempotencyKey,
+    bool retryTransientFailures,
   ) async {
     final request = '官方 AI；model=${model.id}；platformId=${model.platformId}；'
         'systemChars=${systemPrompt.length}；userChars=${userPrompt.length}；'
@@ -130,6 +148,8 @@ class AiClientService {
         systemPrompt: systemPrompt,
         userPrompt: '$userPrompt\n\n请仅返回一个有效的 JSON 对象。',
         maxCompletionTokens: maxTokens,
+        idempotencyKey: idempotencyKey,
+        retryTransientFailures: retryTransientFailures,
       );
       _responseReceivedAt = DateTime.now();
       _requestOutcome = 'response received';
@@ -139,7 +159,15 @@ class AiClientService {
     } on AiClientException catch (error) {
       _requestOutcome = 'responseFormat';
       throw AiClientException('官方 AI 请求失败：${error.message}',
-          retryable: error.retryable, kind: error.kind);
+          retryable: error.retryable,
+          kind: error.kind,
+          retryAfter: error.retryAfter);
+    } on AppBackendException catch (error) {
+      _requestOutcome = 'failed';
+      throw AiClientException('官方 AI 请求失败：${error.message}；$request',
+          retryable: error.retryable,
+          kind: AiClientErrorKind.connection,
+          retryAfter: error.retryAfter);
     } on Exception catch (error) {
       _requestOutcome = 'failed';
       throw AiClientException('官方 AI 请求失败：$error；$request', retryable: false);
@@ -204,6 +232,7 @@ class AiClientService {
       throw AiClientException(
         '无法连接 AI 接口：请求超时（75 秒），未收到 HTTP 响应；'
         'endpoint=${_requestEndpoint ?? 'unknown'}；请检查网络、代理或服务状态',
+        retryable: true,
         kind: AiClientErrorKind.connection,
       );
     } on Object catch (error) {
@@ -214,6 +243,7 @@ class AiClientService {
         'endpoint=${_requestEndpoint ?? 'unknown'}；'
         '传输层原始错误=$error；'
         '请检查网络、DNS、TLS、代理或浏览器跨域策略。',
+        retryable: true,
         kind: AiClientErrorKind.connection,
       );
     } finally {
@@ -224,7 +254,9 @@ class AiClientService {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw AiClientException(
         'AI 服务端返回错误（HTTP ${response.statusCode}）：${_responseErrorDetail(response.body)}',
-        retryable: response.statusCode >= 500,
+        retryable: AppBackendClient.isTransientStatus(response.statusCode),
+        retryAfter:
+            AppBackendClient.parseRetryAfter(response.headers['retry-after']),
         kind: AiClientErrorKind.serverResponse,
       );
     }
@@ -430,11 +462,13 @@ class AiClientException implements Exception {
     this.message, {
     this.retryable = true,
     this.kind = AiClientErrorKind.serverResponse,
+    this.retryAfter,
   });
 
   final String message;
   final bool retryable;
   final AiClientErrorKind kind;
+  final Duration? retryAfter;
 
   @override
   String toString() => message;

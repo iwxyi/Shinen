@@ -3,10 +3,13 @@ import '../models/ai_context_package.dart';
 import '../models/calendar_memory.dart';
 import '../models/ai_retrieval_trace.dart';
 import '../models/diary_entry.dart';
+import '../models/diary_insight.dart';
 import '../models/entry_summary.dart';
+import '../models/memory_entry.dart';
 import '../models/memory_retrieval_result.dart';
 import '../models/stone_task.dart';
 import '../repositories/ai_retrieval_trace_repository.dart';
+import '../repositories/ai_feedback_repository.dart';
 import '../repositories/diary_repository.dart';
 import '../repositories/entry_summary_repository.dart';
 import '../repositories/insight_repository.dart';
@@ -33,6 +36,7 @@ class AiContextBuilder {
     AiUserProfileService? userProfileService,
     LunarCalendarService? lunarCalendarService,
     AiRetrievalTraceRepository? retrievalTraceRepository,
+    AiFeedbackRepository? feedbackRepository,
   })  : _diaryRepository = diaryRepository ?? const DiaryRepository(),
         _summaryRepository =
             summaryRepository ?? const EntrySummaryRepository(),
@@ -52,7 +56,9 @@ class AiContextBuilder {
         _lunarCalendarService =
             lunarCalendarService ?? const LunarCalendarService(),
         _retrievalTraceRepository =
-            retrievalTraceRepository ?? const AiRetrievalTraceRepository();
+            retrievalTraceRepository ?? const AiRetrievalTraceRepository(),
+        _feedbackRepository =
+            feedbackRepository ?? const AiFeedbackRepository();
 
   final DiaryRepository _diaryRepository;
   final EntrySummaryRepository _summaryRepository;
@@ -66,21 +72,91 @@ class AiContextBuilder {
   final AiUserProfileService _userProfileService;
   final LunarCalendarService _lunarCalendarService;
   final AiRetrievalTraceRepository _retrievalTraceRepository;
+  final AiFeedbackRepository _feedbackRepository;
 
   static const _todayMemoryLimit = 8;
+  static const _diaryEvidenceLimit = 4;
+
+  Future<
+      ({
+        MemoryEntry? profile,
+        List<DiaryInsight> recentInsights,
+        Map<String, String> userCorrections
+      })> buildCompanionContinuity() async {
+    final entries = await _diaryRepository.recentEntries(limit: 5);
+    final insights = <DiaryInsight>[];
+    for (final entry in entries) {
+      final insight = await _insightRepository.getInsight(entry.id);
+      if (insight != null) insights.add(insight);
+      if (insights.length == 3) break;
+    }
+    return (
+      profile: await _userProfileService.currentProfile(),
+      recentInsights: insights,
+      userCorrections: await _userCorrections(entries.map((item) => item.id)),
+    );
+  }
+
   Future<AiContextPackage> buildForTodayInsight(DiaryEntry entry) async {
-    final recentEntries = await _recentEntries(entry);
+    final dates = await _diaryRepository.listEntryDates();
+    final sameDay =
+        await _diaryRepository.earlierEntriesOnSameDay(entry, dates);
+    bool earlierSource(String id) {
+      final day = dates[id];
+      return day != null &&
+          (day.compareTo(entry.dayKey) < 0 || sameDay.contains(id));
+    }
+
+    bool earlierMemory(MemoryEntry memory) =>
+        !memory.date.isAfter(entry.date) &&
+        memory.allSourceEntryIds.every((id) => dates.containsKey(id)
+            ? earlierSource(id)
+            : memory.date.isBefore(entry.date));
+    final recentEntries = await _diaryRepository.recentEntries(
+        limit: 5, excludingId: entry.id, beforeEntry: entry);
     final recentSummaries = await _recentSummaries(recentEntries);
+    final recentInsights = <DiaryInsight>[];
+    for (final earlier in recentEntries) {
+      final insight = await _insightRepository.getInsight(earlier.id);
+      if (insight != null) recentInsights.add(insight);
+    }
     final summary = await _summaryRepository.getSummary(entry.id);
     final segments = await _summaryRepository.listSegments(entry.id);
     final relatedMemories = await _withUserProfileMemory(
       await _memoryRepository.findRelatedWithReasons(
         entry: entry,
         limit: _todayMemoryLimit,
+        include: earlierMemory,
       ),
+      includeProfile: (profile) =>
+          profile.allSourceEntryIds.isNotEmpty &&
+          profile.allSourceEntryIds.every(earlierSource),
     );
+    var historicalEvidence = const <AiSearchMatch>[];
+    var historicalEvidenceAvailable = true;
+    try {
+      final earlierIds = dates.keys.where(earlierSource).toList()
+        ..sort((a, b) => dates[b]!.compareTo(dates[a]!));
+      historicalEvidence = await _searchService.searchDiaryEvidence(
+        entry: entry,
+        eligibleEntryIds: earlierIds.toSet(),
+        limit: _diaryEvidenceLimit,
+      );
+    } on Object {
+      historicalEvidenceAvailable = false;
+    }
     final calendarMatches = await _calendarMatches(entry);
-    final projection = await _profileProjection();
+    final userCorrections = await _userCorrections({
+      ...recentEntries.map((item) => item.id),
+      ...relatedMemories
+          .expand((item) => item.memory.allSourceEntryIds)
+          .where(earlierSource),
+      ...historicalEvidence.map((item) => item.entryId),
+    }.take(24));
+    final projection = await _profileProjection(
+        includeInsight: (insight) => dates.containsKey(insight.entryId)
+            ? earlierSource(insight.entryId)
+            : insight.entryDate.isBefore(entry.date));
     const profileFacts = <ProfileFact>[];
     final relationshipProfiles = _relatedRelationshipProfiles(
       projection.relationshipProfiles,
@@ -94,6 +170,9 @@ class AiContextBuilder {
       currentSegments: segments,
       recentEntries: recentEntries,
       recentSummaries: recentSummaries,
+      recentInsights: recentInsights,
+      userCorrections: userCorrections,
+      searchMatches: historicalEvidence,
       calendarMatches: calendarMatches,
       relatedMemories: relatedMemories,
       profileFacts: profileFacts,
@@ -101,6 +180,11 @@ class AiContextBuilder {
       stoneTasks: stoneTasks,
       budgetNotes: [
         _budgetNote('memories', relatedMemories.length, _todayMemoryLimit),
+        if (historicalEvidenceAvailable)
+          _budgetNote(
+              'diaryEvidence', historicalEvidence.length, _diaryEvidenceLimit)
+        else
+          'diaryEvidence=unavailable',
         _budgetNote(
           'profile',
           profileFacts.length,
@@ -117,6 +201,7 @@ class AiContextBuilder {
       entry.id,
       relatedMemories,
       calendarMatches: calendarMatches,
+      searchMatches: historicalEvidence,
       profileFacts: profileFacts,
       relationshipProfiles: relationshipProfiles,
       stoneTasks: stoneTasks,
@@ -132,6 +217,9 @@ class AiContextBuilder {
       currentSegments: package.currentSegments,
       recentEntries: package.recentEntries,
       recentSummaries: package.recentSummaries,
+      recentInsights: package.recentInsights,
+      userCorrections: package.userCorrections,
+      searchMatches: package.searchMatches,
       calendarMatches: package.calendarMatches,
       relatedMemories: package.relatedMemories,
       profileFacts: package.profileFacts,
@@ -140,6 +228,18 @@ class AiContextBuilder {
       retrievalTrace: trace,
       budgetNotes: package.budgetNotes,
     );
+  }
+
+  Future<Map<String, String>> _userCorrections(Iterable<String> ids) async {
+    final corrections = <String, String>{};
+    for (final id in ids) {
+      final feedback = await _feedbackRepository.getCorrection(id);
+      if (feedback != null) {
+        final note = feedback.note ?? '用户标记这篇的旧洞察不准确。';
+        corrections[id] = String.fromCharCodes(note.runes.take(360));
+      }
+    }
+    return corrections;
   }
 
   Future<AiContextPackage> buildForSearch(String query) async {
@@ -254,6 +354,13 @@ class AiContextBuilder {
     required DateTime start,
     required DateTime end,
   }) async {
+    final dates = await _diaryRepository.listEntryDates();
+    final endDay = DiaryEntry.dateKey(end);
+    bool withinHorizon(String id) {
+      final day = dates[id];
+      return day != null && day.compareTo(endDay) <= 0;
+    }
+
     final allEntries = await _diaryRepository.entriesBetween(
         start, DateTime(end.year, end.month, end.day + 1));
     final periodEntries = allEntries
@@ -272,6 +379,16 @@ class AiContextBuilder {
       return b.date.compareTo(a.date);
     });
     final contextSummaries = summaries.take(48).toList(growable: false);
+    final periodInsights = <DiaryInsight>[];
+    final insightIds = {
+      ...periodEntries.reversed.take(12).map((entry) => entry.id),
+      ...contextSummaries.take(12).map((summary) => summary.entryId),
+    };
+    for (final id in insightIds) {
+      final insight = await _insightRepository.getInsight(id);
+      if (insight != null) periodInsights.add(insight);
+    }
+    periodInsights.sort((a, b) => a.entryDate.compareTo(b.entryDate));
     final queryText = [
       for (final summary in contextSummaries) ...[
         if (summary.title.isNotEmpty) summary.title,
@@ -299,9 +416,18 @@ class AiContextBuilder {
           : await _memoryRepository.findRelatedWithReasons(
               entry: queryEntry,
               limit: 12,
+              include: (memory) =>
+                  DiaryEntry.dateKey(memory.date).compareTo(endDay) <= 0 &&
+                  memory.allSourceEntryIds.every(
+                      (id) => !dates.containsKey(id) || withinHorizon(id)),
             ),
+      includeProfile: (profile) =>
+          profile.allSourceEntryIds.isNotEmpty &&
+          profile.allSourceEntryIds.every(withinHorizon),
     );
-    final projection = await _profileProjection();
+    final projection = await _profileProjection(
+        includeInsight: (insight) =>
+            DiaryEntry.dateKey(insight.entryDate).compareTo(endDay) <= 0);
     const profileFacts = <ProfileFact>[];
     final relationshipProfiles =
         projection.relationshipProfiles.take(5).toList(growable: false);
@@ -312,6 +438,8 @@ class AiContextBuilder {
       periodEnd: end,
       periodEntries: periodEntries,
       periodSummaries: contextSummaries,
+      periodInsights: periodInsights,
+      userCorrections: await _userCorrections(insightIds),
       relatedMemories: relatedMemories,
       profileFacts: profileFacts,
       relationshipProfiles: relationshipProfiles,
@@ -356,6 +484,8 @@ class AiContextBuilder {
       periodEnd: package.periodEnd,
       periodEntries: package.periodEntries,
       periodSummaries: package.periodSummaries,
+      periodInsights: package.periodInsights,
+      userCorrections: package.userCorrections,
       relatedMemories: package.relatedMemories,
       profileFacts: package.profileFacts,
       relationshipProfiles: package.relationshipProfiles,
@@ -365,9 +495,13 @@ class AiContextBuilder {
     );
   }
 
-  Future<ProfileProjection> _profileProjection() async {
+  Future<ProfileProjection> _profileProjection({
+    bool Function(DiaryInsight)? includeInsight,
+  }) async {
     final insights = await _insightRepository.listInsights();
-    final projection = _profileProjectionService.build(insights);
+    final projection = _profileProjectionService.build(includeInsight == null
+        ? insights
+        : insights.where(includeInsight).toList());
     return ProfileProjection(
       profileFacts: await _profilePreferenceRepository.applyToProfileFacts(
         projection.profileFacts,
@@ -380,10 +514,14 @@ class AiContextBuilder {
   }
 
   Future<List<MemoryRetrievalResult>> _withUserProfileMemory(
-    List<MemoryRetrievalResult> memories,
-  ) async {
+    List<MemoryRetrievalResult> memories, {
+    bool Function(MemoryEntry)? includeProfile,
+  }) async {
     final profile = await _userProfileService.currentProfile();
-    if (profile == null) return memories;
+    if (profile == null ||
+        (includeProfile != null && !includeProfile(profile))) {
+      return memories;
+    }
     final withoutProfile = memories
         .where((item) => item.memory.id != profile.id)
         .toList(growable: false);
@@ -440,10 +578,6 @@ class AiContextBuilder {
     }).toList();
     if (matches.isEmpty) return _activeStoneTasks(limit: 3);
     return matches.take(5).toList(growable: false);
-  }
-
-  Future<List<DiaryEntry>> _recentEntries(DiaryEntry entry) async {
-    return _diaryRepository.recentEntries(limit: 5, excludingId: entry.id);
   }
 
   Future<List<EntrySummary>> _recentSummaries(List<DiaryEntry> entries) async {

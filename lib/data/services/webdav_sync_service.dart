@@ -9,7 +9,6 @@ import 'package:uuid/uuid.dart';
 import 'package:crypto/crypto.dart';
 
 import '../repositories/ai_analysis_queue_repository.dart';
-import '../repositories/ai_embedding_repository.dart';
 import '../models/diary_entry.dart';
 import '../models/webdav_config.dart';
 import '../repositories/diary_media_repository.dart';
@@ -17,8 +16,6 @@ import '../repositories/diary_media_store.dart';
 import '../repositories/diary_repository.dart';
 import '../repositories/diary_change_bus.dart';
 import '../repositories/diary_storage_backend.dart';
-import '../repositories/entry_summary_repository.dart';
-import '../repositories/insight_repository.dart';
 import '../repositories/webdav_config_repository.dart';
 import 'ai_analysis_queue_runner.dart';
 import 'webdav_client_factory.dart';
@@ -622,7 +619,6 @@ class WebDavSyncService {
     required WebDavProgressCallback? onProgress,
     required bool queueWasPaused,
   }) async {
-    final queue = const AiAnalysisQueueRepository();
     final localOnlyIds = selectedLocalOnlyIds ??
         preview.localOnlyEntries.map((entry) => entry.id).toSet();
     final attachmentBytes = <String, Uint8List>{};
@@ -684,10 +680,11 @@ class WebDavSyncService {
     );
     final now = DateTime.now();
     await _configRepository.saveLastRestoreAt(now);
-    await _reconcileAiJobsAfterRestore(toSave);
+    const runner = AiAnalysisQueueRunner();
+    await runner.reconcileRestoredEntries(toSave);
     if (!queueWasPaused) {
-      await queue.setPaused(false);
-      await const AiAnalysisQueueRunner().processNext();
+      await runner.prepareToContinue();
+      await runner.processNext();
     }
     return WebDavRestoreResult(
       scannedCount: preview.scannedCount,
@@ -703,38 +700,6 @@ class WebDavSyncService {
                   .length,
       completedAt: now,
     );
-  }
-
-  Future<void> _reconcileAiJobsAfterRestore(
-    Iterable<DiaryEntry> entries,
-  ) async {
-    const queue = AiAnalysisQueueRepository();
-    const summaryRepository = EntrySummaryRepository();
-    const insightRepository = InsightRepository();
-    const embeddingRepository = AiEmbeddingRepository();
-    for (final entry in entries) {
-      final summary = await summaryRepository.getSummary(entry.id);
-      final segments = await summaryRepository.listSegments(entry.id);
-      final insight = await insightRepository.getInsight(entry.id);
-      await queue.deleteJob(entry.id);
-      if (summary != null && segments.isNotEmpty && insight != null) {
-        await queue.deleteJob('embedding:${entry.id}');
-        await queue.enqueueEmbeddingRebuildEntry(
-          entry,
-          batchId: 'restore:${DateTime.now().microsecondsSinceEpoch}',
-          batchLabel: '恢复后重建历史相似度',
-        );
-        continue;
-      }
-      final embeddings = await embeddingRepository.listForEntry(entry.id);
-      if (embeddings.isEmpty) {
-        await queue.enqueueEntry(
-          entry,
-          batchId: 'restore:${DateTime.now().microsecondsSinceEpoch}',
-          batchLabel: '恢复后继续整理日记',
-        );
-      }
-    }
   }
 
   void _requireConfigured(WebDavConfig config) {

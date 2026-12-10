@@ -4,6 +4,7 @@ import '../models/ai_context_package.dart';
 import '../models/ai_prompt_trace.dart';
 import '../models/ai_profile.dart';
 import '../models/diary_entry.dart';
+import '../models/diary_insight.dart';
 import '../models/entry_summary.dart';
 import '../models/memory_retrieval_result.dart';
 import '../models/period_summary.dart';
@@ -14,8 +15,13 @@ import '../repositories/period_summary_repository.dart';
 import '../repositories/stone_task_repository.dart';
 import '../utils/ai_source_formatter.dart';
 import 'ai_client_service.dart';
+import 'ai_queue_storage.dart';
 import 'ai_context_builder.dart';
 import 'entry_summary_service.dart';
+
+class PeriodSummaryInputsChanged implements Exception {
+  const PeriodSummaryInputsChanged();
+}
 
 class PeriodSummaryService {
   const PeriodSummaryService({
@@ -48,8 +54,9 @@ class PeriodSummaryService {
 
   Future<PeriodSummary> buildMonthSummary(
     DateTime month,
-    List<DiaryEntry> entries,
-  ) async {
+    List<DiaryEntry> entries, {
+    Future<bool> Function()? canPublish,
+  }) async {
     final start = DateTime(month.year, month.month);
     final end = DateTime(month.year, month.month + 1, 0, 23, 59, 59);
     final scoped = entries
@@ -57,34 +64,37 @@ class PeriodSummaryService {
             entry.date.year == month.year && entry.date.month == month.month)
         .toList()
       ..sort((a, b) => a.date.compareTo(b.date));
-    final context =
-        await _contextBuilder.buildForPeriodSummary(start: start, end: end);
+    final context = await AiQueueStorage.run(
+        () => _contextBuilder.buildForPeriodSummary(start: start, end: end));
     return _build(
         id: PeriodSummaryRepository.monthId(month),
         type: PeriodSummaryType.month,
         start: start,
         end: end,
         entries: scoped,
-        context: context);
+        context: context,
+        canPublish: canPublish);
   }
 
   Future<PeriodSummary> buildYearSummary(
     int year,
-    List<DiaryEntry> entries,
-  ) async {
+    List<DiaryEntry> entries, {
+    Future<bool> Function()? canPublish,
+  }) async {
     final start = DateTime(year);
     final end = DateTime(year, 12, 31, 23, 59, 59);
     final scoped = entries.where((entry) => entry.date.year == year).toList()
       ..sort((a, b) => a.date.compareTo(b.date));
-    final context =
-        await _contextBuilder.buildForPeriodSummary(start: start, end: end);
+    final context = await AiQueueStorage.run(
+        () => _contextBuilder.buildForPeriodSummary(start: start, end: end));
     return _build(
         id: PeriodSummaryRepository.yearId(year),
         type: PeriodSummaryType.year,
         start: start,
         end: end,
         entries: scoped,
-        context: context);
+        context: context,
+        canPublish: canPublish);
   }
 
   Future<PeriodSummary> _build({
@@ -94,13 +104,24 @@ class PeriodSummaryService {
     required DateTime end,
     required List<DiaryEntry> entries,
     required AiContextPackage context,
+    Future<bool> Function()? canPublish,
   }) async {
-    await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
-      id: id,
-      state: PeriodSummaryState.generating,
-      updatedAt: DateTime.now(),
-      message: '正在生成 AI 周期总结',
-    ));
+    await AiQueueStorage.run(() async {
+      if (canPublish != null && !await canPublish()) {
+        throw const PeriodSummaryInputsChanged();
+      }
+      final status = await _periodSummaryRepository.getStatus(id);
+      await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
+        id: id,
+        state: PeriodSummaryState.generating,
+        updatedAt: DateTime.now(),
+        message: '正在生成 AI 周期总结',
+        needsUpdate: status?.needsUpdate ?? false,
+        changedEntryIds: status?.changedEntryIds ?? const [],
+        baseEntryCount: status?.baseEntryCount ?? 0,
+        currentEntryCount: status?.currentEntryCount ?? 0,
+      ));
+    });
     try {
       final summary = await _buildAiSummary(
         id: id,
@@ -110,13 +131,15 @@ class PeriodSummaryService {
         entries: entries,
         context: context,
       );
-      await _periodSummaryRepository.saveSummary(summary);
-      await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
-        id: id,
-        state: PeriodSummaryState.completed,
-        updatedAt: DateTime.now(),
-        message: 'AI 周期总结已生成',
-      ));
+      await _publishSummary(
+          summary,
+          canPublish,
+          PeriodSummaryStatus(
+            id: id,
+            state: PeriodSummaryState.completed,
+            updatedAt: DateTime.now(),
+            message: 'AI 周期总结已生成',
+          ));
       return summary;
     } on AiClientException catch (error) {
       final summary = await _buildLocalSummary(
@@ -128,13 +151,15 @@ class PeriodSummaryService {
         context: context,
         fallbackReason: error.message,
       );
-      await _periodSummaryRepository.saveSummary(summary);
-      await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
-        id: id,
-        state: PeriodSummaryState.failed,
-        updatedAt: DateTime.now(),
-        message: 'AI 生成失败，已使用本地回退：${error.message}',
-      ));
+      await _publishSummary(
+          summary,
+          canPublish,
+          PeriodSummaryStatus(
+            id: id,
+            state: PeriodSummaryState.failed,
+            updatedAt: DateTime.now(),
+            message: 'AI 生成失败，已使用本地回退：${error.message}',
+          ));
       return summary;
     } on FormatException catch (error) {
       final summary = await _buildLocalSummary(
@@ -146,15 +171,28 @@ class PeriodSummaryService {
         context: context,
         fallbackReason: error.message,
       );
-      await _periodSummaryRepository.saveSummary(summary);
-      await _periodSummaryRepository.saveStatus(PeriodSummaryStatus(
-        id: id,
-        state: PeriodSummaryState.failed,
-        updatedAt: DateTime.now(),
-        message: 'AI 返回格式异常，已使用本地回退',
-      ));
+      await _publishSummary(
+          summary,
+          canPublish,
+          PeriodSummaryStatus(
+            id: id,
+            state: PeriodSummaryState.failed,
+            updatedAt: DateTime.now(),
+            message: 'AI 返回格式异常，已使用本地回退',
+          ));
       return summary;
     }
+  }
+
+  Future<void> _publishSummary(PeriodSummary summary,
+      Future<bool> Function()? canPublish, PeriodSummaryStatus status) {
+    return AiQueueStorage.run(() async {
+      if (canPublish != null && !await canPublish()) {
+        throw const PeriodSummaryInputsChanged();
+      }
+      await _periodSummaryRepository.saveSummary(summary);
+      await _periodSummaryRepository.saveStatus(status);
+    });
   }
 
   Future<PeriodSummary> _buildAiSummary({
@@ -168,7 +206,7 @@ class PeriodSummaryService {
     final systemPrompt =
         '你是拾年的周期总结助手。你必须基于当期日记摘要和代表性来源生成阶段回望，再谨慎参考以“我”为中心的用户画像、历史周期总结、关系档案、相关记忆和成长线索。你可以借鉴心理学、社会学和发展研究中的成熟观察维度，但必须由当期材料和用户处境决定采用哪些维度；不能固定套模板、做诊断、贴标签或虚构事实。若当期材料出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，用户关怀优先于成长总结：不要把痛苦包装成成长，先提示现实支持和安全资源。输出必须是 JSON。';
     final monthlySummaries = type == PeriodSummaryType.year
-        ? await _monthSummariesForYear(start.year)
+        ? await _monthSummariesForYear(entries)
         : const <PeriodSummary>[];
     final historicalSummaries = await _historicalSummariesForPeriod(
       type: type,
@@ -431,6 +469,12 @@ ${_historicalSummaryPromptLines(historicalSummaries)}
 当期日记摘要：
 ${context.periodSummaries.isEmpty ? _rawEntryLines(entries) : context.periodSummaries.map(_periodSummaryLine).join('\n')}
 
+当期日记的近期处境与长期线索：
+${context.periodInsights.isEmpty ? '无' : context.periodInsights.map(_periodInsightLine).join('\n')}
+
+当期日记中的用户纠正（只用于标明的日记）：
+${context.userCorrections.isEmpty ? '无' : context.userCorrections.entries.map((item) => '- entry:${item.key}｜${item.value}').join('\n')}
+
 当期原始日记索引：
 ${context.periodEntries.isEmpty ? '无' : context.periodEntries.take(40).map(_entryIndexLine).join('\n')}
 
@@ -470,15 +514,23 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
   String _yearInstruction() =>
       '年度定位：优先参考已生成的月度总结和高重要度日记摘要，把一年写成阶段变化、转折、力量来源、模式陷阱、突破时刻和未完成问题，而不是 12 个月流水账。';
 
-  Future<List<PeriodSummary>> _monthSummariesForYear(int year) async {
-    final summaries = await _periodSummaryRepository.listSummaries();
-    final months = summaries
-        .where((summary) =>
-            summary.type == PeriodSummaryType.month &&
-            summary.startDate.year == year)
-        .toList()
-      ..sort((a, b) => a.startDate.compareTo(b.startDate));
-    return months;
+  Future<List<PeriodSummary>> _monthSummariesForYear(
+      List<DiaryEntry> entries) async {
+    final monthIds = {
+      for (final entry in entries)
+        if (entry.content.trim().isNotEmpty)
+          PeriodSummaryRepository.monthId(entry.date),
+    }.toList()
+      ..sort();
+    final summaries = <PeriodSummary>[];
+    for (final id in monthIds) {
+      final summary = await _periodSummaryRepository.getSummary(id);
+      final status = await _periodSummaryRepository.getStatus(id);
+      if (summary != null && status?.needsUpdate != true) {
+        summaries.add(summary);
+      }
+    }
+    return summaries;
   }
 
   Future<List<PeriodSummary>> _historicalSummariesForPeriod({
@@ -592,6 +644,16 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
             ].join(' | '))
         .toList(growable: false);
   }
+
+  String _periodInsightLine(DiaryInsight insight) => [
+        formatAiSourceId('entry', insight.entryId),
+        DiaryEntry.dateKey(insight.entryDate),
+        if (insight.emotion.isNotEmpty) 'AI 标注的当时情绪：${insight.emotion}',
+        for (final item in insight.shortTermContext.take(2))
+          '当时的处境：${item.text}',
+        for (final item in insight.longTermContext.take(2)) '长期线索：${item.text}',
+        for (final wish in insight.userWishes.take(2)) '用户当时原话：${wish.text}',
+      ].join('｜');
 
   String _periodSummaryLine(EntrySummary summary) => [
         '- ${formatAiSourceId('entry_summary', summary.entryId)}',

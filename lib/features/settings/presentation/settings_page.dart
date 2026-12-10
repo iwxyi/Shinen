@@ -57,7 +57,10 @@ class _CleanupPageState extends State<_CleanupPage> {
     navigator.push(progress);
     var message = '已清空选中的本机数据';
     try {
-      await clearLocalData(selected);
+      final queued = await clearLocalData(selected);
+      if (queued > 0) {
+        message = '已清空选中的资料，$queued 篇日记已加入队列。继续后开始整理。';
+      }
       if (selected.contains(LocalDataKind.settings)) {
         await themeController.reload();
       }
@@ -188,6 +191,15 @@ class SettingsPage extends StatelessWidget {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () =>
                       Navigator.of(context).pushNamed(AppRoutes.customAi),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.auto_awesome_motion_outlined),
+                  title: const Text('AI 整理'),
+                  subtitle: const Text('任务进度和并发上限'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () =>
+                      Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
                 ),
               ],
             ),

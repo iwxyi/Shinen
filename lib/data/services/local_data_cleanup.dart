@@ -237,9 +237,11 @@ String _recordPreview(Object? raw, String id) {
   return id;
 }
 
-Future<void> clearLocalData(Set<LocalDataKind> selected) async {
+Future<int> clearLocalData(Set<LocalDataKind> selected) async {
   const queue = AiAnalysisQueueRepository();
   final paused = await queue.isPaused();
+  var keepPaused = paused;
+  var queued = 0;
   await queue.setPaused(true);
   try {
     await AiAnalysisQueueRunner.waitUntilIdle();
@@ -304,16 +306,29 @@ Future<void> clearLocalData(Set<LocalDataKind> selected) async {
             selected.contains(LocalDataKind.daily),
         'embeddingRebuild' => selected.contains(LocalDataKind.diaries) ||
             selected.contains(LocalDataKind.embeddings),
-        'monthSummary' => selected.contains(LocalDataKind.monthly),
-        'yearSummary' => selected.contains(LocalDataKind.yearly),
+        'monthSummary' => selected.contains(LocalDataKind.diaries) ||
+            selected.contains(LocalDataKind.monthly),
+        'yearSummary' => selected.contains(LocalDataKind.diaries) ||
+            selected.contains(LocalDataKind.yearly),
         'userProfile' => selected.contains(LocalDataKind.profile),
         _ => false,
       };
       if (remove) await queue.deleteJob(job.id);
     }
+    if (!selected.contains(LocalDataKind.diaries)) {
+      const runner = AiAnalysisQueueRunner();
+      if (selected.contains(LocalDataKind.daily)) {
+        keepPaused = true;
+        queued = await runner.enqueueAllDailyAnalysis();
+      } else if (selected.contains(LocalDataKind.embeddings)) {
+        keepPaused = true;
+        queued = await runner.enqueueAllEmbeddingRebuild(limit: null);
+      }
+    }
   } finally {
-    await queue.setPaused(paused);
+    await queue.setPaused(keepPaused);
     DiaryChangeBus.bump();
     AiAnalysisQueueBus.bump();
   }
+  return queued;
 }
