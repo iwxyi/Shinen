@@ -18,6 +18,11 @@ class EntrySummary {
     this.qualityWarnings = const [],
     this.revision = 1,
     this.correctedAt,
+    this.dayTitle = '',
+    this.dayNarrative = '',
+    this.dayQuote = '',
+    this.dayAnchor = '',
+    this.dayUserLine = '',
   });
 
   final String entryId;
@@ -38,6 +43,11 @@ class EntrySummary {
   final List<String> qualityWarnings;
   final int revision;
   final DateTime? correctedAt;
+  final String dayTitle;
+  final String dayNarrative;
+  final String dayQuote;
+  final String dayAnchor;
+  final String dayUserLine;
 
   EntrySummary copyWith({
     DateTime? date,
@@ -57,6 +67,11 @@ class EntrySummary {
     List<String>? qualityWarnings,
     int? revision,
     DateTime? correctedAt,
+    String? dayTitle,
+    String? dayNarrative,
+    String? dayQuote,
+    String? dayAnchor,
+    String? dayUserLine,
   }) {
     return EntrySummary(
       entryId: entryId,
@@ -77,6 +92,11 @@ class EntrySummary {
       qualityWarnings: qualityWarnings ?? this.qualityWarnings,
       revision: revision ?? this.revision,
       correctedAt: correctedAt ?? this.correctedAt,
+      dayTitle: dayTitle ?? this.dayTitle,
+      dayNarrative: dayNarrative ?? this.dayNarrative,
+      dayQuote: dayQuote ?? this.dayQuote,
+      dayAnchor: dayAnchor ?? this.dayAnchor,
+      dayUserLine: dayUserLine ?? this.dayUserLine,
     );
   }
 
@@ -99,6 +119,13 @@ class EntrySummary {
         'qualityWarnings': qualityWarnings,
         'revision': revision,
         if (correctedAt != null) 'correctedAt': correctedAt!.toIso8601String(),
+        if (dayNarrative.isNotEmpty) ...{
+          'dayTitle': dayTitle,
+          'dayNarrative': dayNarrative,
+          'dayQuote': dayQuote,
+          if (dayAnchor.isNotEmpty) 'dayAnchor': dayAnchor,
+        },
+        if (dayUserLine.isNotEmpty) 'dayUserLine': dayUserLine,
       };
 
   static EntrySummary fromJson(Map<String, dynamic> json) {
@@ -123,6 +150,11 @@ class EntrySummary {
       qualityWarnings: _stringList(json['qualityWarnings']),
       revision: _intValue(json['revision']) ?? 1,
       correctedAt: _dateValue(json['correctedAt']),
+      dayTitle: _stringValue(json['dayTitle']),
+      dayNarrative: _stringValue(json['dayNarrative']),
+      dayQuote: _stringValue(json['dayQuote']),
+      dayAnchor: _stringValue(json['dayAnchor']),
+      dayUserLine: _stringValue(json['dayUserLine']),
     );
   }
 

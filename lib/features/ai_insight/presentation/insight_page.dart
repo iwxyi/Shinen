@@ -13,6 +13,7 @@ import '../../../data/repositories/insight_repository.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../../data/utils/profile_display_formatter.dart';
 import 'ai_feedback_bar.dart';
+import 'summary_copy_button.dart';
 
 class InsightPage extends StatefulWidget {
   const InsightPage({super.key});
@@ -301,14 +302,25 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
   @override
   Widget build(BuildContext context) {
     final summary = widget.summary;
-    final title = summary.title.trim();
+    final hasDayNarrative = summary.dayNarrative.isNotEmpty;
+    final title = (hasDayNarrative ? summary.dayTitle : summary.title).trim();
     return _SectionCard(
       title: '日记摘要',
       icon: Icons.summarize_outlined,
-      trailing: IconButton(
-        tooltip: '修正摘要',
-        onPressed: () => _editSummary(context),
-        icon: const Icon(Icons.edit_note_outlined),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (widget.developerMode)
+            SummaryCopyButton(
+              title: '日记摘要',
+              buildText: () => diarySummaryCopyText(summary),
+            ),
+          IconButton(
+            tooltip: '修正摘要',
+            onPressed: () => _editSummary(context),
+            icon: const Icon(Icons.edit_note_outlined),
+          ),
+        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -318,10 +330,10 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
             const SizedBox(height: 6),
           ],
           SimpleMarkdownText(
-            text: summary.brief,
+            text: hasDayNarrative ? summary.dayNarrative : summary.brief,
             emptyText: '还没有摘要。',
           ),
-          if (summary.keyPoints.isNotEmpty) ...[
+          if (!hasDayNarrative && summary.keyPoints.isNotEmpty) ...[
             const SizedBox(height: 10),
             for (final point in summary.keyPoints.take(5))
               Padding(
@@ -329,7 +341,10 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
                 child: Text('• $point'),
               ),
           ],
-          if (summary.importantQuotes.isNotEmpty) ...[
+          if (hasDayNarrative && summary.dayQuote.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text('值得留下一句\n“${summary.dayQuote}”'),
+          ] else if (!hasDayNarrative && summary.importantQuotes.isNotEmpty) ...[
             const SizedBox(height: 10),
             for (final quote in summary.importantQuotes.take(3))
               Padding(

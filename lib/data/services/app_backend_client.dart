@@ -67,7 +67,9 @@ class AppBackendClient {
             extraHeaders: {'Idempotency-Key': idempotencyKey},
             timeout: timeout);
       } on AppBackendException catch (error) {
-        if (!error.retryable || attempt >= maxRetries) rethrow;
+        if (!error.retryable || error.incompleteJson || attempt >= maxRetries) {
+          rethrow;
+        }
         final delay = error.retryAfter ?? _retryDelay(attempt);
         await Future<void>.delayed(delay);
       }
@@ -244,6 +246,13 @@ class AppBackendClient {
       statusCode == 429 ||
       (statusCode >= 500 && statusCode < 600);
 
+  static bool isBalanceExhausted(int status, String detail) =>
+      status == 402 ||
+      RegExp(
+        r'余额不足|额度不足|额度已用尽|点数不足|积分不足|insufficient[_ -](?:user[_ -])?(quota|balance|credits)|billing_hard_limit_reached|credit balance is too low',
+        caseSensitive: false,
+      ).hasMatch(detail);
+
   AppBackendException _responseException(
     String path,
     http.Response response,
@@ -252,7 +261,26 @@ class AppBackendClient {
     final status = response.statusCode;
     final code = body['code'];
     final message = _responseMessage(body, status);
+    final aiEndpoint = path == '/api/ai/chat' || path == '/api/ai/embeddings';
+    if (aiEndpoint &&
+        (isBalanceExhausted(status, '$code $message ${body['error']}') ||
+            int.tryParse('$code') == 402)) {
+      return AppBackendException(
+          '$message（HTTP $status${code == null ? '' : '，code=$code'}）');
+    }
     var retryable = isTransientStatus(status);
+    if (path == '/api/ai/embeddings') {
+      final providerStatus = int.tryParse('$code');
+      final embeddedStatus = int.tryParse(
+          RegExp(r'\bHTTP\s+(\d{3})\b', caseSensitive: false)
+                  .firstMatch(message)
+                  ?.group(1) ??
+              '');
+      if (isTransientStatus(providerStatus ?? 0) ||
+          isTransientStatus(embeddedStatus ?? 0)) {
+        retryable = true;
+      }
+    }
     if (path == '/api/ai/chat') {
       final httpSuccess = status >= 200 && status < 300;
       final backendStatus = int.tryParse('$code');
@@ -277,10 +305,31 @@ class AppBackendClient {
               !explicitClientError &&
               !permanentMessages.contains(message)) ||
           providerFailure;
+      final incompleteJson = httpSuccess && backendStatus == 1452;
+      final details = body['data'];
+      final requestAccepted = httpSuccess && backendStatus == 1409;
+      final requestId = requestAccepted
+          ? (details is Map ? details['requestId']?.toString() : null) ??
+              RegExp(r'/api/ai/chat/requests/([A-Za-z0-9_-]+)')
+                  .firstMatch(message)
+                  ?.group(1)
+          : null;
+      final diagnostics = <String>[
+        if (incompleteJson && details is Map)
+          for (final key in ['reason', 'requestId'])
+            if (details[key] case final String value
+                when value.trim().isNotEmpty)
+              '$key=${value.trim()}',
+      ];
+      final gatewayDetails = diagnostics.isEmpty ? null : diagnostics.join('；');
       return AppBackendException(
-        '$message（HTTP $status${code == null ? '' : '，code=$code'}）',
-        retryable: retryable,
+        '$message（HTTP $status${code == null ? '' : '，code=$code'}）'
+        '${gatewayDetails == null ? '' : '；$gatewayDetails'}',
+        retryable: retryable && !requestAccepted,
         retryAfter: parseRetryAfter(response.headers['retry-after']),
+        incompleteJson: incompleteJson,
+        gatewayDetails: gatewayDetails,
+        acceptedChatRequestId: requestId,
       );
     }
     return AppBackendException(
@@ -338,11 +387,18 @@ class AppBackendClient {
 
 class AppBackendException implements Exception {
   const AppBackendException(this.message,
-      {this.retryable = false, this.retryAfter});
+      {this.retryable = false,
+      this.retryAfter,
+      this.incompleteJson = false,
+      this.gatewayDetails,
+      this.acceptedChatRequestId});
 
   final String message;
   final bool retryable;
   final Duration? retryAfter;
+  final bool incompleteJson;
+  final String? gatewayDetails;
+  final String? acceptedChatRequestId;
 
   @override
   String toString() => message;

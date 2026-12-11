@@ -1054,7 +1054,7 @@ class WebDavSyncService {
     for (final group in <String, List<String>>{
       '摘要与总结': ['ai.entrySummaries.', 'ai.periodSummaries.'],
       '日记感悟': ['diary.insights.'],
-      '记忆': ['memory.entries.'],
+      '记忆': ['memory.entries.', 'memory.merges.'],
       '纪念日': ['calendar.memories.'],
       '行动计划': ['stone.tasks.'],
       '回收站': ['diary.trash.'],
@@ -1204,6 +1204,7 @@ class WebDavSyncService {
     };
     const prefixes = [
       'memory.entries.',
+      'memory.merges.',
       'calendar.memories.',
       'diary.insights.',
       'ai.entrySummaries.',

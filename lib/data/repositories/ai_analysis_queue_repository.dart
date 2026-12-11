@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import '../services/ai_cpu_background.dart';
+import '../services/ai_queue_storage.dart';
 import '../services/diary_background.dart';
 
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
@@ -12,6 +13,8 @@ import 'diary_repository.dart';
 import 'entry_summary_repository.dart';
 import 'period_summary_repository.dart';
 import 'ai_analysis_queue_bus.dart';
+
+enum AiQueuePauseState { active, manual, aiUnavailable }
 
 class AiAnalysisQueueRepository {
   const AiAnalysisQueueRepository({
@@ -31,6 +34,7 @@ class AiAnalysisQueueRepository {
   static const _pausedKey = 'ai.analysis.jobs.paused';
   static const _prefix = 'ai.analysis.jobs.';
   static const _staleRunningAge = Duration(minutes: 20);
+  static const _staleDiaryAnalysisAge = Duration(minutes: 5);
 
   // Cache decoded immutable jobs by ID and exact persisted value. Direct
   // cleanup/restore writes and test preference replacements remain observable.
@@ -658,9 +662,11 @@ class AiAnalysisQueueRepository {
     Set<String> reservedEntryIds = const {},
     bool allowDiaryPreparation = true,
   }) async {
-    if (reservedIds.isEmpty) await markStaleRunningIncomplete();
     if (await isPaused()) return null;
-    final jobs = await listJobs();
+    final jobs = await _recoverInterruptedJobs(
+      await listJobs(),
+      reservedIds: reservedIds,
+    );
     final now = DateTime.now();
     final ready = jobs.where((job) =>
         job.canRun &&
@@ -774,7 +780,6 @@ class AiAnalysisQueueRepository {
 
   Future<DateTime?> nextWakeAt({
     Set<String> reservedEntryIds = const {},
-    bool includeRunning = true,
   }) async {
     if (await isPaused()) return null;
     final jobs = await listJobs();
@@ -787,7 +792,7 @@ class AiAnalysisQueueRepository {
     for (final job in jobs) {
       if (reservedEntryIds.contains(job.entryId)) continue;
       final wakeAt = job.state == AiAnalysisJobState.running
-          ? (includeRunning ? job.updatedAt.add(_staleRunningAge) : null)
+          ? job.updatedAt.add(_staleAge(job))
           : job.canRun && !dependencies.containsKey(job.id)
               ? job.nextRetryAt
               : null;
@@ -798,9 +803,16 @@ class AiAnalysisQueueRepository {
     return earliest;
   }
 
-  Future<bool> isPaused() async {
+  Future<bool> isPaused() async =>
+      await pauseState() != AiQueuePauseState.active;
+
+  Future<AiQueuePauseState> pauseState() async {
     final prefs = await SharedPreferences.getInstance();
-    return _safeGetBool(prefs, _pausedKey) ?? false;
+    return switch (prefs.get(_pausedKey)) {
+      true => AiQueuePauseState.manual,
+      'aiUnavailable' => AiQueuePauseState.aiUnavailable,
+      _ => AiQueuePauseState.active,
+    };
   }
 
   Future<void> setPaused(bool paused) async {
@@ -809,49 +821,94 @@ class AiAnalysisQueueRepository {
     AiAnalysisQueueBus.bump();
   }
 
-  Future<int> retryFailedJobs() async {
+  Future<void> pauseForUnavailableAi() async {
     final prefs = await SharedPreferences.getInstance();
-    final jobs = await listJobs();
-    var count = 0;
-    final now = DateTime.now();
-    for (final job in jobs) {
-      if (job.state != AiAnalysisJobState.failed) continue;
-      final retried = job.copyWith(
-        state: AiAnalysisJobState.incomplete,
-        updatedAt: now,
-        retryCount: 0,
-        idempotencyGeneration: job.idempotencyGeneration + 1,
-        clearLastError: true,
-        clearNextRetryAt: true,
-        stageLogs: _appendStageLog(
-          job.stageLogs,
-          AiAnalysisStageLog(
-            stage: job.currentStage,
-            startedAt: now,
-            message: '用户手动重试',
-            inputSummary: 'entryId=${job.entryId}',
-            outputSummary: 'state=failed -> incomplete',
-          ),
-        ),
-      );
-      await prefs.setString('$_prefix${job.id}', jsonEncode(retried.toJson()));
-      count++;
-    }
-    if (count > 0) AiAnalysisQueueBus.bump();
-    return count;
+    if (prefs.get(_pausedKey) == true) return;
+    await prefs.setString(_pausedKey, AiQueuePauseState.aiUnavailable.name);
+    AiAnalysisQueueBus.bump();
   }
+
+  Future<void> resumeAfterAiCheck() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.get(_pausedKey) == true) return;
+    await retryFailedJobs(onlyAiFailures: true);
+    if (prefs.get(_pausedKey) == AiQueuePauseState.aiUnavailable.name) {
+      await prefs.setBool(_pausedKey, false);
+      AiAnalysisQueueBus.bump();
+    }
+  }
+
+  Future<int> retryFailedJobs({bool onlyAiFailures = false}) =>
+      AiQueueStorage.run(() async {
+        final prefs = await SharedPreferences.getInstance();
+        final jobs = await listJobs();
+        var count = 0;
+        final now = DateTime.now();
+        for (final job in jobs) {
+          final scheduled =
+              !onlyAiFailures && job.canRun && job.nextRetryAt != null;
+          if (job.state != AiAnalysisJobState.failed && !scheduled) continue;
+          if (onlyAiFailures && !job.retryWhenAiAvailable) continue;
+          if (onlyAiFailures && prefs.get(_pausedKey) == true) break;
+          final retried = job.copyWith(
+            state: AiAnalysisJobState.incomplete,
+            updatedAt: now,
+            retryCount: scheduled ? job.retryCount : 0,
+            idempotencyGeneration: scheduled
+                ? job.idempotencyGeneration
+                : job.idempotencyGeneration + 1,
+            clearLastError: !scheduled,
+            clearNextRetryAt: true,
+            retryWhenAiAvailable: false,
+            stageLogs: _appendStageLog(
+              job.stageLogs,
+              AiAnalysisStageLog(
+                stage: job.currentStage,
+                startedAt: now,
+                message: onlyAiFailures
+                    ? '检测到 AI 可用，重新排队'
+                    : scheduled
+                        ? '用户要求立即重试'
+                        : '用户手动重试',
+                inputSummary: 'entryId=${job.entryId}',
+                outputSummary: 'state=${job.state.name} -> incomplete',
+              ),
+            ),
+          );
+          await prefs.setString(
+              '$_prefix${job.id}', jsonEncode(retried.toJson()));
+          count++;
+        }
+        if (count > 0) AiAnalysisQueueBus.bump();
+        return count;
+      });
 
   bool _tracksVersion(AiAnalysisJob? job, DiaryEntry entry) =>
       job?.pipelineVersion == entry.updatedAt.microsecondsSinceEpoch &&
       (job!.canRun || job.state == AiAnalysisJobState.running);
 
   Future<void> markStaleRunningIncomplete() async {
+    await _recoverInterruptedJobs(await listJobs(), reservedIds: const {});
+  }
+
+  Duration _staleAge(AiAnalysisJob job) =>
+      job.type == AiAnalysisJobType.diary &&
+              job.currentStage == AiAnalysisStage.generatingInsight
+          ? _staleDiaryAnalysisAge
+          : _staleRunningAge;
+
+  Future<List<AiAnalysisJob>> _recoverInterruptedJobs(
+    List<AiAnalysisJob> jobs, {
+    required Set<String> reservedIds,
+  }) async {
     final now = DateTime.now();
-    final jobs = await listJobs();
+    final recovered = <String, AiAnalysisJob>{};
     for (final job in jobs) {
-      if (job.state != AiAnalysisJobState.running) continue;
-      if (now.difference(job.updatedAt) < _staleRunningAge) continue;
-      await saveJob(job.copyWith(
+      if (job.state != AiAnalysisJobState.running ||
+          reservedIds.contains(job.id)) continue;
+      final staleAge = _staleAge(job);
+      if (now.difference(job.updatedAt) < staleAge) continue;
+      final interrupted = job.copyWith(
         state: AiAnalysisJobState.incomplete,
         updatedAt: now,
         nextRetryAt: now.add(const Duration(seconds: 5)),
@@ -864,12 +921,16 @@ class AiAnalysisQueueRepository {
             message: '检测到上次任务中断，自动恢复',
             inputSummary: 'entryId=${job.entryId}',
             outputSummary: 'state=running -> incomplete autoResume=true',
-            error: '超过 ${_staleRunningAge.inMinutes} 分钟未更新',
+            error: '超过 ${staleAge.inMinutes} 分钟未更新',
             retryCount: job.retryCount,
           ),
         ),
-      ));
+      );
+      await saveJob(interrupted);
+      recovered[job.id] = interrupted;
     }
+    if (recovered.isEmpty) return jobs;
+    return [for (final job in jobs) recovered[job.id] ?? job];
   }
 
   List<AiAnalysisStageLog> _appendStageLog(
@@ -922,7 +983,7 @@ class AiAnalysisQueueRepository {
       for (final job in diaries
           .skip(1)
           .where((job) => job.canRun && job.hasDiaryPreparation)) {
-        reasons[job.id] = '等待更早的日记写入洞察和记忆';
+        reasons[job.id] = '等待前面的日记完成分析和记忆更新';
       }
       for (final job in jobs.where(
           (job) => job.canRun && job.type == AiAnalysisJobType.userProfile)) {
@@ -1068,15 +1129,6 @@ class AiAnalysisQueueRepository {
       if (value is List<String>) return List<String>.from(value);
       if (value is List) return value.whereType<String>().toList();
       return null;
-    } on Object {
-      return null;
-    }
-  }
-
-  bool? _safeGetBool(SharedPreferences prefs, String key) {
-    try {
-      final value = prefs.get(key);
-      return value is bool ? value : null;
     } on Object {
       return null;
     }

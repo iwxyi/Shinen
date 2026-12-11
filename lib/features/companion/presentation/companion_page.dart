@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 
@@ -362,6 +363,7 @@ class _CompanionPageState extends State<CompanionPage> {
           text: answer.answer,
           followUp: answer.followUp,
           sources: answer.sources,
+          interpretations: answer.interpretations,
           usedFallback: answer.usedFallback,
           researchSteps: answer.researchSteps,
         );
@@ -593,7 +595,12 @@ class _CompanionPageState extends State<CompanionPage> {
                           onEntered: () => _arrivingMessages.remove(key),
                           child: _MessageBubble(
                             message: _messages[index],
+                            question: index > 0 && _messages[index - 1].isUser
+                                ? _messages[index - 1].text
+                                : null,
                             developerMode: developerMode,
+                            onInterpretationReply:
+                                _isSending ? null : _startDraft,
                           ),
                         ),
                       );
@@ -653,8 +660,11 @@ class _ChatMessage {
               'score': source.score,
               'type': source.sourceType,
               'id': source.sourceId,
+              if (source.diaryDate != null) 'date': source.diaryDate,
+              if (source.originalExcerpt != null) 'excerpt': source.originalExcerpt,
             },
         ],
+        if (interpretations.isNotEmpty) 'interpretations': interpretations,
       };
 
   factory _ChatMessage.fromJson(Map<String, dynamic> data) => _ChatMessage(
@@ -676,14 +686,20 @@ class _ChatMessage {
               score: source['score'] as int,
               sourceType: source['type'] as String?,
               sourceId: source['id'] as String?,
+              diaryDate: source['date'] as String?,
+              originalExcerpt: source['excerpt'] as String?,
             ),
         ],
+        interpretations: data['interpretations'] is List
+            ? (data['interpretations'] as List).whereType<String>().toList()
+            : const [],
       );
   const _ChatMessage({
     required this.text,
     required this.isUser,
     this.followUp = '',
     this.sources = const [],
+    this.interpretations = const [],
     this.usedFallback = false,
     this.researchSteps = const [],
     this.thinkingHints = const [],
@@ -698,6 +714,7 @@ class _ChatMessage {
     required String text,
     String followUp = '',
     List<CompanionAnswerSource> sources = const [],
+    List<String> interpretations = const [],
     bool usedFallback = false,
     List<CompanionResearchStep> researchSteps = const [],
     List<String> thinkingHints = const [],
@@ -708,6 +725,7 @@ class _ChatMessage {
           isUser: false,
           followUp: followUp,
           sources: sources,
+          interpretations: interpretations,
           usedFallback: usedFallback,
           researchSteps: researchSteps,
           thinkingHints: thinkingHints,
@@ -719,6 +737,7 @@ class _ChatMessage {
   final bool isUser;
   final String followUp;
   final List<CompanionAnswerSource> sources;
+  final List<String> interpretations;
   final bool usedFallback;
   final List<CompanionResearchStep> researchSteps;
   final List<String> thinkingHints;
@@ -761,11 +780,15 @@ class _AnimatedMessageEntry extends StatelessWidget {
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
+    required this.question,
     required this.developerMode,
+    this.onInterpretationReply,
   });
 
   final _ChatMessage message;
+  final String? question;
   final bool developerMode;
+  final ValueChanged<String>? onInterpretationReply;
 
   @override
   Widget build(BuildContext context) {
@@ -805,6 +828,31 @@ class _MessageBubble extends StatelessWidget {
               _ResearchStepsView(
                 steps: message.researchSteps,
                 developerMode: developerMode,
+              ),
+            if (!message.isUser &&
+                message.interpretations.isNotEmpty &&
+                onInterpretationReply != null)
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: const Text('回应这些解释'),
+                children: [
+                  for (final text in message.interpretations)
+                    ListTile(
+                      title: Text(text),
+                      trailing: PopupMenuButton<String>(
+                        tooltip: '给出你的看法',
+                        onSelected: (response) =>
+                            onInterpretationReply?.call('关于「$text」，$response'),
+                        itemBuilder: (context) => const [
+                          PopupMenuItem(
+                              value: '这符合我的经历。', child: Text('符合我的经历')),
+                          PopupMenuItem(
+                              value: '这不符合我的经历。', child: Text('不符合我的经历')),
+                          PopupMenuItem(value: '我的理解是：', child: Text('用我的话改写')),
+                        ],
+                      ),
+                    ),
+                ],
               ),
           ],
         ),
@@ -867,6 +915,7 @@ class _MessageBubble extends StatelessWidget {
                   : _MessageContent(
                       key: const ValueKey('reply'),
                       message: message,
+                      question: question,
                       developerMode: developerMode,
                     ),
             ),
@@ -881,11 +930,71 @@ class _MessageContent extends StatelessWidget {
   const _MessageContent({
     super.key,
     required this.message,
+    required this.question,
     required this.developerMode,
   });
 
   final _ChatMessage message;
+  final String? question;
   final bool developerMode;
+
+  Future<void> _copyAnswer(BuildContext context) async {
+    final excerpts = {
+      for (final step in message.researchSteps)
+        for (final item in step.evidence)
+          if (item.sourceId != null && item.summary.trim().isNotEmpty)
+            formatAiSourceId(item.sourceType ?? '', item.sourceId!): item.summary,
+    };
+    final citations = <String>[];
+    for (final source in message.sources) {
+      final id = formatAiSourceId(source.sourceType ?? '', source.sourceId ?? '');
+      final date = source.diaryDate;
+      final title = '- ${source.title}'
+          '${date == null || source.title.contains(date) ? '' : ' · $date'}'
+          '${id.isEmpty ? '' : '（$id）'}'
+          '${source.reason.isEmpty ? '' : ' · ${source.reason}'}';
+      final original = source.originalExcerpt?.trim();
+      final isOriginal = original?.isNotEmpty == true;
+      final excerpt = isOriginal ? original! : excerpts[id]?.trim();
+      if (excerpt == null || excerpt.isEmpty) {
+        citations.add(title);
+        continue;
+      }
+      final runes = excerpt.runes;
+      final preview = runes.length <= 500
+          ? excerpt
+          : '${String.fromCharCodes(runes.take(500))}…';
+      var fence = '```';
+      while (preview.contains(fence)) {
+        fence += '`';
+      }
+      final label = isOriginal ? '日记原文片段' : '当时取到的检索片段';
+      citations.add('$title\n\n$label\n\n$fence\n$preview\n$fence');
+    }
+    final diagnostics = message.researchSteps
+        .map((step) => step.developerDetail.trim())
+        .where((detail) => detail.isNotEmpty)
+        .join('\n');
+    final sections = [
+      if (question != null) '问题\n$question',
+      '回答\n${message.text}',
+      if (message.followUp.isNotEmpty) '追问\n${message.followUp}',
+      if (message.usedFallback) '本地检索回答',
+      if (message.interpretations.isNotEmpty)
+        '可回应的解释\n${message.interpretations.map((text) => '- $text').join('\n')}',
+      if (citations.isNotEmpty) '引用来源\n\n${citations.join('\n\n')}',
+      if (message.usedFallback && diagnostics.isNotEmpty)
+        '检索诊断\n$diagnostics',
+    ];
+    var status = '已复制问答';
+    try {
+      await Clipboard.setData(ClipboardData(text: sections.join('\n\n')));
+    } on PlatformException {
+      status = '复制失败，请重试';
+    }
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(status)));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -910,6 +1019,12 @@ class _MessageContent extends StatelessWidget {
           const SizedBox(height: 12),
           _SourceChips(sources: message.sources),
         ],
+        if (developerMode && !message.isUser && !message.isError)
+          TextButton.icon(
+            onPressed: () => _copyAnswer(context),
+            icon: const Icon(Icons.copy_outlined, size: 16),
+            label: const Text('复制问答'),
+          ),
       ],
     );
   }

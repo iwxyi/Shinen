@@ -19,6 +19,13 @@ class EntrySummaryRepository {
   static const _segmentPrefix = 'ai.entrySegments.';
 
   Future<void> saveSummary(EntrySummary summary) async {
+    final current = await getSummary(summary.entryId);
+    await _writeSummary(current?.dayUserLine.isNotEmpty == true
+        ? summary.copyWith(dayUserLine: current!.dayUserLine)
+        : summary);
+  }
+
+  Future<void> _writeSummary(EntrySummary summary) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
         '$_summaryPrefix${summary.entryId}', jsonEncode(summary.toJson()));
@@ -47,6 +54,17 @@ class EntrySummaryRepository {
     required String brief,
   }) async {
     return correctSummaryPackage(entryId: entryId, brief: brief);
+  }
+
+  Future<bool> saveDayUserLine(EntrySummary expected, String text) async {
+    final current = await getSummary(expected.entryId);
+    if (current == null ||
+        !current.entryUpdatedAt.isAtSameMomentAs(expected.entryUpdatedAt)) {
+      return false;
+    }
+    await _writeSummary(current.copyWith(
+        dayUserLine: String.fromCharCodes(text.trim().runes.take(200))));
+    return true;
   }
 
   Future<EntrySummary?> correctSummaryPackage({
@@ -83,6 +101,9 @@ class EntrySummaryRepository {
       qualityWarnings: quality.warnings,
       revision: current.revision + 1,
       correctedAt: correctedAt,
+      dayTitle: '',
+      dayNarrative: '',
+      dayQuote: '',
     );
     await saveSummary(updated);
     await _saveSummaryRevision(

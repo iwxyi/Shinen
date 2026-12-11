@@ -7,6 +7,15 @@ enum PeriodSummaryState {
   failed,
 }
 
+class PeriodPassage {
+  const PeriodPassage({required this.text, required this.entryIds});
+
+  final String text;
+  final List<String> entryIds;
+
+  Map<String, dynamic> toJson() => {'text': text, 'entryIds': entryIds};
+}
+
 class PeriodSummaryStatus {
   const PeriodSummaryStatus({
     required this.id,
@@ -96,6 +105,9 @@ class PeriodSummary {
     this.outlook = '',
     this.contextDebugSummary = '',
     this.contextSourceLines = const [],
+    this.quietThreads = const [],
+    this.passages = const [],
+    this.passageSourceVersions = const {},
   });
 
   final String id;
@@ -117,6 +129,9 @@ class PeriodSummary {
   final String outlook;
   final String contextDebugSummary;
   final List<String> contextSourceLines;
+  final List<String> quietThreads;
+  final List<PeriodPassage> passages;
+  final Map<String, DateTime> passageSourceVersions;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -138,6 +153,12 @@ class PeriodSummary {
         'outlook': outlook,
         'contextDebugSummary': contextDebugSummary,
         'contextSourceLines': contextSourceLines,
+        if (quietThreads.isNotEmpty) 'quietThreads': quietThreads,
+        if (passages.isNotEmpty)
+          'passages': passages.map((it) => it.toJson()).toList(),
+        if (passageSourceVersions.isNotEmpty)
+          'passageSourceVersions': passageSourceVersions
+              .map((key, value) => MapEntry(key, value.toIso8601String())),
       };
 
   static PeriodSummary fromJson(Map<String, dynamic> json) {
@@ -177,6 +198,9 @@ class PeriodSummary {
           ? json['contextDebugSummary'] as String
           : '',
       contextSourceLines: _stringList(json['contextSourceLines']),
+      quietThreads: _stringList(json['quietThreads']),
+      passages: _passages(json['passages']),
+      passageSourceVersions: _versions(json['passageSourceVersions']),
     );
   }
 
@@ -185,4 +209,19 @@ class PeriodSummary {
           .map((item) => item.toString().trim())
           .where((item) => item.isNotEmpty)
           .toList();
+
+  static List<PeriodPassage> _passages(Object? value) => [
+        if (value is List)
+          for (final item in value.whereType<Map>())
+            if (item['text'] case final String text when text.trim().isNotEmpty)
+              PeriodPassage(
+                  text: text, entryIds: _stringList(item['entryIds'])),
+      ];
+
+  static Map<String, DateTime> _versions(Object? value) => {
+        if (value is Map)
+          for (final item in value.entries)
+            if (item.key case final String id)
+              if (DateTime.tryParse('${item.value}') case final date?) id: date,
+      };
 }

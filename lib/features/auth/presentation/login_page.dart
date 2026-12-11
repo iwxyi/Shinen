@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../../data/services/app_auth_service.dart';
+import '../../../data/services/app_startup_service.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -63,8 +64,7 @@ class _LoginPageState extends State<LoginPage> {
         mobile: _mobileController.text,
         code: _codeController.text,
       );
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
+      _finishLogin();
     } on AppAuthException catch (error) {
       _showError(error.message);
     } on Object catch (error) {
@@ -82,8 +82,7 @@ class _LoginPageState extends State<LoginPage> {
         account: _mobileController.text,
         password: _passwordController.text,
       );
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
+      _finishLogin();
     } on AppAuthException catch (error) {
       _showError(error.message);
     } on Object catch (error) {
@@ -91,6 +90,11 @@ class _LoginPageState extends State<LoginPage> {
     } finally {
       if (mounted) setState(() => _loggingIn = false);
     }
+  }
+
+  void _finishLogin() {
+    unawaited(const AppStartupService().resumeAiQueue());
+    if (mounted) Navigator.of(context).pop(true);
   }
 
   void _startCountdown(int seconds) {

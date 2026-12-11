@@ -202,8 +202,10 @@ class AiSearchService {
     }
     final memories = {
       if (onlyDiaryIds == null)
-        for (final memory in await _memoryRepository.listMemories())
+        for (final memory in await _memoryRepository.listUsableMemories()) ...{
           memory.id: memory,
+          for (final id in memory.mergedMemoryIds) id: memory,
+        },
     };
     final candidates = <AiSearchMatch>[];
     final candidateBudget = _vectorCandidateBudget(limit);
@@ -418,7 +420,7 @@ class AiSearchService {
       diagnostics.keywordCandidatesTrimmed +=
           _trimCandidates(matches, candidateBudget);
     }
-    for (final memory in await _memoryRepository.listMemories()) {
+    for (final memory in await _memoryRepository.listUsableMemories()) {
       final source = _sourceForMemory(memory);
       if (source == null) continue;
       final match = _matchSource(queryTokens: queryTokens, source: source);
@@ -853,7 +855,7 @@ class AiSearchService {
       people: memory.people,
       emotion: memory.emotion,
       confidence: memory.confidence,
-      referenceCount: memory.referenceCount,
+      userImportant: memory.userImportant,
       decay: memory.decay,
       archived: memory.archived,
       text: [
@@ -1029,7 +1031,8 @@ class AiSearchService {
         referenceBonus -
         decayPenalty -
         archivedPenalty -
-        confidencePenalty;
+        confidencePenalty +
+        (source.userImportant ? 3 : 0);
   }
 
   List<String> _memoryLifecycleReasons(_SearchSource source) {
@@ -1041,6 +1044,7 @@ class AiSearchService {
         '历史引用 ${source.referenceCount.clamp(0, 2).toInt()}',
       if ((source.decay * 3).round() > 0) '记忆衰减 -${(source.decay * 3).round()}',
       if (source.archived) '已归档记忆',
+      if (source.userImportant) '用户标为重要',
       if (source.confidence < 0.2) '低置信记忆',
     ];
   }
@@ -1054,6 +1058,7 @@ class AiSearchService {
         'reference': source.referenceCount.clamp(0, 2).toDouble(),
       if (decayPenalty > 0) 'decay': -decayPenalty.toDouble(),
       if (source.archived) 'archived': -1,
+      if (source.userImportant) 'userImportant': 3,
       if (source.confidence < 0.2) 'lowConfidence': -1,
     };
   }
@@ -1240,6 +1245,7 @@ class _SearchSource {
     this.referenceCount = 0,
     this.decay = 0,
     this.archived = false,
+    this.userImportant = false,
     required this.text,
   });
 
@@ -1257,6 +1263,7 @@ class _SearchSource {
   final int referenceCount;
   final double decay;
   final bool archived;
+  final bool userImportant;
   final String text;
 }
 

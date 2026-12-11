@@ -515,16 +515,17 @@ class _QueueOverview extends StatelessWidget {
     final fraction = total == 0 ? 0.0 : done / total;
     final waitingForRetry =
         !snapshot.isPaused && snapshot.nextScheduledRetry != null;
+    final hasScheduledRetry = snapshot.nextScheduledRetry != null;
     final runningCount = snapshot.runningJobs.length;
     final running = (runningCount > 0 || AiAnalysisQueueRunner.isRunning) &&
         !snapshot.isPaused;
     final canPause = running || waitingForRetry;
     final status = snapshot.isPaused
         ? '整理已暂停'
-        : running
-            ? '运行中 $runningCount/$concurrency'
-            : waitingForRetry
-                ? '等待自动重试'
+        : waitingForRetry && runningCount == 0
+            ? '等待自动重试'
+            : running
+                ? '运行中 $runningCount/$concurrency'
                 : '等待继续整理';
     final stats = Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Expanded(
@@ -599,6 +600,11 @@ class _QueueOverview extends StatelessWidget {
               ),
               if (snapshot.isPaused && runningCount > 0)
                 Text('已开始的任务会继续收尾', style: theme.textTheme.bodySmall),
+              if (!snapshot.isPaused && AiAnalysisQueueRunner.pausedWorkers > 0)
+                Text(
+                  '本轮有 ${AiAnalysisQueueRunner.pausedWorkers} 个线程已暂停，可在失败项中查看原因',
+                  style: theme.textTheme.bodySmall,
+                ),
               const SizedBox(height: 12),
               Divider(height: 1, color: theme.colorScheme.outlineVariant),
               const SizedBox(height: 16),
@@ -620,7 +626,7 @@ class _QueueOverview extends StatelessWidget {
                               const SizedBox(height: 16),
                               stats
                             ])),
-              if (snapshot.failedCount > 0)
+              if (snapshot.failedCount > 0 || hasScheduledRetry)
                 Padding(
                   padding: const EdgeInsets.only(top: 12),
                   child: Align(
@@ -628,7 +634,7 @@ class _QueueOverview extends StatelessWidget {
                     child: OutlinedButton.icon(
                       onPressed: starting ? null : onRetry,
                       icon: const Icon(Icons.replay),
-                      label: const Text('重试失败项'),
+                      label: Text(hasScheduledRetry ? '立即重试' : '重试失败项'),
                     ),
                   ),
                 ),
@@ -742,7 +748,7 @@ class _CurrentTask extends StatelessWidget {
       AiAnalysisStage.generatingSummary: '生成摘要',
       AiAnalysisStage.embedding: '相似记忆索引',
       AiAnalysisStage.retrieving: '检索记忆',
-      AiAnalysisStage.generatingInsight: '日记洞察',
+      AiAnalysisStage.generatingInsight: '分析日记',
       AiAnalysisStage.updatingMemory: '更新记忆'
     };
     return Card(
@@ -795,17 +801,25 @@ class _CurrentTask extends StatelessWidget {
                     final matches = job.state == AiAnalysisJobState.running &&
                         progress?.jobId == job.id &&
                         progress?.stage == job.currentStage.name;
+                    final analyzing = running &&
+                        job.currentStage == AiAnalysisStage.generatingInsight;
                     return Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            matches
-                                ? '${progress!.label} · ${progress.completed}/${progress.total}${_isDiary(job) ? ' 个索引' : ' 篇日记'}'
-                                : job.stageLabel,
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant,
+                          if (analyzing)
+                            _DiaryAnalysisStatus(
+                              startedAt: job.updatedAt,
+                              label: matches ? progress!.label : null,
+                            )
+                          else
+                            Text(
+                              matches
+                                  ? '${progress!.label} · ${progress.completed}/${progress.total}${_isDiary(job) ? ' 个索引' : ' 篇日记'}'
+                                  : job.stageLabel,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
                             ),
-                          ),
                           if (matches && progress!.total > 0)
                             Padding(
                                 padding: const EdgeInsets.only(top: 8),
@@ -832,6 +846,60 @@ class _CurrentTask extends StatelessWidget {
                   ),
               ]),
             ])));
+  }
+}
+
+class _DiaryAnalysisStatus extends StatefulWidget {
+  const _DiaryAnalysisStatus({required this.startedAt, required this.label});
+
+  final DateTime startedAt;
+  final String? label;
+
+  @override
+  State<_DiaryAnalysisStatus> createState() => _DiaryAnalysisStatusState();
+}
+
+class _DiaryAnalysisStatusState extends State<_DiaryAnalysisStatus> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _updateTimer();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DiaryAnalysisStatus oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if ((oldWidget.label == null) != (widget.label == null)) _updateTimer();
+  }
+
+  void _updateTimer() {
+    _timer?.cancel();
+    _timer = widget.label == null
+        ? null
+        : Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final label = widget.label;
+    final elapsed = DateTime.now().difference(widget.startedAt).inSeconds;
+    final seconds = elapsed < 0 ? 0 : elapsed;
+    final time = '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+    final theme = Theme.of(context);
+    return Text(
+      label == null ? '等待确认任务状态' : '$label · 已用时 $time',
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+      ),
+    );
   }
 }
 
@@ -935,6 +1003,25 @@ class _QueueJobCard extends StatefulWidget {
 
 class _QueueJobCardState extends State<_QueueJobCard> {
   bool _showLogs = false;
+  bool _expanded = false;
+  bool _loadedExpansion = false;
+  String get _expansionId => 'queue-record-${widget.job.id}';
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_loadedExpansion) return;
+    _expanded = PageStorage.maybeOf(context)
+            ?.readState(context, identifier: _expansionId) ==
+        true;
+    _loadedExpansion = true;
+  }
+
+  void _toggleDetails() {
+    setState(() => _expanded = !_expanded);
+    PageStorage.maybeOf(context)
+        ?.writeState(context, _expanded, identifier: _expansionId);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -961,137 +1048,195 @@ class _QueueJobCardState extends State<_QueueJobCard> {
             builder: (context, value) {
               final display =
                   value.data == null ? null : diaryQueueDisplay(value.data!);
-              return ExpansionTile(
+              final entry = value.data;
+              return Column(
                   key: PageStorageKey('queue-record-${job.id}'),
-                  tilePadding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-                  expandedCrossAxisAlignment: CrossAxisAlignment.start,
-                  shape: const Border(),
-                  collapsedShape: const Border(),
-                  leading: Container(
-                      width: 36,
-                      height: 36,
-                      decoration: BoxDecoration(
-                          color: accent.withValues(alpha: .08),
-                          borderRadius: BorderRadius.circular(12)),
-                      child: Icon(_jobStateIcon(job.state),
-                          color: accent, size: 20)),
-                  title: _subjectTitle(context, job, value.data),
-                  subtitle: Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Wrap(
-                          spacing: 8,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 3),
-                                decoration: BoxDecoration(
-                                    color: accent.withValues(alpha: .08),
-                                    borderRadius: BorderRadius.circular(6)),
-                                child: Text(_stateLabel(job.state),
-                                    style:
-                                        labelStyle?.copyWith(color: accent))),
-                            if (job.type == AiAnalysisJobType.embeddingRebuild)
-                              Text('相似记忆索引', style: labelStyle),
-                          ])),
                   children: [
-                    Divider(
-                        height: 1,
-                        color: scheme.outlineVariant.withValues(alpha: .5)),
-                    const SizedBox(height: 16),
-                    if (display != null && display.preview.isNotEmpty) ...[
-                      Text(display.preview,
-                          maxLines: 4,
-                          overflow: TextOverflow.ellipsis,
-                          style: labelStyle?.copyWith(height: 1.6)),
-                      const SizedBox(height: 16),
-                    ],
-                    Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(14),
-                        decoration: BoxDecoration(
-                            color: scheme.surfaceContainerHighest
-                                .withValues(alpha: .35),
-                            borderRadius: BorderRadius.circular(12)),
-                        child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                  job.state == AiAnalysisJobState.completed
-                                      ? '整理结果'
-                                      : '当前进展',
-                                  style: labelStyle),
-                              const SizedBox(height: 6),
-                              Text(job.stageLabel,
-                                  style: theme.textTheme.bodyMedium),
-                              if (job.canRun && job.nextRetryAt != null) ...[
-                                const SizedBox(height: 8),
-                                AiQueueRetryCountdown(job: job),
-                              ],
-                              if (job.batchLabel?.trim().isNotEmpty ??
-                                  false) ...[
-                                const SizedBox(height: 10),
-                                Text('所属批次 · ${job.batchLabel}',
-                                    style: labelStyle),
-                              ],
-                              const SizedBox(height: 10),
-                              Text('最近更新 · ${_queueTime(job.updatedAt)}',
-                                  style: labelStyle),
-                            ])),
-                    if (failed && job.lastError?.trim().isNotEmpty == true) ...[
-                      const SizedBox(height: 12),
-                      Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(14),
+                    ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16, vertical: 8),
+                      onTap: _toggleDetails,
+                      leading: Container(
+                          width: 36,
+                          height: 36,
                           decoration: BoxDecoration(
-                              color:
-                                  scheme.errorContainer.withValues(alpha: .35),
+                              color: accent.withValues(alpha: .08),
                               borderRadius: BorderRadius.circular(12)),
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                          child: Icon(_jobStateIcon(job.state),
+                              color: accent, size: 20)),
+                      title: _isDiary(job) && entry != null && display != null
+                          ? Row(children: [
+                              const Text('日记：'),
+                              Flexible(
+                                child: DiaryPreviewLink(
+                                  entryId: entry.id,
+                                  title: display.heading,
+                                  inline: true,
+                                ),
+                              ),
+                            ])
+                          : _subjectTitle(context, job, entry),
+                      trailing: IconButton(
+                        onPressed: _toggleDetails,
+                        tooltip: _expanded ? '收起任务详情' : '展开任务详情',
+                        icon: Icon(
+                            _expanded ? Icons.expand_less : Icons.expand_more),
+                      ),
+                      subtitle: Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                Row(children: [
-                                  Icon(Icons.error_outline,
-                                      size: 16, color: scheme.error),
-                                  const SizedBox(width: 6),
-                                  Text('失败原因',
-                                      style: labelStyle?.copyWith(
-                                          color: scheme.error))
-                                ]),
-                                const SizedBox(height: 8),
-                                SelectableText(job.lastError!,
-                                    key:
-                                        PageStorageKey('queue-error-${job.id}'),
-                                    style: theme.textTheme.bodySmall?.copyWith(
-                                        color: scheme.onErrorContainer,
-                                        height: 1.5)),
+                                Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                        color: accent.withValues(alpha: .08),
+                                        borderRadius: BorderRadius.circular(6)),
+                                    child: Text(_stateLabel(job.state),
+                                        style: labelStyle?.copyWith(
+                                            color: accent))),
+                                if (job.type ==
+                                    AiAnalysisJobType.embeddingRebuild)
+                                  Text('相似记忆索引', style: labelStyle),
                               ])),
-                    ],
-                    if (logs.isNotEmpty) ...[
-                      const SizedBox(height: 8),
-                      TextButton.icon(
-                          onPressed: () =>
-                              setState(() => _showLogs = !_showLogs),
-                          icon: Icon(
-                              _showLogs ? Icons.expand_less : Icons.history,
-                              size: 18),
-                          label: Text(_showLogs ? '收起阶段记录' : '查看阶段记录')),
-                      if (_showLogs) ...[
-                        const SizedBox(height: 8),
-                        for (var i = 0; i < logs.length; i++)
-                          _QueueLogRow(
-                              log: logs[i],
-                              last: i == logs.length - 1,
-                              latest: i == 0),
-                        if (job.stageLogs.length > 12)
-                          Padding(
-                              padding: const EdgeInsets.only(top: 8, left: 20),
-                              child: Text('显示最近 12 条记录', style: labelStyle)),
-                      ],
-                    ],
+                    ),
+                    AnimatedSize(
+                      duration: AppMotion.duration(context, AppMotion.response),
+                      curve: AppMotion.settle,
+                      alignment: Alignment.topCenter,
+                      child: !_expanded
+                          ? const SizedBox.shrink()
+                          : Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Divider(
+                                      height: 1,
+                                      color: scheme.outlineVariant
+                                          .withValues(alpha: .5)),
+                                  const SizedBox(height: 16),
+                                  if (display != null &&
+                                      display.preview.isNotEmpty) ...[
+                                    Text(display.preview,
+                                        maxLines: 4,
+                                        overflow: TextOverflow.ellipsis,
+                                        style:
+                                            labelStyle?.copyWith(height: 1.6)),
+                                    const SizedBox(height: 16),
+                                  ],
+                                  Container(
+                                      width: double.infinity,
+                                      padding: const EdgeInsets.all(14),
+                                      decoration: BoxDecoration(
+                                          color: scheme.surfaceContainerHighest
+                                              .withValues(alpha: .35),
+                                          borderRadius:
+                                              BorderRadius.circular(12)),
+                                      child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                                job.state ==
+                                                        AiAnalysisJobState
+                                                            .completed
+                                                    ? '整理结果'
+                                                    : '当前进展',
+                                                style: labelStyle),
+                                            const SizedBox(height: 6),
+                                            Text(job.stageLabel,
+                                                style:
+                                                    theme.textTheme.bodyMedium),
+                                            if (job.canRun &&
+                                                job.nextRetryAt != null) ...[
+                                              const SizedBox(height: 8),
+                                              AiQueueRetryCountdown(job: job),
+                                            ],
+                                            if (job.batchLabel
+                                                    ?.trim()
+                                                    .isNotEmpty ??
+                                                false) ...[
+                                              const SizedBox(height: 10),
+                                              Text('所属批次 · ${job.batchLabel}',
+                                                  style: labelStyle),
+                                            ],
+                                            const SizedBox(height: 10),
+                                            Text(
+                                                '最近更新 · ${_queueTime(job.updatedAt)}',
+                                                style: labelStyle),
+                                          ])),
+                                  if (failed &&
+                                      job.lastError?.trim().isNotEmpty ==
+                                          true) ...[
+                                    const SizedBox(height: 12),
+                                    Container(
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.all(14),
+                                        decoration: BoxDecoration(
+                                            color: scheme.errorContainer
+                                                .withValues(alpha: .35),
+                                            borderRadius:
+                                                BorderRadius.circular(12)),
+                                        child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Row(children: [
+                                                Icon(Icons.error_outline,
+                                                    size: 16,
+                                                    color: scheme.error),
+                                                const SizedBox(width: 6),
+                                                Text('失败原因',
+                                                    style: labelStyle?.copyWith(
+                                                        color: scheme.error))
+                                              ]),
+                                              const SizedBox(height: 8),
+                                              SelectableText(job.lastError!,
+                                                  key: PageStorageKey(
+                                                      'queue-error-${job.id}'),
+                                                  style: theme
+                                                      .textTheme.bodySmall
+                                                      ?.copyWith(
+                                                          color: scheme
+                                                              .onErrorContainer,
+                                                          height: 1.5)),
+                                            ])),
+                                  ],
+                                  if (logs.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    TextButton.icon(
+                                        onPressed: () => setState(
+                                            () => _showLogs = !_showLogs),
+                                        icon: Icon(
+                                            _showLogs
+                                                ? Icons.expand_less
+                                                : Icons.history,
+                                            size: 18),
+                                        label: Text(
+                                            _showLogs ? '收起阶段记录' : '查看阶段记录')),
+                                    if (_showLogs) ...[
+                                      const SizedBox(height: 8),
+                                      for (var i = 0; i < logs.length; i++)
+                                        _QueueLogRow(
+                                            log: logs[i],
+                                            last: i == logs.length - 1,
+                                            latest: i == 0),
+                                      if (job.stageLogs.length > 12)
+                                        Padding(
+                                            padding: const EdgeInsets.only(
+                                                top: 8, left: 20),
+                                            child: Text('显示最近 12 条记录',
+                                                style: labelStyle)),
+                                    ],
+                                  ],
+                                ],
+                              ),
+                            ),
+                    ),
                   ]);
             }),
       ),

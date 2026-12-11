@@ -4,12 +4,15 @@ import 'package:flutter/services.dart';
 import '../../../data/models/ai_context_package.dart';
 import '../../../data/models/ai_profile.dart';
 import '../../../data/models/diary_insight.dart';
+import '../../../data/models/diary_entry.dart';
 import '../../../data/models/memory_retrieval_result.dart';
 import '../../../data/models/stone_task.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/ai_context_builder.dart';
+import '../../../data/services/ai_diary_timeline_service.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../../data/utils/profile_display_formatter.dart';
+import '../../diary/presentation/diary_preview_dialog.dart';
 
 class SearchPage extends StatefulWidget {
   const SearchPage({super.key});
@@ -41,6 +44,23 @@ class _SearchPageState extends State<SearchPage> {
     });
   }
 
+  Future<void> _openTimeline() async {
+    final terms = _controller.text
+        .split(RegExp('[，,、]'))
+        .map((term) => term.trim())
+        .where((term) => term.isNotEmpty)
+        .toList();
+    if (terms.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('先输入想回看的主题')));
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (context) => _DiaryTimelineDialog(terms: terms),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -57,6 +77,11 @@ class _SearchPageState extends State<SearchPage> {
                 tooltip: '搜索',
                 onPressed: _search,
                 icon: const Icon(Icons.arrow_forward),
+              ),
+              IconButton(
+                tooltip: '按日期回看',
+                onPressed: _openTimeline,
+                icon: const Icon(Icons.timeline),
               ),
             ],
             onSubmitted: (_) => _search(),
@@ -304,6 +329,105 @@ class _SearchPageState extends State<SearchPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('已复制搜索调试上下文')),
+    );
+  }
+}
+
+class _DiaryTimelineDialog extends StatefulWidget {
+  const _DiaryTimelineDialog({required this.terms});
+
+  final List<String> terms;
+
+  @override
+  State<_DiaryTimelineDialog> createState() => _DiaryTimelineDialogState();
+}
+
+class _DiaryTimelineDialogState extends State<_DiaryTimelineDialog> {
+  DateTimeRange? _range;
+  late Future<AiDiaryTimeline> _timeline = _load();
+
+  Future<AiDiaryTimeline> _load() => const AiDiaryTimelineService().query(
+        terms: widget.terms,
+        from: _range == null ? null : DiaryEntry.dateKey(_range!.start),
+        through: _range == null ? null : DiaryEntry.dateKey(_range!.end),
+      );
+
+  Future<void> _chooseRange() async {
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(1900),
+      lastDate: DateTime(DateTime.now().year + 10, 12, 31),
+      initialDateRange: _range,
+    );
+    if (range == null || !mounted) return;
+    setState(() {
+      _range = range;
+      _timeline = _load();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final range = _range;
+    return AlertDialog(
+      title: const Text('按日期回看'),
+      content: SizedBox(
+        width: 480,
+        height: MediaQuery.sizeOf(context).height * 0.55,
+        child: FutureBuilder<AiDiaryTimeline>(
+          future: _timeline,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
+              return const LinearProgressIndicator();
+            }
+            if (snapshot.hasError) {
+              return const Text('这段时间的日记读取失败');
+            }
+            final timeline = snapshot.data!;
+            final phases = timeline.matchingPhases;
+            return ListView(
+              shrinkWrap: true,
+              children: [
+                Text(widget.terms.join('、')),
+                const SizedBox(height: 8),
+                TextButton.icon(
+                  onPressed: _chooseRange,
+                  icon: const Icon(Icons.date_range_outlined),
+                  label: Text(range == null
+                      ? '选择日期范围'
+                      : '${DiaryEntry.dateKey(range.start)} 至 ${DiaryEntry.dateKey(range.end)}'),
+                ),
+                if (phases.isEmpty) const Text('这个范围里没有找到包含关键词的日记。'),
+                for (final phase in phases)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(phase.start == phase.end
+                        ? phase.start
+                        : '${phase.start} 至 ${phase.end}'),
+                    subtitle: Text(
+                        '${phase.matchingCount} 篇提及 · 该阶段共 ${phase.diaryCount} 篇日记'),
+                  ),
+                if (timeline.periods.any((period) => period.gapBefore))
+                  const Text('有些时期没有日记，期间的情况未知。'),
+                if (timeline.evidence.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text('代表日记'),
+                  for (final item in timeline.evidence)
+                    DiaryPreviewLink(
+                      entryId: item.entryId,
+                      title: '${item.day} ${item.title}',
+                    ),
+                ],
+              ],
+            );
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭')),
+      ],
     );
   }
 }

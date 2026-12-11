@@ -870,7 +870,8 @@ class AiDataInventoryService {
         if (byCount != 0) return byCount;
         return a.key.name.compareTo(b.key.name);
       });
-    final paused = _safeGetInventoryBool(prefs, pausedKey);
+    final paused = _safeGetInventoryBool(prefs, pausedKey) ??
+        (prefs.get(pausedKey) == 'aiUnavailable' ? true : null);
     return [
       'objects=${objectKeys.length}',
       'indexed=${index.length}',

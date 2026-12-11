@@ -17,7 +17,7 @@ class EntrySummaryService {
     final brief = _truncate(body, 120);
     final resolvedKeyPoints =
         keyPoints.isEmpty ? [_truncate(body, 80)] : keyPoints;
-    final topics = _topics(entry.content);
+    const topics = <String>[];
     final people = _people(entry.content);
     final places = [
       if (entry.location.trim().isNotEmpty && entry.location.trim() != '未选择地点')
@@ -51,7 +51,7 @@ class EntrySummaryService {
       emotion: emotion,
       importance: importance,
       importantQuotes: importantQuotes,
-      generator: 'local-rule-v1',
+      generator: 'local-index-v2',
       qualityScore: quality.score,
       qualityWarnings: quality.warnings,
     );

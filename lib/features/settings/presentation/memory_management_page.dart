@@ -6,6 +6,7 @@ import '../../../data/models/memory_entry.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/memory_repository.dart';
 import '../../../data/utils/ai_source_formatter.dart';
+import '../../diary/presentation/diary_preview_dialog.dart';
 
 class MemoryManagementPage extends StatefulWidget {
   const MemoryManagementPage({super.key});
@@ -20,6 +21,8 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
   late final Future<bool> _developerModeFuture =
       _developerSettings.isDeveloperModeEnabled();
   List<MemoryEntry> _memories = const [];
+  Map<String, MemorySourceStatus> _sourceStatuses = const {};
+  Map<String, String> _mergeGroups = const {};
   Object? _loadError;
   bool _loadingInitial = true;
   int _loadGeneration = 0;
@@ -40,9 +43,16 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
     }
     try {
       final memories = await _repository.listMemories();
+      final statuses = await _repository.sourceStatuses(memories);
+      final groups = await _repository.activeMergeGroups(memories
+          .where(
+              (memory) => statuses[memory.id] != MemorySourceStatus.needsReview)
+          .toList());
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _memories = memories;
+        _sourceStatuses = statuses;
+        _mergeGroups = groups;
         _loadError = null;
         _loadingInitial = false;
       });
@@ -76,11 +86,8 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
     if (confirmed != true) return;
     await _repository.deleteMemory(memory.id);
     if (!mounted) return;
-    setState(() {
-      _memories = _memories
-          .where((item) => item.id != memory.id)
-          .toList(growable: false);
-    });
+    await _loadMemories();
+    if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('已删除记忆')));
   }
@@ -107,6 +114,74 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(const SnackBar(content: Text('已修正记忆')));
+  }
+
+  bool _canMerge(MemoryEntry memory) =>
+      memory.id != 'ai-user-profile' &&
+      !memory.archived &&
+      memory.allSourceEntryIds.isNotEmpty &&
+      _sourceStatuses[memory.id] != MemorySourceStatus.needsReview &&
+      !_mergeGroups.containsKey(memory.id) &&
+      !_mergeGroups.containsValue(memory.id);
+
+  Future<void> _merge(MemoryEntry memory) async {
+    final candidates = _repository.suggestMergeCandidates(memory,
+        _memories.where((item) => item.id != memory.id && _canMerge(item)));
+    final selected = await showDialog<MemoryEntry>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('选择相似记忆'),
+        content: SizedBox(
+          width: 440,
+          height: MediaQuery.sizeOf(context).height * 0.45,
+          child: candidates.isEmpty
+              ? const Text('暂无可合并的记忆')
+              : ListView.builder(
+                  itemCount: candidates.length,
+                  itemBuilder: (context, index) {
+                    final item = candidates[index];
+                    return ListTile(
+                      title: Text(item.title),
+                      subtitle: Text(item.summary,
+                          maxLines: 2, overflow: TextOverflow.ellipsis),
+                      onTap: () => Navigator.of(context).pop(item),
+                    );
+                  },
+                ),
+        ),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('一起召回这两条记忆？'),
+        content: SingleChildScrollView(
+            child: Text(
+                '${memory.summary}\n\n${selected.summary}\n\n原文和两条记忆都会保留，可随时撤销。')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('合并召回')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final success = await _repository.mergeMemories(memory, selected);
+    if (!mounted) return;
+    await _loadMemories();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(success ? '已合并召回' : '来源或记忆已有变化，请重新选择')));
+    }
+  }
+
+  Future<void> _undoMerge(String group) async {
+    await _repository.undoMemoryMerge(group);
+    if (mounted) await _loadMemories();
   }
 
   @override
@@ -144,12 +219,26 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
             separatorBuilder: (_, __) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
               final memory = _memories[index];
+              final group = _mergeGroups.containsKey(memory.id)
+                  ? memory.id
+                  : _mergeGroups.entries
+                      .where((item) => item.value == memory.id)
+                      .firstOrNull
+                      ?.key;
               return _MemoryCard(
                 memory: memory,
+                sourceStatus: _sourceStatuses[memory.id],
                 developerMode: developerMode,
                 onDelete: () => _delete(memory),
                 onToggleArchive: () => _toggleArchive(memory),
                 onCorrect: () => _correct(memory),
+                onToggleImportant: () async {
+                  await _repository.markImportant(memory.id,
+                      important: !memory.userImportant);
+                  if (mounted) await _loadMemories();
+                },
+                onMerge: _canMerge(memory) ? () => _merge(memory) : null,
+                onUndoMerge: group == null ? null : () => _undoMerge(group),
               );
             },
           ),
@@ -183,17 +272,25 @@ class _EmptyMemoryState extends StatelessWidget {
 class _MemoryCard extends StatelessWidget {
   const _MemoryCard({
     required this.memory,
+    required this.sourceStatus,
     required this.developerMode,
     required this.onDelete,
     required this.onToggleArchive,
     required this.onCorrect,
+    required this.onToggleImportant,
+    this.onMerge,
+    this.onUndoMerge,
   });
 
   final MemoryEntry memory;
+  final MemorySourceStatus? sourceStatus;
   final bool developerMode;
   final VoidCallback onDelete;
   final VoidCallback onToggleArchive;
   final VoidCallback onCorrect;
+  final VoidCallback onToggleImportant;
+  final VoidCallback? onMerge;
+  final VoidCallback? onUndoMerge;
 
   @override
   Widget build(BuildContext context) {
@@ -240,6 +337,12 @@ class _MemoryCard extends StatelessWidget {
                         onCorrect();
                       case _MemoryAction.delete:
                         onDelete();
+                      case _MemoryAction.merge:
+                        onMerge?.call();
+                      case _MemoryAction.undoMerge:
+                        onUndoMerge?.call();
+                      case _MemoryAction.important:
+                        onToggleImportant();
                     }
                   },
                   itemBuilder: (context) => [
@@ -251,6 +354,16 @@ class _MemoryCard extends StatelessWidget {
                       value: _MemoryAction.correct,
                       child: Text('修正'),
                     ),
+                    PopupMenuItem(
+                      value: _MemoryAction.important,
+                      child: Text(memory.userImportant ? '取消重要标记' : '标为重要'),
+                    ),
+                    if (onMerge != null)
+                      const PopupMenuItem(
+                          value: _MemoryAction.merge, child: Text('与相似记忆合并')),
+                    if (onUndoMerge != null)
+                      const PopupMenuItem(
+                          value: _MemoryAction.undoMerge, child: Text('撤销合并')),
                     const PopupMenuItem(
                       value: _MemoryAction.delete,
                       child: Text('删除'),
@@ -262,6 +375,17 @@ class _MemoryCard extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             Text(memory.summary),
+            if (memory.sourceEntryId.isNotEmpty)
+              DiaryPreviewLink(entryId: memory.sourceEntryId, title: '查看来源日记'),
+            if (memory.conflictSources.isNotEmpty)
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                title: const Text('待核对的新记录'),
+                children: [
+                  for (final (index, id) in memory.conflictSources.keys.indexed)
+                    DiaryPreviewLink(entryId: id, title: '查看新记录 ${index + 1}'),
+                ],
+              ),
             const SizedBox(height: 12),
             Wrap(
               spacing: 8,
@@ -326,6 +450,12 @@ class _MemoryCard extends StatelessWidget {
   List<Widget> _userStatusChips(MemoryEntry memory) {
     return [
       _MetricChip(label: '来自 ${memory.allSourceEntryIds.length} 篇日记'),
+      if (memory.userImportant) const _MetricChip(label: '你标为重要'),
+      if (onUndoMerge != null) const _MetricChip(label: '已合并召回'),
+      if (sourceStatus == MemorySourceStatus.needsReview)
+        const _MetricChip(label: '来源有变化，待复核'),
+      if (sourceStatus == MemorySourceStatus.unverified)
+        const _MetricChip(label: '来源版本待核对'),
       if (memory.archived)
         const _MetricChip(label: '已归档')
       else if (memory.confidence < 0.2)
@@ -476,4 +606,4 @@ class _MemoryCorrectionDialogState extends State<_MemoryCorrectionDialog> {
   }
 }
 
-enum _MemoryAction { archive, correct, delete }
+enum _MemoryAction { archive, correct, delete, merge, undoMerge, important }

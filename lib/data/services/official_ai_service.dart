@@ -243,6 +243,7 @@ class OfficialAiService {
     required int maxCompletionTokens,
     String? idempotencyKey,
     bool retryTransientFailures = true,
+    bool requireJsonResponse = true,
   }) async {
     final messages = [
       {'role': 'system', 'content': systemPrompt},
@@ -255,10 +256,10 @@ class OfficialAiService {
           'messages': messages,
           'stream': false,
           'max_completion_tokens': maxCompletionTokens,
-          'response_format': {'type': 'json_object'},
+          if (requireJsonResponse) 'response_format': {'type': 'json_object'},
         },
         diagnosticInput: diagnosticInput,
-        requestMode: 'json',
+        requestMode: requireJsonResponse ? 'json' : 'messages',
         idempotencyKey: idempotencyKey,
         retryTransientFailures: retryTransientFailures);
   }
@@ -271,7 +272,6 @@ class OfficialAiService {
     String? idempotencyKey,
     bool retryTransientFailures = true,
   }) async {
-    final clientRequestId = idempotencyKey ?? const Uuid().v4();
     final startedAt = DateTime.now().toUtc();
     final elapsed = Stopwatch()..start();
     final session = await _authenticatedSession();
@@ -279,19 +279,36 @@ class OfficialAiService {
     final endpoint = Uri.parse('$baseUrl/api/ai/chat')
         .replace(userInfo: '', query: '', fragment: '')
         .toString();
-    final response = await _backend.postWithRetry(
-      '/api/ai/chat',
-      authenticated: true,
-      idempotencyKey: clientRequestId,
-      maxRetries: retryTransientFailures ? 5 : 0,
-      body: {
-        'appId': session.appId,
-        'model': model.id,
-        if (model.platformId != null) 'platformId': model.platformId,
-        if (model.providerCode != null) 'providerCode': model.providerCode,
-        ...requestFields,
-      },
-    );
+    final body = {
+      'appId': session.appId,
+      'model': model.id,
+      if (model.platformId != null) 'platformId': model.platformId,
+      if (model.providerCode != null) 'providerCode': model.providerCode,
+      ...requestFields,
+    };
+    // A resumed diary may use fresh context even for the same entry revision.
+    final clientRequestId = idempotencyKey == null
+        ? const Uuid().v4()
+        : sha256
+            .convert(utf8.encode(jsonEncode([idempotencyKey, body])))
+            .toString();
+    Map<String, dynamic> response;
+    try {
+      response = await _backend.postWithRetry(
+        '/api/ai/chat',
+        authenticated: true,
+        idempotencyKey: clientRequestId,
+        maxRetries: retryTransientFailures ? 5 : 0,
+        body: body,
+      );
+    } on AppBackendException catch (error) {
+      final requestId = error.acceptedChatRequestId;
+      if (requestId == null ||
+          !RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(requestId)) {
+        rethrow;
+      }
+      response = await _pollChatResult(requestId, session.appId);
+    }
     final content = response['content'];
     if (content is! String || content.trim().isEmpty) {
       throw const FormatException('官方 AI 返回内容为空');
@@ -348,6 +365,50 @@ class OfficialAiService {
         if (response[key] != null) key: response[key],
       if (response['usage'] is Map) 'usage': response['usage'],
     });
+  }
+
+  Future<Map<String, dynamic>> _pollChatResult(
+      String requestId, String appId) async {
+    final waiting = Stopwatch()..start();
+    var lastState = '状态暂不可用';
+    String? lastFailure;
+    while (waiting.elapsed < const Duration(seconds: 85)) {
+      Map<String, dynamic> data;
+      try {
+        data = await _backend.get('/api/ai/chat/requests/$requestId',
+            query: {'appId': appId}, authenticated: true);
+      } on AppBackendException catch (error) {
+        if (!error.retryable) {
+          throw AppBackendException(
+              '查询已受理的 AI 请求失败：$error；requestId=$requestId');
+        }
+        await Future<void>.delayed(const Duration(seconds: 3));
+        continue;
+      }
+      final status = data['status']?.toString().toUpperCase();
+      lastState = status ?? '状态暂不可用';
+      lastFailure = data['errorMessage']?.toString() ?? lastFailure;
+      if (data['result'] case final Map<String, dynamic> result) {
+        if (result['content'] case final String content
+            when content.trim().isNotEmpty) {
+          return result;
+        }
+      }
+      if (status != 'IN_PROGRESS' && status != 'UNKNOWN') {
+        final errorCode = data['errorCode'];
+        final errorMessage = data['errorMessage'] ?? status ?? '状态不可读';
+        throw AppBackendException(
+          '已受理的 AI 请求未返回结果：$errorMessage；requestId=$requestId'
+          '${errorCode == null ? '' : '；code=$errorCode'}',
+          incompleteJson: '$errorCode' == '1452',
+        );
+      }
+      await Future<void>.delayed(const Duration(seconds: 3));
+    }
+    throw AppBackendException(
+      'AI 请求暂未返回结果（$lastState）；requestId=$requestId'
+      '${lastFailure == null ? '' : '；$lastFailure'}',
+    );
   }
 }
 

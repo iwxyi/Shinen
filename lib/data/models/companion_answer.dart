@@ -5,6 +5,7 @@ class CompanionAnswer {
     required this.sources,
     required this.usedFallback,
     this.researchSteps = const [],
+    this.interpretations = const [],
   });
 
   final String answer;
@@ -12,6 +13,7 @@ class CompanionAnswer {
   final List<CompanionAnswerSource> sources;
   final bool usedFallback;
   final List<CompanionResearchStep> researchSteps;
+  final List<String> interpretations;
 }
 
 class CompanionAnswerSource {
@@ -21,6 +23,8 @@ class CompanionAnswerSource {
     required this.score,
     this.sourceType,
     this.sourceId,
+    this.diaryDate,
+    this.originalExcerpt,
   });
 
   final String title;
@@ -28,6 +32,8 @@ class CompanionAnswerSource {
   final int score;
   final String? sourceType;
   final String? sourceId;
+  final String? diaryDate;
+  final String? originalExcerpt;
 }
 
 class CompanionResearchStep {

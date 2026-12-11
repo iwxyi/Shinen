@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -157,7 +158,7 @@ void main() {
     expect(find.text('同步完成'), findsOneWidget);
     WebDavAutoSync.status.value = '同步失败：network details';
     await tester.pump();
-    expect(find.text('同步失败，点击查看详情'), findsOneWidget);
+    expect(find.text('备份或同步失败，点击查看详情'), findsOneWidget);
     expect(find.textContaining('network details'), findsNothing);
     WebDavAutoSync.enabled.value = false;
     await tester.pump();
@@ -248,6 +249,33 @@ void main() {
     await _settle(tester);
     expect(find.text('拾年已锁定'), findsNothing);
     expect(find.text('今日'), findsWidgets);
+  });
+
+  testWidgets('companion interpretation feedback prepares an editable draft',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final service = _ControllableCompanionAnswerService(
+      interpretations: const ['压力可能来自同时处理多件事。'],
+    );
+    await tester
+        .pumpWidget(MaterialApp(home: CompanionPage(answerService: service)));
+    await _settle(tester);
+    final input = find.byType(TextField);
+    await tester.enterText(input, '为什么总觉得累？');
+    await tester.tap(find.byTooltip('发送'));
+    service.complete();
+    await _settle(tester);
+    await tester.ensureVisible(find.text('回应这些解释'));
+    await tester.tap(find.text('回应这些解释'));
+    await _settle(tester);
+    await tester.ensureVisible(find.byTooltip('给出你的看法'));
+    await tester.tap(find.byTooltip('给出你的看法'));
+    await _settle(tester);
+    await tester.tap(find.text('不符合我的经历'));
+    await _settle(tester);
+    expect(tester.widget<TextField>(input).controller!.text,
+        '关于「压力可能来自同时处理多件事。」，这不符合我的经历。');
+    expect(service.requests, 1);
   });
 
   testWidgets('companion starters prepare editable drafts without sending',
@@ -379,6 +407,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('7月3日日记'), findsOneWidget);
+    expect(find.text('复制问答'), findsNothing);
     expect(find.text('查找相关记录'), findsNothing);
     final source = find.widgetWithText(TextButton, '7月3日日记');
     await tester.ensureVisible(source);
@@ -437,6 +466,53 @@ void main() {
     await _settle(tester);
     expect(find.text('检索基础资料'), findsWidgets);
     expect(find.text('完成'), findsOneWidget);
+  });
+
+  testWidgets('companion developer copy matches each answer to its question',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    final service = _ControllableCompanionAnswerService();
+    await tester.pumpWidget(MaterialApp(
+      home: CompanionPage(
+        answerService: service,
+        developerModeFuture: Future.value(true),
+      ),
+    ));
+    await _settle(tester);
+
+    await tester.enterText(find.byType(TextField), '最近我写过哪些睡眠变化？');
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(find.text('复制问答'), findsNothing);
+    service.complete();
+    await _settle(tester);
+
+    await tester.enterText(find.byType(TextField), '这些变化是什么时候开始的？');
+    await tester.tap(find.byTooltip('发送'));
+    await _settle(tester);
+
+    final firstCopy = find.widgetWithText(TextButton, '复制问答').first;
+    await tester.ensureVisible(firstCopy);
+    await tester.tap(firstCopy);
+    await tester.pump();
+    expect(copied, startsWith('问题\n最近我写过哪些睡眠变化？'));
+    expect(copied, contains('回答\n你最近反复提到睡眠和工作节奏'));
+    expect(copied, contains('追问\n要不要继续看看这些担心最早从什么时候开始？'));
+    expect(
+        copied, contains('7月3日日记 · 2026-07-03（entry:companion-diary-source）'));
+    expect(copied, contains('日记原文片段\n\n````\n那天我把工作时段和休息分开。\n```\n````'));
+    expect(copied, isNot(contains('这些变化是什么时候开始的？')));
   });
 
   testWidgets('review page ignores invalid stored tab preference',
@@ -643,6 +719,75 @@ void main() {
     );
   });
 
+  for (final (tab, label, type, index) in [
+    ('月', '月度总结', PeriodSummaryType.month, 1),
+    ('年', '年度总结', PeriodSummaryType.year, 0),
+  ]) {
+    testWidgets('review copies the $label in developer mode', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'review.selectedIndex': index,
+        'settings.developerMode': true,
+      });
+      final messenger = tester.binding.defaultBinaryMessenger;
+      String? copied;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(() =>
+          messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      final now = DateTime.now();
+      final date = DateTime(now.year, now.month, 2);
+      final entry = DiaryEntry(
+        id: 'copy-period-entry',
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        content: '这段原始日记正文无需随总结复制。',
+        location: '',
+        weather: '',
+        temperature: '',
+      );
+      await const DiaryRepository().saveEntry(entry);
+      await const PeriodSummaryRepository().saveSummary(PeriodSummary(
+        id: type == PeriodSummaryType.month
+            ? PeriodSummaryRepository.monthId(date)
+            : PeriodSummaryRepository.yearId(date.year),
+        type: type,
+        startDate: DateTime(
+            date.year, type == PeriodSummaryType.month ? date.month : 1),
+        endDate: type == PeriodSummaryType.month
+            ? DateTime(date.year, date.month + 1, 0)
+            : DateTime(date.year, 12, 31),
+        generatedAt: now,
+        entryCount: 1,
+        brief: '$label正文。',
+        themes: const ['工作'],
+        emotions: const [],
+        representativeEntryIds: [entry.id],
+        growthHighlights: const ['开始给爱好留时间。'],
+        generator: 'test',
+      ));
+
+      await tester.pumpWidget(const MaterialApp(home: ReviewPage()));
+      await _settle(tester);
+      await tester.tap(find.text(tab));
+      await _settle(tester);
+      final copy = find.byTooltip('复制$label');
+      await tester.scrollUntilVisible(copy, 260,
+          scrollable: find.byType(Scrollable).first);
+      await tester.tap(copy);
+      await tester.pump();
+      expect(copied, startsWith(label));
+      expect(copied, contains('$label正文。'));
+      expect(copied, contains('成长线索\n- 开始给爱好留时间。'));
+      expect(copied, contains('entry:copy-period-entry'));
+      expect(copied, isNot(contains(entry.content)));
+    });
+  }
+
   testWidgets('review period summary keeps small stale changes manual',
       (tester) async {
     SharedPreferences.setMockInitialValues({
@@ -697,6 +842,7 @@ void main() {
     await _settle(tester);
 
     expect(find.text('旧的七月总结'), findsOneWidget);
+    expect(find.byTooltip('复制月度总结'), findsNothing);
     expect(find.textContaining('暂不自动更新'), findsOneWidget);
     expect(await const AiAnalysisQueueRepository().getJob(summaryId), isNull);
   });
@@ -795,6 +941,78 @@ void main() {
     expect(find.textContaining('用户正在学习把项目经历沉淀'), findsOneWidget);
     expect(find.textContaining('关系和工作建议需要避免空泛鼓励'), findsOneWidget);
     expect(find.text('self_regulation'), findsNothing);
+    expect(find.byTooltip('复制画像'), findsNothing);
+  });
+
+  testWidgets('developer mode copies the profile with observation sources',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'settings.developerMode': true});
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    final from = DateTime(2026, 7, 1);
+    final through = DateTime(2026, 7, 3);
+    const observationText = '你几次写到散步有助于恢复。';
+    await const MemoryRepository().saveMemory(MemoryEntry(
+      id: 'ai-user-profile',
+      sourceEntryId: 'profile-entry-one',
+      date: through,
+      createdAt: through,
+      summary: observationText,
+      keywords: const ['散步'],
+      emotion: '',
+      people: const [],
+      tags: const ['用户画像'],
+      profileObservations: [
+        ProfileObservation(
+          text: observationText,
+          kind: ProfileObservationKind.stablePreference,
+          sourceIds: const ['profile-entry-one', 'profile-entry-two'],
+          from: from,
+          through: through,
+          userRevised: true,
+          portrait: const ProfilePortrait(
+            scene: '那天晚饭后，你出了门。',
+            meaning: '你给自己留了一小段空白。',
+            tension: '它留下喘息的时间，但也有过冲突。',
+            counterpoint: '有一次，你选择留在家里。',
+            question: '这段空白对你来说还重要吗？',
+            quote: '晚饭后出门',
+            quoteSourceId: 'profile-entry-one',
+            counterQuote: '今天留在家',
+            counterSourceId: 'profile-entry-two',
+            stage: '回响',
+          ),
+        ),
+      ],
+      confidence: 0.72,
+    ));
+
+    await tester.pumpWidget(const TraceStoneApp());
+    await tester.tap(find.text('我'));
+    await _settle(tester);
+    expect(find.text('那天晚饭后，你出了门。'), findsOneWidget);
+    expect(find.text('查看观察依据与原文'), findsOneWidget);
+    expect(find.textContaining('持续偏好 ·'), findsNothing);
+    final copy = find.byTooltip('复制画像');
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pump();
+
+    expect(find.text('已复制用户画像'), findsOneWidget);
+    expect(copied, contains(observationText));
+    expect(copied, contains('持续偏好 · 2026年7月1日 · 2026年7月3日'));
+    expect(copied, contains('已由你改写'));
+    expect(copied, contains('entry:profile-entry-one、entry:profile-entry-two'));
+    expect(copied, contains('可信度 0.72'));
+    expect(copied, contains('线索阶段 回响'));
   });
 
   testWidgets('profile tab no longer renders old profile candidates',
@@ -1113,7 +1331,7 @@ void main() {
     expect(find.text('2025年1月3日 第三篇'), findsOneWidget);
     expect(find.text('2025年1月2日 第二篇'), findsOneWidget);
     expect(find.text('（建立相似记忆索引 5/9）'), findsOneWidget);
-    expect(find.text('（生成日记洞察 6/7）'), findsOneWidget);
+    expect(find.text('（分析日记 6/7）'), findsOneWidget);
     expect(find.textContaining('第二篇正文'), findsNothing);
 
     final link = find.byKey(const ValueKey('home-queue-diary-preview-second'));
@@ -1217,6 +1435,16 @@ void main() {
     await tester.drag(pager, const Offset(420, 0));
     await _settle(tester);
     expect(dialog, findsNothing);
+
+    final third = (await queue.getJob('preview-third'))!;
+    await queue.saveJob(third.copyWith(
+      state: AiAnalysisJobState.pending,
+      currentStage: AiAnalysisStage.retrieving,
+      completedStages: const [AiAnalysisStage.embedding],
+    ));
+    await _settle(tester);
+    expect(find.text('（分析日记 6/7）'), findsOneWidget);
+    expect(find.text('另有 1 篇日记在等前面的日记完成分析和记忆更新'), findsOneWidget);
   });
 
   testWidgets('diary preview shows at most two paper edges per side',
@@ -1978,15 +2206,32 @@ void main() {
     await tester.tap(find.widgetWithText(ChoiceChip, '失败 1'));
     await _settle(tester);
     await tester.scrollUntilVisible(
-        find.text('日记：2026年12月8日 雨停之后，终于把积压的工作做完了。'), 200,
+        find.text('2026年12月8日 雨停之后，终于把积压的工作做完了。'), 200,
         scrollable: find.byType(Scrollable).first);
-    expect(find.text('日记：2026年12月8日 雨停之后，终于把积压的工作做完了。'), findsOneWidget);
-    await tester.tap(
-        find.widgetWithText(TextButton, '日记：2026年12月8日 雨停之后，终于把积压的工作做完了。'));
+    final record = find.byKey(const PageStorageKey('queue-record-untitled'));
+    final title =
+        find.widgetWithText(TextButton, '2026年12月8日 雨停之后，终于把积压的工作做完了。');
+    expect(title, findsOneWidget);
+    final header = find.descendant(of: record, matching: find.byType(ListTile));
+    Offset headerWhitespace() {
+      final rect = tester.getRect(header);
+      return Offset(rect.center.dx, rect.top + 4);
+    }
+
+    await tester.tapAt(headerWhitespace());
+    await _settle(tester);
+    expect(find.text('测试网络故障'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, '打开完整日记'), findsNothing);
+    await tester.tapAt(headerWhitespace());
+    await _settle(tester);
+    expect(find.text('测试网络故障'), findsNothing);
+    expect(find.widgetWithText(FilledButton, '打开完整日记'), findsNothing);
+    await tester.tap(title);
     await _settle(tester);
     expect(find.widgetWithText(FilledButton, '打开完整日记'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭'));
     await _settle(tester);
+    expect(find.text('测试网络故障'), findsNothing);
     await tester.tap(find.descendant(
       of: find.byKey(const PageStorageKey('queue-record-untitled')),
       matching: find.byIcon(Icons.expand_more),
@@ -1994,6 +2239,39 @@ void main() {
     await _settle(tester);
     expect(find.text('测试网络故障'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AI task queue can run a retry before its countdown expires',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'ai.useOfficial': false});
+    const queue = AiAnalysisQueueRepository();
+    final day = DateTime(2026, 7, 7);
+    final entry = DiaryEntry(
+      id: 'queue-retry-now',
+      date: day,
+      createdAt: day,
+      updatedAt: day,
+      content: '等待重试的记录',
+      location: '',
+      weather: '',
+      temperature: '',
+    );
+    await const DiaryRepository().saveEntry(entry);
+    final job = await queue.enqueueEmbeddingRebuildEntry(entry);
+    await queue.saveJob(job.copyWith(
+      state: AiAnalysisJobState.incomplete,
+      retryCount: 3,
+      nextRetryAt: DateTime.now().add(const Duration(hours: 1)),
+    ));
+    await tester.pumpWidget(const MaterialApp(home: AiTaskQueuePage()));
+    await _settle(tester);
+    expect(find.text('等待自动重试'), findsOneWidget);
+    await tester.tap(find.text('立即重试'));
+    await _settle(tester);
+    expect(find.text('等待自动重试'), findsNothing);
+    final completed = await queue.getJob(job.id);
+    expect(completed?.state, AiAnalysisJobState.completed);
+    expect(completed?.retryCount, 3);
   });
 
   testWidgets('AI task queue page shows unified queue progress',
@@ -2131,6 +2409,19 @@ void main() {
         closeTo(captions[2].dx - captions[1].dx, .01));
     final arrows = find.descendant(of: task, matching: find.byType(ClipPath));
     expect(arrows, findsNWidgets(7));
+    expect(
+        find.descendant(of: task, matching: find.text('分析日记')), findsOneWidget);
+    expect(find.descendant(of: task, matching: find.text('等待确认任务状态')),
+        findsOneWidget);
+    addTearDown(() => AiQueueProgressBus.clear('active-one'));
+    AiQueueProgressBus.report(
+        'active-one', 'generatingInsight', '正在准备相关资料', 0, 0);
+    await tester.pump();
+    expect(find.textContaining('正在准备相关资料 · 已用时'), findsOneWidget);
+    AiQueueProgressBus.report(
+        'active-one', 'generatingInsight', '正在请求 AI 分析', 0, 0);
+    await tester.pump();
+    expect(find.textContaining('正在请求 AI 分析 · 已用时'), findsOneWidget);
     final firstSize = tester.getSize(arrows.first);
     final firstPath =
         tester.widget<ClipPath>(arrows.first).clipper!.getClip(firstSize);
@@ -2849,6 +3140,56 @@ void main() {
     expect(find.text('散步有时能帮助缓解压力。'), findsOneWidget);
   });
 
+  testWidgets('memory page can merge and undo without replacing source records',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final date = DateTime(2025, 1, 1);
+    const repository = MemoryRepository();
+    for (final label in ['散步之后', '散步时']) {
+      await const DiaryRepository().saveEntry(DiaryEntry(
+        id: label,
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        content: label,
+        location: '',
+        weather: '',
+        temperature: null,
+      ));
+      await repository.saveMemory(MemoryEntry(
+        id: label,
+        sourceEntryId: label,
+        date: date,
+        createdAt: date,
+        summary: label,
+        keywords: const ['散步'],
+        emotion: '',
+        people: const [],
+        tags: [label],
+      ));
+    }
+    await tester.pumpWidget(const MaterialApp(home: MemoryManagementPage()));
+    await _settle(tester);
+    await tester.tap(find.byTooltip('记忆操作').first);
+    await _settle(tester);
+    await tester.tap(find.text('与相似记忆合并'));
+    await _settle(tester);
+    final candidate = find.descendant(
+        of: find.byType(AlertDialog), matching: find.byType(ListTile));
+    expect(candidate, findsOneWidget);
+    await tester.tap(candidate);
+    await _settle(tester);
+    await tester.tap(find.widgetWithText(FilledButton, '合并召回'));
+    await _settle(tester);
+    expect(await repository.listUsableMemories(), hasLength(1));
+    expect(await repository.listMemories(), hasLength(2));
+    await tester.tap(find.byTooltip('记忆操作').first);
+    await _settle(tester);
+    await tester.tap(find.text('撤销合并'));
+    await _settle(tester);
+    expect(await repository.listUsableMemories(), hasLength(2));
+  });
+
   testWidgets('memory page keeps lifecycle metrics out of normal mode',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -3231,6 +3572,157 @@ void main() {
     expect(find.textContaining('已有日记内容'), findsOneWidget);
   });
 
+  testWidgets(
+      'diary reader copies only the opened diary summary in developer mode',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'settings.developerMode': true});
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    final date = DateTime(2026, 7, 3);
+    final entry = DiaryEntry(
+      id: 'copy-historical-summary',
+      date: date,
+      createdAt: date,
+      updatedAt: date,
+      content: '这段原始正文与摘要分开。',
+      location: '',
+      weather: '',
+      temperature: '',
+    );
+    await const DiaryRepository().saveEntry(entry);
+    const service = EntrySummaryService();
+    final summary = service.buildSummary(entry, service.buildSegments(entry));
+    await const EntrySummaryRepository().saveSummary(summary.copyWith(
+      brief: '历史日记的摘要。',
+      importantQuotes: const ['今天开始画画。'],
+    ));
+
+    await tester.pumpWidget(MaterialApp(
+      onGenerateRoute: (_) => MaterialPageRoute(
+        settings: RouteSettings(arguments: entry.id),
+        builder: (_) => const DiaryEditPage(),
+      ),
+    ));
+    await _settle(tester);
+    final copy = find.byTooltip('复制日记摘要');
+    await tester.ensureVisible(copy);
+    final refresh = find.byTooltip('重新分析');
+    expect(refresh, findsOneWidget);
+    expect(tester.getCenter(copy).dx, lessThan(tester.getCenter(refresh).dx));
+    await tester.tap(copy);
+    await tester.pump();
+    expect(copied, startsWith('日记摘要 · 2026-07-03'));
+    expect(copied, contains('历史日记的摘要。'));
+    expect(copied, contains('日记引文\n- 今天开始画画。'));
+    expect(copied, contains('entry:copy-historical-summary'));
+  });
+
+  testWidgets('diary reader selects text, pages, and edits at the tapped caret',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final date = DateTime(2026, 7, 3);
+    const firstLine = 'Opening';
+    const heading = 'Second paragraph';
+    for (final (id, title, content) in [
+      ('gesture-first', 'First diary', '$firstLine\n# $heading'),
+      ('gesture-next', 'Next diary', 'Other entry'),
+    ]) {
+      await const DiaryRepository().saveEntry(DiaryEntry(
+        id: id,
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        content: content,
+        title: title,
+        location: '家',
+        weather: '晴',
+        temperature: '26',
+      ));
+    }
+    await tester.pumpWidget(MaterialApp(
+      onGenerateRoute: AppRoutes.onGenerateRoute,
+      home: Scaffold(body: Builder(builder: (context) {
+        return TextButton(
+          onPressed: () => Navigator.of(context).pushNamed(
+            AppRoutes.diaryEditPath('gesture-first'),
+            arguments: const DiaryReadingSequence(
+              'gesture-first',
+              ['gesture-first', 'gesture-next'],
+            ),
+          ),
+          child: const Text('打开日记'),
+        );
+      })),
+    ));
+
+    final open = find.text('打开日记');
+    await tester.tap(open);
+    await _settle(tester);
+
+    RenderParagraph paragraph(String text) => tester.renderObject(
+          find.descendant(of: find.text(text), matching: find.byType(RichText)),
+        );
+    Future<void> doubleTapAt(String text, int offset,
+        {PointerDeviceKind kind = PointerDeviceKind.touch}) async {
+      final render = paragraph(text);
+      final glyph = render
+          .getBoxesForSelection(TextSelection(
+            baseOffset: offset,
+            extentOffset: offset + 1,
+          ))
+          .single;
+      final point = render.localToGlobal(
+          Offset(glyph.left + 1, (glyph.top + glyph.bottom) / 2));
+      await tester.tapAt(point, kind: kind);
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.tapAt(point, kind: kind);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.longPress(find.text(firstLine));
+    await tester.pumpAndSettle();
+    expect(paragraph(firstLine).selections, isNotEmpty);
+    expect(find.byType(TextField), findsNothing);
+    tester.state<SelectableRegionState>(find.byType(SelectableRegion))
+        .clearSelection();
+    await tester.pumpAndSettle();
+
+    await tester.drag(find.text(firstLine), const Offset(-500, 0));
+    await _settle(tester);
+    expect(find.text('Next diary').hitTestable(), findsOneWidget);
+    await tester.drag(find.text('Other entry'), const Offset(500, 0),
+        kind: PointerDeviceKind.mouse);
+    await _settle(tester);
+    expect(find.text('First diary').hitTestable(), findsOneWidget);
+
+    await doubleTapAt('First diary', 3, kind: PointerDeviceKind.mouse);
+    final titleField = tester.widget<TextField>(find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField && widget.controller?.text == 'First diary'));
+    expect(titleField.focusNode!.hasFocus, isTrue);
+    expect(titleField.controller!.selection.baseOffset, 3);
+    expect(titleField.controller!.selection.isCollapsed, isTrue);
+    await tester.tap(find.byTooltip('返回'));
+    await _settle(tester);
+    await tester.tap(open);
+    await _settle(tester);
+
+    await doubleTapAt(heading, 4);
+    final bodyField = tester.widget<TextField>(find.byWidgetPredicate(
+        (widget) => widget is TextField && widget.maxLines == null));
+    expect(bodyField.focusNode!.hasFocus, isTrue);
+    expect(bodyField.controller!.selection.baseOffset, firstLine.length + 7);
+    expect(bodyField.controller!.selection.isCollapsed, isTrue);
+  });
+
   testWidgets('diary reader explains persisted AI waiting status',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
@@ -3269,6 +3761,11 @@ void main() {
 
   testWidgets('diary reader refreshes AI status until insight is ready',
       (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 540);
+    tester.view.padding = const FakeViewPadding(bottom: 24);
+    tester.view.viewPadding = const FakeViewPadding(bottom: 24);
+    addTearDown(tester.view.reset);
     SharedPreferences.setMockInitialValues({});
     final date = DateTime(2026, 7, 3);
     const entryId = 'editor-ai-polling-status';
@@ -3330,6 +3827,24 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('正在分析这篇日记'), findsNothing);
+
+    final feedback = find.byType(AiFeedbackBar);
+    await tester.ensureVisible(feedback);
+    await tester.pumpAndSettle();
+    final viewport =
+        find.ancestor(of: feedback, matching: find.byType(ListView));
+    final viewportRect = tester.getRect(viewport);
+    final editButtonRect = tester.getRect(find.byType(FloatingActionButton));
+    expect(
+        tester.getRect(feedback).right, closeTo(viewportRect.right - 22, 0.1));
+    expect(viewportRect.bottom, lessThan(editButtonRect.top));
+    expect(find.text('有帮助').hitTestable(), findsOneWidget);
+    final refresh = find.byTooltip('重新分析');
+    expect(refresh.hitTestable(), findsOneWidget);
+    expect(tester.getCenter(refresh).dx,
+        lessThan(tester.getCenter(find.text('有帮助')).dx));
+    expect(find.byTooltip('复制日记摘要'), findsNothing);
+    expect(find.text('不准确').hitTestable(), findsOneWidget);
   });
 
   testWidgets('diary editor queues AI pipeline when leaving with saved content',
@@ -3710,6 +4225,24 @@ void main() {
     expect(find.text('证据来源'), findsOneWidget);
     expect(find.textContaining('current_entry:relationship-evidence'),
         findsOneWidget);
+  });
+
+  testWidgets(
+      'date review opens sourced diaries without calling semantic search',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await _seedSearchEntry();
+    await tester.pumpWidget(const MaterialApp(home: SearchPage()));
+    await tester.enterText(find.byType(SearchBar), '散步');
+    await tester.tap(find.byTooltip('按日期回看'));
+    await _settle(tester);
+    expect(find.text('代表日记'), findsOneWidget);
+    final source = find.descendant(
+        of: find.byType(AlertDialog), matching: find.byType(DiaryPreviewLink));
+    expect(source, findsOneWidget);
+    await tester.tap(source);
+    await _settle(tester);
+    expect(find.text('打开完整日记'), findsOneWidget);
   });
 
   testWidgets('search hides debug scores outside developer mode',
@@ -4385,7 +4918,8 @@ void main() {
 
     final entries = await _withBackgroundWork(
         tester, () => const DiaryRepository().listEntries());
-    final jobs = await const AiAnalysisQueueRepository().listJobs();
+    final jobs = await _withBackgroundWork(
+        tester, () => const AiAnalysisQueueRepository().listJobs());
 
     expect(
       entries.where((entry) => entry.id.startsWith('dev-seed-')).length,
@@ -5046,7 +5580,8 @@ void main() {
 }
 
 class _ControllableCompanionAnswerService extends CompanionAnswerService {
-  _ControllableCompanionAnswerService();
+  _ControllableCompanionAnswerService({this.interpretations = const []});
+  final List<String> interpretations;
   int requests = 0;
 
   final Completer<void> _completer = Completer<void>();
@@ -5067,20 +5602,23 @@ class _ControllableCompanionAnswerService extends CompanionAnswerService {
       detail: '睡眠；工作节奏',
     ));
     await _completer.future;
-    return const CompanionAnswer(
+    return CompanionAnswer(
       answer: '你最近反复提到睡眠和工作节奏，可以先从今晚的休息开始。',
       followUp: '要不要继续看看这些担心最早从什么时候开始？',
       usedFallback: false,
-      sources: [
+      interpretations: interpretations,
+      sources: const [
         CompanionAnswerSource(
           title: '7月3日日记',
           reason: '提到睡眠和工作节奏',
           score: 8,
           sourceType: 'entry',
           sourceId: 'companion-diary-source',
+          diaryDate: '2026-07-03',
+          originalExcerpt: '那天我把工作时段和休息分开。\n```',
         ),
       ],
-      researchSteps: [
+      researchSteps: const [
         CompanionResearchStep(
           title: '检索基础资料',
           status: '完成',

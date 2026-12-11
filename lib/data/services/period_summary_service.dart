@@ -11,6 +11,8 @@ import '../models/period_summary.dart';
 import '../models/stone_task.dart';
 import '../repositories/ai_prompt_trace_repository.dart';
 import '../repositories/insight_repository.dart';
+import '../repositories/diary_repository.dart';
+import '../repositories/memory_repository.dart';
 import '../repositories/period_summary_repository.dart';
 import '../repositories/stone_task_repository.dart';
 import '../utils/ai_source_formatter.dart';
@@ -23,6 +25,10 @@ class PeriodSummaryInputsChanged implements Exception {
   const PeriodSummaryInputsChanged();
 }
 
+class _ContinuityLinksMissing extends FormatException {
+  const _ContinuityLinksMissing() : super('周期总结正文缺少可核对的跨期来源');
+}
+
 class PeriodSummaryService {
   const PeriodSummaryService({
     AiContextBuilder? contextBuilder,
@@ -32,6 +38,7 @@ class PeriodSummaryService {
     PeriodSummaryRepository? periodSummaryRepository,
     StoneTaskRepository? stoneTaskRepository,
     EntrySummaryService? entrySummaryService,
+    DiaryRepository? diaryRepository,
   })  : _contextBuilder = contextBuilder ?? const AiContextBuilder(),
         _client = client ?? const AiClientService(),
         _promptTraceRepository =
@@ -42,7 +49,8 @@ class PeriodSummaryService {
         _stoneTaskRepository =
             stoneTaskRepository ?? const StoneTaskRepository(),
         _entrySummaryService =
-            entrySummaryService ?? const EntrySummaryService();
+            entrySummaryService ?? const EntrySummaryService(),
+        _diaryRepository = diaryRepository ?? const DiaryRepository();
 
   final AiContextBuilder _contextBuilder;
   final AiClientService _client;
@@ -51,6 +59,7 @@ class PeriodSummaryService {
   final PeriodSummaryRepository _periodSummaryRepository;
   final StoneTaskRepository _stoneTaskRepository;
   final EntrySummaryService _entrySummaryService;
+  final DiaryRepository _diaryRepository;
 
   Future<PeriodSummary> buildMonthSummary(
     DateTime month,
@@ -122,6 +131,19 @@ class PeriodSummaryService {
         currentEntryCount: status?.currentEntryCount ?? 0,
       ));
     });
+    final historicalSummaries =
+        await _historicalSummariesForPeriod(type: type, start: start);
+    final priorEntries = (await _diaryRepository.entriesBetween(
+            type == PeriodSummaryType.year
+                ? DateTime(start.year - 1)
+                : start.subtract(const Duration(days: 366)),
+            start))
+        .where((entry) =>
+            entry.date.isBefore(start) && entry.content.trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) => b.date.compareTo(a.date));
+    final quietThreads = _quietThreads(start, entries, priorEntries,
+        historicalSummaries, context.relationshipProfiles);
     try {
       final summary = await _buildAiSummary(
         id: id,
@@ -130,6 +152,9 @@ class PeriodSummaryService {
         end: end,
         entries: entries,
         context: context,
+        historicalSummaries: historicalSummaries,
+        priorEntries: priorEntries,
+        quietThreads: quietThreads,
       );
       await _publishSummary(
           summary,
@@ -150,6 +175,7 @@ class PeriodSummaryService {
         entries: entries,
         context: context,
         fallbackReason: error.message,
+        quietThreads: quietThreads,
       );
       await _publishSummary(
           summary,
@@ -170,6 +196,7 @@ class PeriodSummaryService {
         entries: entries,
         context: context,
         fallbackReason: error.message,
+        quietThreads: quietThreads,
       );
       await _publishSummary(
           summary,
@@ -202,16 +229,50 @@ class PeriodSummaryService {
     required DateTime end,
     required List<DiaryEntry> entries,
     required AiContextPackage context,
+    required List<PeriodSummary> historicalSummaries,
+    required List<DiaryEntry> priorEntries,
+    required List<String> quietThreads,
   }) async {
     final systemPrompt =
         '你是拾年的周期总结助手。你必须基于当期日记摘要和代表性来源生成阶段回望，再谨慎参考以“我”为中心的用户画像、历史周期总结、关系档案、相关记忆和成长线索。你可以借鉴心理学、社会学和发展研究中的成熟观察维度，但必须由当期材料和用户处境决定采用哪些维度；不能固定套模板、做诊断、贴标签或虚构事实。若当期材料出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，用户关怀优先于成长总结：不要把痛苦包装成成长，先提示现实支持和安全资源。输出必须是 JSON。';
     final monthlySummaries = type == PeriodSummaryType.year
         ? await _monthSummariesForYear(entries)
         : const <PeriodSummary>[];
-    final historicalSummaries = await _historicalSummariesForPeriod(
-      type: type,
-      start: start,
-    );
+    final links = <String, String>{
+      for (final previous in historicalSummaries)
+        formatAiSourceId('period_summary', previous.id):
+            _historicalSummaryPromptLines([previous]),
+      for (final result in context.relatedMemories)
+        if (result.memory.date.isBefore(start))
+          formatAiSourceId('memory', result.memory.id): _memoryLine(result),
+      if (entries.length <= 5)
+        for (final entry in priorEntries.take(8))
+          formatAiSourceId('entry', entry.id): _entryIndexLine(entry),
+    };
+    final minimumLinks =
+        links.length.clamp(0, type == PeriodSummaryType.month ? 2 : 1);
+    final historicalEntryIds = <String, List<String>>{
+      for (final previous in historicalSummaries)
+        formatAiSourceId('period_summary', previous.id):
+            previous.representativeEntryIds.take(3).toList(),
+      for (final result in context.relatedMemories)
+        if (result.memory.date.isBefore(start))
+          formatAiSourceId('memory', result.memory.id): {
+            result.memory.sourceEntryId,
+            ...result.memory.evidenceEntryIds,
+          }.take(3).toList(),
+      for (final entry in priorEntries)
+        formatAiSourceId('entry', entry.id): [entry.id],
+    };
+    final historicalEntries = {
+      for (final entry in await _diaryRepository.getEntriesByIds(
+        historicalEntryIds.values.expand((ids) => ids).toSet(),
+      ))
+        if (entry.date.isBefore(start)) entry.id: entry,
+    };
+    final rawEntries = _directPeriodEntries(entries);
+    final correction =
+        await const MemoryRepository().getUserCorrection('period:$id');
     final userPrompt = _buildPrompt(
       type: type,
       start: start,
@@ -220,40 +281,61 @@ class PeriodSummaryService {
       context: context,
       monthlySummaries: monthlySummaries,
       historicalSummaries: historicalSummaries,
+      continuitySources: links,
+      minimumLinks: minimumLinks,
+      quietThreads: quietThreads,
+      rawEntries: rawEntries,
+      userCorrection: correction?.summary ?? '',
     );
-    await _savePromptTrace(
-      id: id,
-      contextSummary: context.debugSummary,
-      systemPrompt: systemPrompt,
-      userPrompt: userPrompt,
-    );
-    final jsonText = await _client.completeJson(
-      systemPrompt: systemPrompt,
-      userPrompt: userPrompt,
-      maxTokens: type == PeriodSummaryType.year ? 2200 : 1600,
-    );
-    await _savePromptTrace(
-      id: id,
-      contextSummary: context.debugSummary,
-      systemPrompt: systemPrompt,
-      userPrompt: userPrompt,
-      rawResponse: jsonText,
-    );
-    final decoded = jsonDecode(jsonText);
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('周期总结 JSON 必须是对象');
+    Future<PeriodSummary> generate(String prompt) async {
+      await _savePromptTrace(
+        id: id,
+        contextSummary: context.debugSummary,
+        systemPrompt: systemPrompt,
+        userPrompt: prompt,
+      );
+      final jsonText = await _client.completeJson(
+        systemPrompt: systemPrompt,
+        userPrompt: prompt,
+        maxTokens: type == PeriodSummaryType.year ? 2800 : 2200,
+      );
+      await _savePromptTrace(
+        id: id,
+        contextSummary: context.debugSummary,
+        systemPrompt: systemPrompt,
+        userPrompt: prompt,
+        rawResponse: jsonText,
+      );
+      final decoded = jsonDecode(jsonText);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('周期总结 JSON 必须是对象');
+      }
+      return _parseAiSummary(
+        id: id,
+        type: type,
+        start: start,
+        end: end,
+        entries: entries,
+        context: context,
+        monthlySummaries: monthlySummaries,
+        historicalSummaries: historicalSummaries,
+        continuitySources: links,
+        minimumLinks: entries.isEmpty ? 0 : minimumLinks,
+        quietThreads: quietThreads,
+        rawEntries: rawEntries,
+        historicalEntryIds: historicalEntryIds,
+        historicalEntries: historicalEntries,
+        json: decoded,
+      );
     }
-    return _parseAiSummary(
-      id: id,
-      type: type,
-      start: start,
-      end: end,
-      entries: entries,
-      context: context,
-      monthlySummaries: monthlySummaries,
-      historicalSummaries: historicalSummaries,
-      json: decoded,
-    );
+
+    try {
+      return await generate(userPrompt);
+    } on _ContinuityLinksMissing {
+      return generate('$userPrompt\n\n上次回复缺少有效的跨期或原文证据。'
+          '请核对 context_links 的历史 ID 和 record_links 的当期原文 ID，'
+          '并满足本层的证据数量与时间跨度。');
+    }
   }
 
   Future<PeriodSummary> _buildLocalSummary({
@@ -264,6 +346,7 @@ class PeriodSummaryService {
     required List<DiaryEntry> entries,
     required AiContextPackage context,
     String? fallbackReason,
+    List<String> quietThreads = const [],
   }) async {
     final contextEntryIds =
         context.periodEntries.map((entry) => entry.id).toSet();
@@ -366,6 +449,7 @@ class PeriodSummaryService {
       generator:
           fallbackReason == null ? 'local-aggregate-v1' : 'local-fallback-v1',
       coveredEntryIds: entries.map((entry) => entry.id).toList(),
+      quietThreads: quietThreads,
       relationshipHighlights:
           _uniqueTake(relationshipHighlights, limit: 5).toList(),
       stoneHighlights: stoneHighlights,
@@ -390,12 +474,91 @@ class PeriodSummaryService {
     required AiContextPackage context,
     required List<PeriodSummary> monthlySummaries,
     required List<PeriodSummary> historicalSummaries,
+    required Map<String, String> continuitySources,
+    required int minimumLinks,
+    required List<String> quietThreads,
+    required Map<String, DiaryEntry> rawEntries,
+    required Map<String, List<String>> historicalEntryIds,
+    required Map<String, DiaryEntry> historicalEntries,
     required Map<String, dynamic> json,
   }) {
     final brief = _stringValue(json['brief']).trim();
     if (brief.isEmpty && entries.isNotEmpty) {
       throw const FormatException('AI 周期总结缺少 brief');
     }
+    final linkedParagraphs = <PeriodPassage>[];
+    final primaryParagraphs = <PeriodPassage>[];
+    final usedIds = <String>{};
+    final usedRaw = <String>{};
+    final versions = <String, DateTime>{};
+    final records = json['record_links'];
+    if (records is List) {
+      for (final item in records.whereType<Map>().take(6)) {
+        final text = _stringValue(item['text']).trim();
+        final refs = _stringList(item['source_ids']).toSet();
+        if (text.isEmpty || refs.isEmpty || !refs.every(rawEntries.containsKey))
+          continue;
+        usedRaw.addAll(refs);
+        primaryParagraphs.add(PeriodPassage(text: text, entryIds: [
+          for (final ref in refs) rawEntries[ref]!.id,
+        ]));
+      }
+    }
+    final links = json['context_links'];
+    if (links is List) {
+      for (final link in links.whereType<Map>().take(3)) {
+        final text = _stringValue(link['text']).trim();
+        final refs = _stringList(link['source_ids']).toSet();
+        final historical = refs.where(continuitySources.containsKey).toSet();
+        final current = refs.where(rawEntries.containsKey).toSet();
+        if (text.isEmpty ||
+            historical.isEmpty ||
+            current.isEmpty ||
+            refs.length != historical.length + current.length) {
+          continue;
+        }
+        if (linkedParagraphs.any((item) => item.text == text)) continue;
+        usedIds.addAll(historical);
+        usedRaw.addAll(current);
+        final linkedEntries = historical
+            .expand((ref) => historicalEntryIds[ref] ?? const <String>[])
+            .where(historicalEntries.containsKey)
+            .toSet();
+        linkedParagraphs.add(PeriodPassage(text: text, entryIds: [
+          for (final ref in current) rawEntries[ref]!.id,
+          ...linkedEntries,
+        ]));
+        for (final entryId in linkedEntries) {
+          versions[entryId] = historicalEntries[entryId]!.updatedAt;
+        }
+      }
+    }
+    final rawDates = rawEntries.values.map((entry) => entry.dayKey).toSet();
+    final citedDates = usedRaw.map((ref) => rawEntries[ref]!.dayKey).toSet();
+    final months = rawDates.map((date) => date.substring(0, 7)).toSet();
+    final citedMonths = citedDates.map((date) => date.substring(0, 7)).toSet();
+    final sufficientYearEvidence = type != PeriodSummaryType.year ||
+        entries.isEmpty ||
+        (usedRaw.length * 10 >= (usedRaw.length + usedIds.length) * 3 &&
+            citedDates.length >= rawDates.length.clamp(0, 2) &&
+            citedMonths.length >= months.length.clamp(0, 2));
+    if (usedIds.length < minimumLinks ||
+        (rawEntries.isNotEmpty && primaryParagraphs.isEmpty) ||
+        !sufficientYearEvidence) {
+      throw const _ContinuityLinksMissing();
+    }
+    for (final ref in usedRaw) {
+      final entry = rawEntries[ref]!;
+      versions[entry.id] = entry.updatedAt;
+    }
+    final passages = type == PeriodSummaryType.year
+        ? [...linkedParagraphs, ...primaryParagraphs]
+        : [...primaryParagraphs, ...linkedParagraphs];
+    final closing = _stringValue(json['outlook']).trim();
+    final verifiedClosing = RegExp(r'“([^”]+)”|「([^」]+)」')
+        .allMatches(closing)
+        .every((quote) => entries
+            .any((entry) => entry.content.contains(quote[1] ?? quote[2]!)));
     return PeriodSummary(
       id: id,
       type: type,
@@ -403,7 +566,11 @@ class PeriodSummaryService {
       endDate: end,
       generatedAt: DateTime.now(),
       entryCount: entries.length,
-      brief: brief.isEmpty ? _emptyBrief(type, start) : brief,
+      brief: brief.isEmpty
+          ? _emptyBrief(type, start)
+          : passages.isEmpty
+              ? brief
+              : passages.map((item) => item.text).join('\n\n'),
       themes: _stringList(json['themes']).take(8).toList(growable: false),
       emotions: _stringList(json['emotions']).take(5).toList(growable: false),
       representativeEntryIds: _representativeIds(
@@ -420,9 +587,13 @@ class PeriodSummaryService {
       stoneHighlights: _stringList(json['stone_highlights']).take(5).toList(),
       growthHighlights: _stringList(json['growth_highlights']).take(6).toList(),
       notableChanges: _stringList(json['notable_changes']).take(6).toList(),
-      outlook: _stringValue(json['outlook']),
+      outlook: verifiedClosing ? closing : '',
       contextDebugSummary: context.debugSummary,
+      quietThreads: quietThreads,
+      passages: passages,
+      passageSourceVersions: versions,
       contextSourceLines: [
+        for (final id in usedIds) '正文接续来源 $id',
         ..._monthlySummarySourceLines(monthlySummaries),
         ..._historicalSummarySourceLines(historicalSummaries),
         ..._periodContextSourceLines(context),
@@ -438,6 +609,11 @@ class PeriodSummaryService {
     required AiContextPackage context,
     required List<PeriodSummary> monthlySummaries,
     required List<PeriodSummary> historicalSummaries,
+    required Map<String, String> continuitySources,
+    required int minimumLinks,
+    required List<String> quietThreads,
+    required Map<String, DiaryEntry> rawEntries,
+    required String userCorrection,
   }) {
     final isYear = type == PeriodSummaryType.year;
     final label = isYear ? '${start.year}年' : '${start.year}年${start.month}月';
@@ -446,18 +622,23 @@ class PeriodSummaryService {
 输出 JSON 格式：
 {
   "brief": "${isYear ? '350字以内，像年度回望，强调阶段主线、转折、成长和仍未完成的问题' : '220字以内，像月度回顾，强调这个月具体发生了什么、状态变化、关系温度和重要线索'}",
+  "record_links": [{"text":"正文段落。月总结写基调和本月值得回看的一刻；年总结写阶段之间的接续与变化。", "source_ids":["至少一个当期直取原文 ID"]}],
+  "context_links": [{"text":"直接放进正文的跨期段落。写清过去记录、本期对应证据或本期未提及，以及能得出什么。", "source_ids":["跨期来源清单的 ID", "可核对本期情况的直取原文 ID"]}],
   "themes": ["主题词"],
   "emotions": ["情绪词"],
   "growth_highlights": ["有证据支撑的成长、恢复、尝试、力量来源或新的理解"],
   "notable_changes": ["和过去相比的变化，必须有来源支撑"],
   "relationship_highlights": ["重要关系互动变化"],
   "stone_highlights": ["成长线索、微小变化或可延续的经验，不写任务完成率"],
-  "outlook": "${isYear ? '下一年的温和提醒，80字以内' : '下个月的温和提醒，60字以内'}",
+  "outlook": "可留空。适合时用一条本期原话或一个具体意象收尾，原话须逐字相符，不劝导或布置记录任务。",
   "representative_entry_ids": ["只能填下方出现过的 entry id"]
 }
 
 周期：${_dateLabel(start)} 至 ${_dateLabel(end)}
 日记数量：${entries.length}
+
+作者对本期总结的修正或补充：
+${userCorrection.isEmpty ? '无' : userCorrection}
 
 ${isYear ? _yearInstruction() : _monthInstruction()}
 
@@ -465,6 +646,17 @@ ${isYear ? '已生成月度总结：\n${_monthlySummaryPromptLines(monthlySummar
 
 历史周期参考：
 ${_historicalSummaryPromptLines(historicalSummaries)}
+
+跨期来源清单（context_links 的 source_ids 只能用每行开头的中括号内 ID）：
+${continuitySources.entries.map((item) => '[${item.key}] ${item.value}').join('\n')}
+至少使用 $minimumLinks 条不同的跨期来源（本期无日记时可以留空）。这些段落会直接合入正文，围绕同一线索交代前后区别；无需在 brief 重复段落。
+
+当期直取原文（直接读取日记的片段，无摘要改写）：
+${rawEntries.entries.map((item) => '[${item.key}] ${_dateLabel(item.value.date)}｜${_directExcerpt(item.value.content)}').join('\n')}
+${isYear ? '原文 ID 至少占实际引用的三成。资料有两个以上有记录的月份时引用至少两个不同月份，否则尽量引用不同的记录日期。年总结从 context_links 接续段落起笔。' : 'record_links 用当期原文交代基调以及一个值得回看的时刻。'}
+
+本地核对出的沉默线索（仅表示本期有记载的日记中没再次出现）：
+${quietThreads.isEmpty ? '无或证据不足' : quietThreads.join('\n')}
 
 当期日记摘要：
 ${context.periodSummaries.isEmpty ? _rawEntryLines(entries) : context.periodSummaries.map(_periodSummaryLine).join('\n')}
@@ -508,11 +700,91 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
 15. 不要编造没有出现过的人、地点、事件、节日或趋势。''';
   }
 
+  Map<String, DiaryEntry> _directPeriodEntries(List<DiaryEntry> entries) {
+    final distinctDays = <String>{};
+    final ordered = entries
+        .where((entry) =>
+            entry.content.trim().isNotEmpty && distinctDays.add(entry.dayKey))
+        .toList();
+    final selected = ordered.length <= 12
+        ? ordered
+        : List.generate(12,
+            (index) => ordered[(index * (ordered.length - 1) / 11).round()]);
+    return {
+      for (final entry in selected) formatAiSourceId('entry', entry.id): entry
+    };
+  }
+
+  String _directExcerpt(String text) {
+    final runes = text.trim().runes.toList();
+    if (runes.length <= 420) return String.fromCharCodes(runes);
+    return '${String.fromCharCodes(runes.take(285))} […] ${String.fromCharCodes(runes.skip(runes.length - 135))}';
+  }
+
   String _monthInstruction() =>
-      '月度定位：帮助用户看清这个月的生活纹理，包括具体事件、情绪潮汐、关注点变化、关系温度、反复出现的模式，以及可以轻轻带到下个月的一两个线索。';
+      '月度定位：写这个月哪些已有线索得到新证据、改变或没有再被写到。用具体日记细节与前期对照。本期记录少时仍放回前后月份理解，并把有限记录与现实变化分开。';
 
   String _yearInstruction() =>
-      '年度定位：优先参考已生成的月度总结和高重要度日记摘要，把一年写成阶段变化、转折、力量来源、模式陷阱、突破时刻和未完成问题，而不是 12 个月流水账。';
+      '年度定位：从上一年留下的未完成问题或跨年线索起笔，写出本年的阶段轨迹、转折、延续与中断。某个问题没再被记下时，保留它是否解决的未知。记录方式的改变只用日记实际覆盖的时期来说明。';
+
+  List<String> _quietThreads(
+    DateTime start,
+    List<DiaryEntry> entries,
+    List<DiaryEntry> priorEntries,
+    List<PeriodSummary> historicalSummaries,
+    List<RelationshipProfile> relationships,
+  ) {
+    final observed =
+        entries.where((entry) => entry.content.trim().isNotEmpty).toList();
+    if (observed.isEmpty || priorEntries.isEmpty) return const [];
+    final candidates = <String, Set<String>>{
+      for (final person in relationships)
+        person.personName: {person.personName, ...person.names},
+    };
+    for (final summary in historicalSummaries.reversed) {
+      for (final theme in summary.themes.take(8)) {
+        final label = theme.trim();
+        if (label.runes.length >= 2 &&
+            label.runes.length <= 14 &&
+            !RegExp(r'[。！？；，、\n]').hasMatch(label)) {
+          candidates.putIfAbsent(label, () => {label});
+        }
+      }
+    }
+    final recordedDays = observed.map((entry) => entry.dayKey).toSet().length;
+    final result = <String>[];
+    for (final candidate in candidates.entries.take(24)) {
+      final names = candidate.value
+          .map((name) => name.trim().toLowerCase())
+          .where((name) => name.isNotEmpty)
+          .toSet();
+      bool matches(DiaryEntry entry) {
+        final text = '${entry.title ?? ''}\n${entry.content}'.toLowerCase();
+        return names.any(text.contains);
+      }
+
+      if (observed.any(matches)) continue;
+      final history = priorEntries
+          .where((entry) => entry.date.isBefore(start) && matches(entry))
+          .toList();
+      final priorDays = history.map((entry) => entry.dayKey).toSet();
+      if (priorDays.length < 2) continue;
+      history.sort((a, b) => b.date.compareTo(a.date));
+      final last = history.first;
+      final after = [...priorEntries, ...observed]
+          .map((entry) => entry.dayKey)
+          .where((day) => day.compareTo(last.dayKey) > 0)
+          .toSet()
+          .toList()
+        ..sort();
+      result.add('${candidate.key} · 对照期在 ${priorDays.length} 个有记录的日期出现，'
+          '上次见于 ${_dateLabel(last.date)}（${formatAiSourceId('entry', last.id)}）；'
+          '${after.isEmpty ? '' : '之后从 ${after.first} 起的现有记录未再匹配；'}'
+          '本期 $recordedDays 个有记录的日期里未再次出现。');
+      if (result.length == 6) break;
+    }
+    return result;
+  }
 
   Future<List<PeriodSummary>> _monthSummariesForYear(
       List<DiaryEntry> entries) async {
@@ -537,7 +809,12 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
     required PeriodSummaryType type,
     required DateTime start,
   }) async {
-    final all = await _periodSummaryRepository.listSummaries();
+    final staleIds = (await _periodSummaryRepository.listStatuses())
+        .where((status) => status.needsUpdate)
+        .map((status) => status.id)
+        .toSet();
+    final all = (await _periodSummaryRepository.listSummaries())
+        .where((summary) => !staleIds.contains(summary.id));
     final currentId = type == PeriodSummaryType.month
         ? PeriodSummaryRepository.monthId(start)
         : PeriodSummaryRepository.yearId(start.year);
@@ -594,6 +871,8 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
           'growth=${summary.growthHighlights.take(3).join('；')}',
         if (summary.notableChanges.isNotEmpty)
           'changes=${summary.notableChanges.take(3).join('；')}',
+        if (summary.quietThreads.isNotEmpty)
+          '未再写到=${summary.quietThreads.take(2).join('；')}',
       ].where((value) => value.trim().isNotEmpty).join(' | ');
     }).join('\n');
   }
@@ -659,9 +938,13 @@ ${context.stoneTasks.isEmpty ? '无' : context.stoneTasks.map(_stoneLine).join('
         '- ${formatAiSourceId('entry_summary', summary.entryId)}',
         'entry:${summary.entryId}',
         _dateLabel(summary.date),
-        if (summary.title.isNotEmpty) summary.title,
-        summary.brief,
-        if (summary.keyPoints.isNotEmpty)
+        if (summary.dayTitle.isNotEmpty)
+          summary.dayTitle
+        else if (summary.title.isNotEmpty)
+          summary.title,
+        summary.dayNarrative.isEmpty ? summary.brief : summary.dayNarrative,
+        if (summary.dayUserLine.isNotEmpty) '作者补写=${summary.dayUserLine}',
+        if (summary.dayNarrative.isEmpty && summary.keyPoints.isNotEmpty)
           'points=${summary.keyPoints.take(3).join('；')}',
         if (summary.topics.isNotEmpty)
           'topics=${summary.topics.take(5).join('、')}',

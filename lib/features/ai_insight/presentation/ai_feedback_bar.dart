@@ -13,11 +13,13 @@ class AiFeedbackBar extends StatefulWidget {
     super.key,
     required this.entryId,
     this.compact = false,
+    this.leadingActions = const [],
     this.onRegenerationQueued,
   });
 
   final String entryId;
   final bool compact;
+  final List<Widget> leadingActions;
   final VoidCallback? onRegenerationQueued;
 
   @override
@@ -75,6 +77,7 @@ class _AiFeedbackBarState extends State<AiFeedbackBar> {
         final value = snapshot.data?.value;
         if (widget.compact) {
           return _CompactFeedbackActions(
+            leadingActions: widget.leadingActions,
             value: value,
             onHelpful: () => _save(AiFeedbackValue.helpful),
             onInaccurate: _markInaccurate,
@@ -84,6 +87,7 @@ class _AiFeedbackBarState extends State<AiFeedbackBar> {
           spacing: 8,
           runSpacing: 8,
           children: [
+            ...widget.leadingActions,
             FilterChip(
               avatar: const Icon(Icons.thumb_up_outlined, size: 16),
               label: const Text('有帮助'),
@@ -174,12 +178,14 @@ class _InaccurateFeedbackDialogState extends State<_InaccurateFeedbackDialog> {
 
 class _CompactFeedbackActions extends StatelessWidget {
   const _CompactFeedbackActions({
+    required this.leadingActions,
     required this.value,
     required this.onHelpful,
     required this.onInaccurate,
   });
 
   final AiFeedbackValue? value;
+  final List<Widget> leadingActions;
   final VoidCallback onHelpful;
   final VoidCallback onInaccurate;
 
@@ -193,6 +199,7 @@ class _CompactFeedbackActions extends StatelessWidget {
       runSpacing: 4,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
+        ...leadingActions,
         _FeedbackTextButton(
           label: value == AiFeedbackValue.helpful ? '已标记有帮助' : '有帮助',
           color: value == AiFeedbackValue.helpful ? selectedColor : color,

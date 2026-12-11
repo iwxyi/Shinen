@@ -33,12 +33,14 @@ class AppStartupService {
     unawaited(resumeAiQueue());
   }
 
-  Future<void> resumeAiQueue() async {
+  Future<void> resumeAiQueue({bool recoverAiFailures = true}) async {
     final task = _resumeAiQueue;
     if (task != null) {
       await task();
       return;
     }
-    await const AiAnalysisQueueRunner().processUntilIdle(maxJobs: 1);
+    if (!recoverAiFailures && AiAnalysisQueueRunner.isRunning) return;
+    await const AiAnalysisQueueRunner()
+        .processUntilIdle(recoverAiFailures: recoverAiFailures);
   }
 }

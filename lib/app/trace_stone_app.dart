@@ -62,7 +62,7 @@ class _TraceStoneAppState extends State<TraceStoneApp>
     }
     if (state != AppLifecycleState.resumed) return;
     WebDavAutoSync.schedule();
-    unawaited(widget.startupService.resumeAiQueue());
+    unawaited(widget.startupService.resumeAiQueue(recoverAiFailures: false));
     unawaited(_lockGateKey.currentState?.handleResumed(DateTime.now()));
   }
 

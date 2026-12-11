@@ -162,7 +162,8 @@ class AiContextBuilder {
       projection.relationshipProfiles,
       entry.content,
     );
-    final stoneTasks = await _activeStoneTasks();
+    final stoneTasks = await _matchingStoneTasks(entry.content,
+        onlyRelevant: true, before: entry.date);
     final package = AiContextPackage(
       scenario: AiContextScenario.todayInsight,
       currentEntry: entry,
@@ -568,15 +569,28 @@ class AiContextBuilder {
         .toList(growable: false);
   }
 
-  Future<List<StoneTask>> _matchingStoneTasks(String query) async {
+  Future<List<StoneTask>> _matchingStoneTasks(String query,
+      {bool onlyRelevant = false, DateTime? before}) async {
     final tasks = await _stoneTaskRepository.listTasks();
     final queryTokens = _tokens(query);
-    if (queryTokens.isEmpty) return _activeStoneTasks();
+    if (queryTokens.isEmpty) {
+      return onlyRelevant ? const [] : _activeStoneTasks();
+    }
     final matches = tasks.where((task) {
+      if (onlyRelevant &&
+          (task.status != StoneTaskStatus.active ||
+              (before != null && task.createdAt.isAfter(before)))) {
+        return false;
+      }
+      if (onlyRelevant && task.tags.any(queryTokens.contains)) return true;
       final tokens = _tokens('${task.title} ${task.description}');
-      return queryTokens.any(tokens.contains);
+      final matching = queryTokens.where(tokens.contains);
+      return onlyRelevant
+          ? matching.any((token) => token.length >= 3) ||
+              matching.take(2).length == 2
+          : matching.isNotEmpty;
     }).toList();
-    if (matches.isEmpty) return _activeStoneTasks(limit: 3);
+    if (matches.isEmpty && !onlyRelevant) return _activeStoneTasks(limit: 3);
     return matches.take(5).toList(growable: false);
   }
 

@@ -27,3 +27,7 @@
 ## 2026-12-07 结构化聊天契约
 
 线上 OpenAPI 已更新：`AiChatRequest` 接受 `messages[]`（system/developer/user/assistant）、`response_format: {type: json_object}` 和 `max_completion_tokens`。日记整理客户端现将 system/user 提示分别发送，并请求 JSON 对象及 8192 个输出 token；普通聊天继续使用兼容的 `message` 字段。客户端仍验证 `data.content` 是可解析 JSON 对象，错误诊断记录实际请求模式及字段。契约测试确认新请求体字段齐全且不再发送旧单消息请求。
+
+## 2026-12-11 已受理的聊天请求
+
+网关用 HTTP 200 和业务码 `1409` 表示已受理。客户端从响应或网关返回的查询路径取得请求号，在当前登录会话下查询 `GET /api/ai/chat/requests/{requestId}?appId=...`。有完整结果时继续原来的 JSON 校验。`IN_PROGRESS` 和 `UNKNOWN` 在有限等待时间内只查询状态，超时或查询失败会留下请求号和已知的网关信息。

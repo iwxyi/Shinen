@@ -30,6 +30,8 @@ import 'ai_embedding_text_builder.dart';
 import 'ai_user_profile_service.dart';
 import 'period_summary_service.dart';
 
+enum _QueueJobOutcome { notClaimed, finished, workerPaused }
+
 class AiAnalysisQueueRunner {
   const AiAnalysisQueueRunner({
     AiAnalysisQueueRepository? queueRepository,
@@ -75,10 +77,12 @@ class AiAnalysisQueueRunner {
   static Future<void>? _activeRun;
   static DateTime? _activeRunStartedAt;
   static Timer? _retryTimer;
+  static int _pausedWorkers = 0;
   static const _defaultInsightStageTimeout = Duration(minutes: 3);
   static const _defaultJobExecutionTimeout = Duration(minutes: 5);
 
   static bool get isRunning => _activeRun != null;
+  static int get pausedWorkers => _pausedWorkers;
 
   static String get debugRunState {
     final startedAt = _activeRunStartedAt;
@@ -203,6 +207,7 @@ class AiAnalysisQueueRunner {
   Future<void> prepareToContinue() async {
     await _queueRepository.enqueueMissingPeriodDependencies(
         limit: null, whilePaused: true);
+    _pausedWorkers = 0;
     await _queueRepository.setPaused(false);
   }
 
@@ -411,29 +416,43 @@ class AiAnalysisQueueRunner {
     await _runExclusively(maxJobs: 1);
   }
 
-  Future<void> processUntilIdle({int? maxJobs}) async {
-    await _runExclusively(maxJobs: maxJobs);
+  Future<void> processUntilIdle(
+      {int? maxJobs, bool recoverAiFailures = false}) async {
+    await _runExclusively(
+        maxJobs: maxJobs, recoverAiFailures: recoverAiFailures);
   }
 
-  Future<void> _runExclusively({required int? maxJobs}) async {
+  Future<void> _runExclusively(
+      {required int? maxJobs, bool recoverAiFailures = false}) async {
     while (true) {
       final activeRun = _activeRun;
       if (activeRun != null) {
         // A queue drain legitimately has gaps with no persisted running job
         // (configuration, dependencies and transitions). Joining must not scan
         // or mutate its persisted state, nor mistake queue age for job liveness.
-        await activeRun;
+        try {
+          await activeRun;
+        } on Object {
+          if (!recoverAiFailures) rethrow;
+        }
         continue;
       }
 
       if (maxJobs != 0) _retryTimer?.cancel();
       late final Future<void> run;
-      run = _drainQueue(maxJobs: maxJobs).then((_) async {
+      run = Future<void>.microtask(() async {
+        if (recoverAiFailures) await _recoverAiFailures();
+        await _drainQueue(maxJobs: maxJobs);
+      }).then((_) async {
         if (maxJobs != 0) await _scheduleQueueWake();
       }).whenComplete(() {
         if (identical(_activeRun, run)) {
           _activeRun = null;
           _activeRunStartedAt = null;
+          if (_pausedWorkers > 0) {
+            _pausedWorkers = 0;
+            AiAnalysisQueueBus.bump();
+          }
         }
       });
       _activeRun = run;
@@ -441,6 +460,23 @@ class AiAnalysisQueueRunner {
       await run;
       return;
     }
+  }
+
+  Future<void> _recoverAiFailures() async {
+    final pause = await _queueRepository.pauseState();
+    if (pause == AiQueuePauseState.manual) return;
+    if (pause == AiQueuePauseState.active &&
+        !(await _queueRepository.listJobs()).any((job) =>
+            job.state == AiAnalysisJobState.failed &&
+            job.retryWhenAiAvailable)) {
+      return;
+    }
+    try {
+      await const AiClientService().loadConfig();
+    } on AiClientException {
+      return;
+    }
+    await _queueRepository.resumeAfterAiCheck();
   }
 
   Future<void> _scheduleQueueWake() async {
@@ -467,7 +503,8 @@ class AiAnalysisQueueRunner {
       final lastFinished = finished;
       final lastVersion = AiAnalysisQueueBus.version.value;
       while (failure == null &&
-          active.length < await _queueRepository.concurrencyLimit() &&
+          await _queueRepository.concurrencyLimit() >
+              active.length + _pausedWorkers &&
           (maxJobs == null || started < maxJobs)) {
         if (kIsWeb) await Future<void>.delayed(Duration.zero);
         if (await _queueRepository.isPaused()) break;
@@ -494,8 +531,12 @@ class AiAnalysisQueueRunner {
         active[selected.id] =
             _executeJob(selected, prepareSeparately: allowDiaryPreparation)
                 .then<void>(
-          (usedSlot) {
-            if (!usedSlot) started--;
+          (outcome) {
+            if (outcome == _QueueJobOutcome.notClaimed) started--;
+            if (outcome == _QueueJobOutcome.workerPaused) {
+              _pausedWorkers++;
+              AiAnalysisQueueBus.bump();
+            }
           },
           onError: (Object error, StackTrace stack) {
             failure ??= AsyncError(error, stack);
@@ -508,7 +549,12 @@ class AiAnalysisQueueRunner {
         });
       }
       if (finished != lastFinished && failure == null) continue;
-      if (active.isEmpty) break;
+      if (active.isEmpty) {
+        if (_pausedWorkers >= await _queueRepository.concurrencyLimit()) {
+          await _queueRepository.pauseForUnavailableAi();
+        }
+        break;
+      }
       final running = active.values.toList(growable: false);
       final wake = Completer<void>();
       void notify() {
@@ -520,10 +566,10 @@ class AiAnalysisQueueRunner {
       Timer? timer;
       try {
         if ((maxJobs == null || started < maxJobs) &&
-            active.length < await _queueRepository.concurrencyLimit()) {
+            await _queueRepository.concurrencyLimit() >
+                active.length + _pausedWorkers) {
           final retryAt = await _queueRepository.nextWakeAt(
             reservedEntryIds: reservedEntries,
-            includeRunning: false,
           );
           if (retryAt != null) {
             timer = Timer(retryAt.difference(DateTime.now()), notify);
@@ -539,7 +585,7 @@ class AiAnalysisQueueRunner {
     if (error != null) Error.throwWithStackTrace(error.error, error.stackTrace);
   }
 
-  Future<bool> _executeJob(AiAnalysisJob job,
+  Future<_QueueJobOutcome> _executeJob(AiAnalysisJob job,
       {required bool prepareSeparately}) async {
     var jobTimedOut = false;
     try {
@@ -548,14 +594,14 @@ class AiAnalysisQueueRunner {
         if (current?.canRun != true || !_matchesAttempt(current, job)) {
           return false;
         }
-        await _queueRepository.saveJob(job.copyWith(
+        await _queueRepository.saveJob(current!.copyWith(
           state: AiAnalysisJobState.running,
           updatedAt: DateTime.now(),
           clearNextRetryAt: true,
         ));
         return true;
       });
-      if (!claimed) return false;
+      if (!claimed) return _QueueJobOutcome.notClaimed;
       await _runJob(job,
               isCancelled: () => jobTimedOut,
               prepareSeparately: prepareSeparately)
@@ -570,18 +616,27 @@ class AiAnalysisQueueRunner {
               '任务长时间未完成，已暂停队列。'
               'jobId=${job.id}；type=${job.type.name}；stage=$stage；'
               'aiRequest=${AiClientService.debugRequestState}';
-          await _failJob(job, message);
+          await _failJob(job, message, retryWhenAiAvailable: true);
           throw StateError(message);
         },
       );
     } on Object catch (error, stackTrace) {
-      await _queueRepository.setPaused(true);
+      if (error is AiClientException && !error.retryable) {
+        if (await _markFailureRecoverable(job)) {
+          return _QueueJobOutcome.workerPaused;
+        }
+      }
+      if (jobTimedOut) {
+        await _queueRepository.pauseForUnavailableAi();
+      } else {
+        await _queueRepository.setPaused(true);
+      }
       AppErrorReporter.report(error, stackTrace, source: 'AI analysis queue');
       rethrow;
     }
     final updatedJob = await _queueRepository.getJob(job.id);
     if (updatedJob?.canRun == true && !_matchesAttempt(updatedJob, job)) {
-      return false;
+      return _QueueJobOutcome.notClaimed;
     }
     if (updatedJob != null &&
         (updatedJob.state == AiAnalysisJobState.running ||
@@ -596,7 +651,7 @@ class AiAnalysisQueueRunner {
       await _queueRepository.setPaused(true);
       throw error;
     }
-    return true;
+    return _QueueJobOutcome.finished;
   }
 
   Future<bool> _needsBackfill(DiaryEntry entry) async {
@@ -737,9 +792,14 @@ class AiAnalysisQueueRunner {
         await _scheduleAutomaticRetry(job, error);
         return;
       }
-      await _failJob(job, error.message);
-      await _queueRepository.setPaused(true);
-      return;
+      await _failJob(job, error.message,
+          incrementRetryCount: error.kind == AiClientErrorKind.configuration,
+          retryWhenAiAvailable: true);
+      if (error.kind == AiClientErrorKind.configuration) {
+        await _queueRepository.pauseForUnavailableAi();
+        return;
+      }
+      rethrow;
     }
     if (isCancelled()) return;
     await _saveStage(
@@ -875,8 +935,10 @@ class AiAnalysisQueueRunner {
 
       var embeddingIds = <String>[];
       try {
-        final embeddingsReady =
-            job.isWaitingForDiaryContext && !staleArtifacts ||
+        final embeddingsReady = job.isWaitingForDiaryContext &&
+                !staleArtifacts ||
+            (job.retryCount == 0 ||
+                    job.completedStages.contains(AiAnalysisStage.embedding)) &&
                 await _hasAllEmbeddings(entry, summary, segments);
         embeddingIds = _embeddingIds(entry, segments);
         if (!embeddingsReady) {
@@ -892,7 +954,8 @@ class AiAnalysisQueueRunner {
             embeddingIds: embeddingIds,
             clearLastError: true,
           );
-          await _saveEmbeddings(entry, summary, segments, jobId: job.id);
+          await _saveEmbeddings(entry, summary, segments,
+              jobId: job.id, reuseSaved: job.retryCount > 0);
         } else {
           await _saveStage(
             job,
@@ -907,6 +970,8 @@ class AiAnalysisQueueRunner {
             clearLastError: true,
           );
         }
+      } on AiClientException {
+        rethrow;
       } on Object catch (error) {
         embeddingIds = const [];
         await _saveStage(
@@ -976,22 +1041,10 @@ class AiAnalysisQueueRunner {
         state: AiAnalysisJobState.running,
         stage: AiAnalysisStage.generatingInsight,
         analysisState: DiaryAnalysisState.analyzing,
-        message: '生成今日分析',
+        message: '开始分析日记，正在准备相关资料',
         retryCount: job.retryCount,
         completedStages: completedStages,
         inputSummary: 'entryId=${entry.id} summary=${summary.brief}',
-        clearLastError: true,
-      );
-      await _saveStage(
-        job,
-        state: AiAnalysisJobState.running,
-        stage: AiAnalysisStage.generatingInsight,
-        analysisState: DiaryAnalysisState.analyzing,
-        message: '调用 AI 生成今日分析',
-        retryCount: job.retryCount,
-        completedStages: completedStages,
-        inputSummary: 'entryId=${entry.id}',
-        outputSummary: 'request=starting',
         clearLastError: true,
       );
       if (isCancelled()) return;
@@ -1000,10 +1053,18 @@ class AiAnalysisQueueRunner {
         return;
       }
       var insightTimedOut = false;
+      void reportInsightProgress(String label) {
+        if (insightTimedOut || isCancelled()) return;
+        AiQueueProgressBus.report(
+            job.id, AiAnalysisStage.generatingInsight.name, label, 0, 0);
+      }
+
+      reportInsightProgress('正在准备相关资料');
       final pendingInsight = _analysisService.analyzeEntry(
         entry,
         retryGeneration: job.idempotencyGeneration,
         isCancelled: () => insightTimedOut || isCancelled(),
+        onProgress: reportInsightProgress,
         canPublish: isCurrentAttempt,
       );
       final insight = await pendingInsight.timeout(
@@ -1011,7 +1072,7 @@ class AiAnalysisQueueRunner {
         onTimeout: () {
           insightTimedOut = true;
           throw AiClientException(
-            '今日分析阶段超时（${_insightStageTimeout.inSeconds} 秒）：'
+            '分析日记阶段超时（${_insightStageTimeout.inSeconds} 秒）：'
             '可能卡在上下文构建、AI 请求或响应解析。',
             kind: AiClientErrorKind.connection,
           );
@@ -1087,8 +1148,12 @@ class AiAnalysisQueueRunner {
         await _scheduleAutomaticRetry(job, error);
         return;
       }
+      if (error.kind == AiClientErrorKind.responseFormat) {
+        await _handleUnexpectedStageError(job, error, now);
+        return;
+      }
       await _deferJobForAi(job, error);
-      throw StateError('日记整理失败：${error.message}');
+      rethrow;
     } on Object catch (error) {
       if (isCancelled() ||
           !_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
@@ -1178,7 +1243,8 @@ class AiAnalysisQueueRunner {
         embeddingIds: embeddingIds,
         clearLastError: true,
       );
-      await _saveEmbeddings(entry, summary, segments, jobId: job.id);
+      await _saveEmbeddings(entry, summary, segments,
+          jobId: job.id, reuseSaved: job.retryCount > 0);
       completedStages =
           _markCompleted(completedStages, AiAnalysisStage.embedding);
       completedStages =
@@ -1199,7 +1265,13 @@ class AiAnalysisQueueRunner {
       );
     } on Object catch (error) {
       if (!_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
-      await _failJob(job, '历史相似度重建失败：$error');
+      if (error is AiClientException && error.retryable) {
+        await _scheduleAutomaticRetry(job, error);
+        return;
+      }
+      await _failJob(job, '历史相似度重建失败：$error',
+          incrementRetryCount: error is! AiClientException);
+      if (error is AiClientException) rethrow;
       throw StateError('历史相似度重建失败：$error');
     }
   }
@@ -1258,6 +1330,7 @@ class AiAnalysisQueueRunner {
         job,
         periodEntries,
         completedStages,
+        isCancelled: isCancelled,
       );
       if (job.type == AiAnalysisJobType.yearSummary) {
         await _ensureMonthlySummariesForYear(job, period.year, entries,
@@ -1323,7 +1396,13 @@ class AiAnalysisQueueRunner {
     } on Object catch (error) {
       if (isCancelled() ||
           !_matchesAttempt(await _queueRepository.getJob(job.id), job)) return;
-      await _handlePeriodSummaryError(job, error, now);
+      if (error is AiClientException && error.retryable) {
+        await _scheduleAutomaticRetry(job, error);
+        return;
+      }
+      await _handlePeriodSummaryError(job, error, now,
+          incrementRetryCount: error is! AiClientException);
+      if (error is AiClientException) rethrow;
       throw StateError('周期总结失败：$error');
     }
   }
@@ -1331,8 +1410,9 @@ class AiAnalysisQueueRunner {
   Future<List<AiAnalysisStage>> _ensurePeriodEntryArtifacts(
     AiAnalysisJob job,
     List<DiaryEntry> entries,
-    List<AiAnalysisStage> completedStages,
-  ) async {
+    List<AiAnalysisStage> completedStages, {
+    required bool Function() isCancelled,
+  }) async {
     final targetEntries = entries
         .where((entry) => entry.content.trim().isNotEmpty)
         .toList(growable: false);
@@ -1388,18 +1468,23 @@ class AiAnalysisQueueRunner {
     var preparedEntries = 0;
     AiQueueProgressBus.report(
         job.id, 'embedding', '补齐相似记忆索引', 0, targetEntries.length);
+    final signature = await _embeddingService.currentTargetSignature();
     for (final entry in targetEntries) {
+      if (isCancelled()) throw const PeriodSummaryInputsChanged();
       final summary = await _summaryRepository.getSummary(entry.id);
       final segments = await _summaryRepository.listSegments(entry.id);
       if (summary == null || segments.isEmpty) continue;
-      final ready = await _hasAllEmbeddings(entry, summary, segments);
+      final ready =
+          await _hasAllEmbeddings(entry, summary, segments, target: signature);
       if (!ready) {
-        await _saveEmbeddings(entry, summary, segments);
+        await _saveEmbeddings(entry, summary, segments,
+            reuseSaved: true, target: signature, isCancelled: isCancelled);
       }
       embeddingCount += 2 + segments.length;
       AiQueueProgressBus.report(job.id, 'embedding', '补齐相似记忆索引',
           ++preparedEntries, targetEntries.length);
     }
+    if (isCancelled()) throw const PeriodSummaryInputsChanged();
     completedStages = _markCompleted(
       completedStages,
       AiAnalysisStage.embedding,
@@ -1479,10 +1564,11 @@ class AiAnalysisQueueRunner {
   Future<void> _handlePeriodSummaryError(
     AiAnalysisJob job,
     Object error,
-    DateTime now,
-  ) async {
+    DateTime now, {
+    bool incrementRetryCount = true,
+  }) async {
     final latest = await _queueRepository.getJob(job.id) ?? job;
-    final nextRetry = latest.retryCount + 1;
+    final nextRetry = latest.retryCount + (incrementRetryCount ? 1 : 0);
     const nextState = AiAnalysisJobState.failed;
     await _queueRepository.saveJob(latest.copyWith(
       state: nextState,
@@ -1518,7 +1604,7 @@ class AiAnalysisQueueRunner {
       stage: AiAnalysisStage.preparing,
       message: '准备用户画像资料',
       inputSummary: 'target=${job.targetId}',
-      outputSummary: 'source=diary summaries memories insights',
+      outputSummary: 'source=diary periodSummaries summaries memories insights relationships',
       clearLastError: true,
     );
     var completedStages = _markCompleted(
@@ -1551,8 +1637,13 @@ class AiAnalysisQueueRunner {
         clearLastError: true,
       );
     } on Object catch (error) {
+      if (error is AiClientException && error.retryable) {
+        await _scheduleAutomaticRetry(job, error);
+        return;
+      }
       final latest = await _queueRepository.getJob(job.id) ?? job;
-      final nextRetry = latest.retryCount + 1;
+      final nextRetry =
+          latest.retryCount + (error is AiClientException ? 0 : 1);
       const nextState = AiAnalysisJobState.failed;
       await _queueRepository.saveJob(latest.copyWith(
         state: nextState,
@@ -1571,6 +1662,9 @@ class AiAnalysisQueueRunner {
           ),
         ),
       ));
+      if (error is AiClientException &&
+          error.kind == AiClientErrorKind.responseFormat) return;
+      if (error is AiClientException && !error.retryable) rethrow;
       throw StateError('用户画像生成失败：$error');
     }
   }
@@ -1674,11 +1768,21 @@ class AiAnalysisQueueRunner {
     AiAnalysisJob job,
     AiClientException error,
   ) async {
-    final latest = await _queueRepository.getJob(job.id) ?? job;
+    final current = await _queueRepository.getJob(job.id);
+    if (!_matchesAttempt(current, job) ||
+        current?.state != AiAnalysisJobState.running) return;
+    final latest = current!;
     final now = DateTime.now();
     if (latest.retryCount >= AiAnalysisJob.maxAutomaticRetries) {
-      await _handleUnexpectedStageError(job, error, now,
-          incrementRetryCount: false);
+      if (job.type == AiAnalysisJobType.monthSummary ||
+          job.type == AiAnalysisJobType.yearSummary) {
+        await _handlePeriodSummaryError(job, error, now,
+            incrementRetryCount: false);
+      } else {
+        await _handleUnexpectedStageError(job, error, now,
+            incrementRetryCount: false);
+      }
+      await _markFailureRecoverable(job);
       return;
     }
     final seconds = 5 * (1 << latest.retryCount.clamp(0, 4));
@@ -1706,12 +1810,15 @@ class AiAnalysisQueueRunner {
             retryCount: latest.retryCount + 1,
           )),
     ));
-    await _insightRepository.saveStatus(DiaryAnalysisStatus(
-      entryId: job.entryId,
-      state: DiaryAnalysisState.incomplete,
-      updatedAt: now,
-      message: 'AI 暂时不可用，稍后自动重试',
-    ));
+    if (job.type == AiAnalysisJobType.diary ||
+        job.type == AiAnalysisJobType.embeddingRebuild) {
+      await _insightRepository.saveStatus(DiaryAnalysisStatus(
+        entryId: job.entryId,
+        state: DiaryAnalysisState.incomplete,
+        updatedAt: now,
+        message: 'AI 暂时不可用，稍后自动重试',
+      ));
+    }
   }
 
   Future<void> _handleUnexpectedStageError(
@@ -1763,6 +1870,7 @@ class AiAnalysisQueueRunner {
         ),
       ),
     ));
+    if (job.type == AiAnalysisJobType.userProfile) return;
     await _insightRepository.saveStatus(DiaryAnalysisStatus(
       entryId: job.entryId,
       state: analysisState,
@@ -1779,14 +1887,14 @@ class AiAnalysisQueueRunner {
     final now = DateTime.now();
     await _queueRepository.saveJob(latest.copyWith(
       state: AiAnalysisJobState.failed,
-      currentStage: AiAnalysisStage.generatingInsight,
+      currentStage: latest.currentStage,
       updatedAt: now,
       lastError: error.message,
       clearNextRetryAt: true,
       stageLogs: _appendStageLog(
         latest.stageLogs,
         AiAnalysisStageLog(
-          stage: AiAnalysisStage.generatingInsight,
+          stage: latest.currentStage,
           startedAt: now,
           message: 'AI 配置或接口错误',
           inputSummary: 'entryId=${job.entryId}',
@@ -1900,7 +2008,10 @@ class AiAnalysisQueueRunner {
 
   Future<void> _saveEmbeddings(
       DiaryEntry entry, EntrySummary summary, List<DiarySegment> segments,
-      {String? jobId}) async {
+      {String? jobId,
+      bool reuseSaved = false,
+      EmbeddingModelSignature? target,
+      bool Function()? isCancelled}) async {
     var completed = 0;
     void report() {
       if (jobId != null)
@@ -1911,15 +2022,20 @@ class AiAnalysisQueueRunner {
     report();
     final active = await AiQueueStorage.run(() async {
       if (!await _isActiveEntryRevision(entry)) return false;
-      await _embeddingRepository.deleteForEntry(entry.id);
+      if (!reuseSaved) await _embeddingRepository.deleteForEntry(entry.id);
       return true;
     });
     if (!active) return;
+    final signature = reuseSaved
+        ? target ?? await _embeddingService.currentTargetSignature()
+        : null;
     await _saveEmbedding(
       entry: entry,
       sourceType: AiEmbeddingSourceType.entry,
       sourceId: entry.id,
       text: _embeddingTextBuilder.entryText(entry, summary),
+      signature: signature,
+      isCancelled: isCancelled,
     );
     completed++;
     report();
@@ -1928,6 +2044,8 @@ class AiAnalysisQueueRunner {
       sourceType: AiEmbeddingSourceType.summary,
       sourceId: entry.id,
       text: _embeddingTextBuilder.summaryText(summary),
+      signature: signature,
+      isCancelled: isCancelled,
     );
     completed++;
     report();
@@ -1937,6 +2055,8 @@ class AiAnalysisQueueRunner {
         sourceType: AiEmbeddingSourceType.segment,
         sourceId: segment.id,
         text: _embeddingTextBuilder.segmentText(segment),
+        signature: signature,
+        isCancelled: isCancelled,
       );
       completed++;
       report();
@@ -1946,8 +2066,9 @@ class AiAnalysisQueueRunner {
   Future<bool> _hasAllEmbeddings(
     DiaryEntry entry,
     EntrySummary summary,
-    List<DiarySegment> segments,
-  ) async {
+    List<DiarySegment> segments, {
+    EmbeddingModelSignature? target,
+  }) async {
     final entryEmbedding = await _embeddingRepository.getBySource(
       sourceType: AiEmbeddingSourceType.entry,
       sourceId: entry.id,
@@ -1957,17 +2078,14 @@ class AiAnalysisQueueRunner {
       sourceId: entry.id,
     );
     if (entryEmbedding == null || summaryEmbedding == null) return false;
-    final entryResult =
-        await _embeddingService.embedForAi(_embeddingTextBuilder.entryText(
-      entry,
-      summary,
-    ));
-    if (!_embeddingMatches(entryEmbedding, entryResult)) {
+    final signature =
+        target ?? await _embeddingService.currentTargetSignature();
+    if (!_embeddingMatches(entryEmbedding, signature,
+        _embeddingTextBuilder.entryText(entry, summary))) {
       return false;
     }
-    final summaryResult = await _embeddingService
-        .embedForAi(_embeddingTextBuilder.summaryText(summary));
-    if (!_embeddingMatches(summaryEmbedding, summaryResult)) {
+    if (!_embeddingMatches(summaryEmbedding, signature,
+        _embeddingTextBuilder.summaryText(summary))) {
       return false;
     }
     for (final segment in segments) {
@@ -1976,20 +2094,20 @@ class AiAnalysisQueueRunner {
         sourceId: segment.id,
       );
       if (embedding == null) return false;
-      final segmentResult = await _embeddingService
-          .embedForAi(_embeddingTextBuilder.segmentText(segment));
-      if (!_embeddingMatches(embedding, segmentResult)) {
+      if (!_embeddingMatches(
+          embedding, signature, _embeddingTextBuilder.segmentText(segment))) {
         return false;
       }
     }
     return true;
   }
 
-  bool _embeddingMatches(AiEmbedding embedding, AiEmbeddingResult result) {
-    return embedding.textHash == result.textHash &&
-        embedding.modelId == result.modelId &&
-        embedding.modelVersion == result.modelVersion &&
-        embedding.dimensions == result.dimensions;
+  bool _embeddingMatches(
+      AiEmbedding embedding, EmbeddingModelSignature target, String text) {
+    return target.matches(embedding) &&
+        embedding.dimensions > 0 &&
+        embedding.vector.length == embedding.dimensions &&
+        embedding.textHash == _embeddingService.textHashFor(text);
   }
 
   List<AiAnalysisStage> _markCompleted(
@@ -2005,11 +2123,24 @@ class AiAnalysisQueueRunner {
     required AiEmbeddingSourceType sourceType,
     required String sourceId,
     required String text,
+    EmbeddingModelSignature? signature,
+    bool Function()? isCancelled,
   }) async {
-    if (!await _isActiveEntryRevision(entry)) return;
+    if (isCancelled?.call() == true || !await _isActiveEntryRevision(entry))
+      return;
+    if (signature != null) {
+      final cached = await _embeddingRepository.getBySource(
+        sourceType: sourceType,
+        sourceId: sourceId,
+      );
+      if (cached != null && _embeddingMatches(cached, signature, text)) {
+        return;
+      }
+    }
     final result = await _embeddingService.embedForAi(text);
     await AiQueueStorage.run(() async {
-      if (!await _isActiveEntryRevision(entry)) return;
+      if (isCancelled?.call() == true || !await _isActiveEntryRevision(entry))
+        return;
       await _embeddingRepository.saveEmbedding(AiEmbedding(
         id: '${sourceType.name}:$sourceId',
         sourceType: sourceType,
@@ -2203,14 +2334,28 @@ class AiAnalysisQueueRunner {
       current?.pipelineVersion == job.pipelineVersion &&
       current?.idempotencyGeneration == job.idempotencyGeneration;
 
-  Future<void> _failJob(AiAnalysisJob job, String message) async {
+  Future<bool> _markFailureRecoverable(AiAnalysisJob job) =>
+      AiQueueStorage.run(() async {
+        final failed = await _queueRepository.getJob(job.id);
+        if (!_matchesAttempt(failed, job) ||
+            failed?.state != AiAnalysisJobState.failed) return false;
+        await _queueRepository
+            .saveJob(failed!.copyWith(retryWhenAiAvailable: true));
+        return true;
+      });
+
+  Future<void> _failJob(AiAnalysisJob job, String message,
+      {bool incrementRetryCount = true,
+      bool retryWhenAiAvailable = false}) async {
     final latest = await _queueRepository.getJob(job.id);
     if (!_matchesAttempt(latest, job)) return;
-    await _queueRepository.saveJob(latest!.copyWith(
+    final retryCount = latest!.retryCount + (incrementRetryCount ? 1 : 0);
+    await _queueRepository.saveJob(latest.copyWith(
       state: AiAnalysisJobState.failed,
       updatedAt: DateTime.now(),
-      retryCount: latest.retryCount + 1,
+      retryCount: retryCount,
       lastError: message,
+      retryWhenAiAvailable: retryWhenAiAvailable,
       stageLogs: _appendStageLog(
         latest.stageLogs,
         AiAnalysisStageLog(
@@ -2219,7 +2364,7 @@ class AiAnalysisQueueRunner {
           message: '任务失败',
           inputSummary: 'entryId=${job.entryId}',
           error: message,
-          retryCount: latest.retryCount + 1,
+          retryCount: retryCount,
         ),
       ),
     ));

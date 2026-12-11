@@ -9,6 +9,7 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_motion.dart';
+import '../../ai_insight/presentation/summary_copy_button.dart';
 import '../../diary/presentation/diary_edit_page.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
 import '../../../core/theme/app_theme.dart';
@@ -21,8 +22,10 @@ import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
+import '../../../data/repositories/memory_repository.dart';
 import '../../../data/repositories/period_summary_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
+import '../../../data/services/ai_queue_storage.dart';
 
 class ReviewPage extends StatefulWidget {
   const ReviewPage({super.key, this.active = true, this.activity});
@@ -1236,8 +1239,9 @@ void _paintHeatmapCell({
   required ColorScheme colorScheme,
   String? label,
 }) {
-  const light = [0xffebedf0, 0xff9be9a8, 0xff40c463, 0xff30a14e, 0xff216e39];
-  const dark = [0xff21262d, 0xff0e4429, 0xff006d32, 0xff26a641, 0xff39d353];
+  // Make the first entry stand out, then use smaller steps between active days.
+  const light = [0xffebedf0, 0xff96c3a0, 0xff7eaf8b, 0xff689b77, 0xff548765];
+  const dark = [0xff21262d, 0xff3c6e52, 0xff4a8060, 0xff59926e, 0xff6ba47e];
   final palette = colorScheme.brightness == Brightness.dark ? dark : light;
   final fill = Color(palette[math.min(count, 4)]);
   final radius = Radius.circular(rect.width < 12 ? 3 : 5);
@@ -1651,11 +1655,74 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     final summary = await _repository.getSummary(widget.summaryKey);
     final status = await _repository.getStatus(widget.summaryKey);
     final job = await _queueRepository.getJob(widget.summaryKey);
+    final note = summary == null
+        ? null
+        : await const MemoryRepository()
+            .getUserCorrection('period:${summary.id}');
+    final versions =
+        summary?.passageSourceVersions ?? const <String, DateTime>{};
+    final current = {
+      if (versions.isNotEmpty)
+        for (final entry
+            in await const DiaryRepository().getEntriesByIds(versions.keys))
+          entry.id: entry.updatedAt,
+    };
     return _PeriodSummaryCardData(
       summary: summary,
       status: status,
       job: job,
+      userNote: note?.summary ?? '',
+      staleSources: versions.entries
+          .where((entry) =>
+              current[entry.key]?.isAtSameMomentAs(entry.value) != true)
+          .map((entry) => entry.key)
+          .toSet(),
     );
+  }
+
+  Future<void> _editPeriodNote(PeriodSummary summary, String previous) async {
+    var draft = previous;
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('补充这段回望'),
+        content: TextFormField(
+          initialValue: previous,
+          autofocus: true,
+          maxLength: 500,
+          maxLines: 4,
+          onChanged: (value) => draft = value,
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('保存')),
+        ],
+      ),
+    );
+    if (save != true || !mounted || draft.trim() == previous) return;
+    final saved = await AiQueueStorage.run(() async {
+      final current = await _repository.getSummary(summary.id);
+      if (current == null ||
+          !current.generatedAt.isAtSameMomentAs(summary.generatedAt))
+        return false;
+      final sourceIds = {
+        for (final passage in current.passages) ...passage.entryIds,
+        ...current.representativeEntryIds,
+        ...current.coveredEntryIds.take(3),
+      };
+      return const MemoryRepository().saveUserCorrection(
+          target: 'period:${summary.id}',
+          label: summary.type == PeriodSummaryType.year ? '年度回望补充' : '月度回望补充',
+          text: draft,
+          sourceIds: sourceIds.take(16));
+    });
+    if (!mounted) return;
+    if (saved) _refreshFromQueue();
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(saved ? '已保存你的补充' : '总结或原文已有变化，请重新打开后编辑')));
   }
 
   void _refreshFromQueue() {
@@ -1791,6 +1858,14 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                         Text('${summary.entryCount}篇',
                             style: Theme.of(context).textTheme.bodySmall),
                         const SizedBox(width: 4),
+                        if (developerMode)
+                          SummaryCopyButton(
+                            title: title,
+                            style: _quietIconButtonStyle(context),
+                            buildText: () => periodSummaryCopyText(summary,
+                                update: updateMessage,
+                                userNote: data?.userNote ?? ''),
+                          ),
                         IconButton(
                           tooltip: '重新生成$title',
                           style: _quietIconButtonStyle(context),
@@ -1825,7 +1900,21 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                       ),
                     if (!_collapsed) ...[
                       const SizedBox(height: 12),
-                      Text(summary.brief),
+                      if (summary.passages.isEmpty)
+                        Text(summary.brief)
+                      else
+                        for (final passage in summary.passages) ...[
+                          Text(passage.text),
+                          Wrap(spacing: 8, children: [
+                            for (final (index, id) in passage.entryIds.indexed)
+                              DiaryPreviewLink(
+                                  entryId: id,
+                                  title: data?.staleSources.contains(id) == true
+                                      ? '待复核 · 原文 ${index + 1}'
+                                      : '原文 ${index + 1}'),
+                          ]),
+                          const SizedBox(height: 8),
+                        ],
                       if (updateMessage.isNotEmpty) ...[
                         const SizedBox(height: 8),
                         Text(
@@ -1890,6 +1979,17 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                             child: Text(line),
                           ),
                       ],
+                      if (summary.quietThreads.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Text('本期未再写到的线索',
+                            style: Theme.of(context).textTheme.titleSmall),
+                        const SizedBox(height: 6),
+                        for (final line in summary.quietThreads)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(line),
+                          ),
+                      ],
                       if (summary.stoneHighlights.isNotEmpty) ...[
                         const SizedBox(height: 12),
                         Text('成长线索',
@@ -1908,6 +2008,17 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                         const SizedBox(height: 6),
                         Text(summary.outlook),
                       ],
+                      if (data?.userNote.isNotEmpty == true) ...[
+                        const SizedBox(height: 12),
+                        Text(data!.userNote),
+                      ],
+                      if (summary.entryCount > 0)
+                        TextButton(
+                            onPressed: () =>
+                                _editPeriodNote(summary, data?.userNote ?? ''),
+                            child: Text(data?.userNote.isNotEmpty == true
+                                ? '编辑你的补充'
+                                : '补充这段回望')),
                       if (developerMode &&
                           (summary.contextDebugSummary.isNotEmpty ||
                               summary.contextSourceLines.isNotEmpty)) ...[
@@ -1951,11 +2062,15 @@ class _PeriodSummaryCardData {
     this.summary,
     this.status,
     this.job,
+    this.staleSources = const {},
+    this.userNote = '',
   });
 
   final PeriodSummary? summary;
   final PeriodSummaryStatus? status;
   final AiAnalysisJob? job;
+  final Set<String> staleSources;
+  final String userNote;
 
   bool get isActive =>
       job != null &&

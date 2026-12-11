@@ -36,10 +36,12 @@ class DiaryPreviewLink extends StatefulWidget {
     super.key,
     required this.entryId,
     required this.title,
+    this.inline = false,
   });
 
   final String entryId;
   final String title;
+  final bool inline;
 
   @override
   State<DiaryPreviewLink> createState() => _DiaryPreviewLinkState();
@@ -69,8 +71,10 @@ class _DiaryPreviewLinkState extends State<DiaryPreviewLink> {
       onPressed: _openPreview,
       style: TextButton.styleFrom(
         alignment: Alignment.centerLeft,
-        padding: const EdgeInsets.symmetric(horizontal: 2),
-        minimumSize: const Size(0, 36),
+        padding: widget.inline
+            ? EdgeInsets.zero
+            : const EdgeInsets.symmetric(horizontal: 2),
+        minimumSize: widget.inline ? Size.zero : const Size(0, 36),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       ),
       child: Text(widget.title,

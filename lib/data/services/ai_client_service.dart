@@ -93,6 +93,7 @@ class AiClientService {
     required int maxTokens,
     String? idempotencyKey,
     bool retryTransientFailures = true,
+    bool requireJsonResponse = true,
   }) async {
     final config = await loadConfig();
     return completeJsonWithConfig(
@@ -102,6 +103,7 @@ class AiClientService {
       maxTokens: maxTokens,
       idempotencyKey: idempotencyKey,
       retryTransientFailures: retryTransientFailures,
+      requireJsonResponse: requireJsonResponse,
     );
   }
 
@@ -112,11 +114,18 @@ class AiClientService {
     required int maxTokens,
     String? idempotencyKey,
     bool retryTransientFailures = true,
+    bool requireJsonResponse = true,
   }) async {
     final officialModel = config.officialModel;
     if (officialModel != null) {
-      return _completeOfficialJson(officialModel, systemPrompt, userPrompt,
-          maxTokens, idempotencyKey, retryTransientFailures);
+      return _completeOfficialJson(
+          officialModel,
+          systemPrompt,
+          userPrompt,
+          maxTokens,
+          idempotencyKey,
+          retryTransientFailures,
+          requireJsonResponse);
     }
     return _completeCustomJson(
       config: config,
@@ -133,10 +142,11 @@ class AiClientService {
     int maxTokens,
     String? idempotencyKey,
     bool retryTransientFailures,
+    bool requireJsonResponse,
   ) async {
     final request = '官方 AI；model=${model.id}；platformId=${model.platformId}；'
         'systemChars=${systemPrompt.length}；userChars=${userPrompt.length}；'
-        'max_completion_tokens=$maxTokens；response_format=json_object；'
+        'max_completion_tokens=$maxTokens；response_format=${requireJsonResponse ? 'json_object' : 'default'}；'
         'messages=system,user';
     _requestStartedAt = DateTime.now();
     _responseReceivedAt = null;
@@ -150,6 +160,7 @@ class AiClientService {
         maxCompletionTokens: maxTokens,
         idempotencyKey: idempotencyKey,
         retryTransientFailures: retryTransientFailures,
+        requireJsonResponse: requireJsonResponse,
       );
       _responseReceivedAt = DateTime.now();
       _requestOutcome = 'response received';
@@ -166,8 +177,11 @@ class AiClientService {
       _requestOutcome = 'failed';
       throw AiClientException('官方 AI 请求失败：${error.message}；$request',
           retryable: error.retryable,
-          kind: AiClientErrorKind.connection,
-          retryAfter: error.retryAfter);
+          kind: error.incompleteJson
+              ? AiClientErrorKind.responseFormat
+              : AiClientErrorKind.connection,
+          retryAfter: error.retryAfter,
+          gatewayDetails: error.gatewayDetails);
     } on Exception catch (error) {
       _requestOutcome = 'failed';
       throw AiClientException('官方 AI 请求失败：$error；$request', retryable: false);
@@ -254,7 +268,9 @@ class AiClientService {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw AiClientException(
         'AI 服务端返回错误（HTTP ${response.statusCode}）：${_responseErrorDetail(response.body)}',
-        retryable: AppBackendClient.isTransientStatus(response.statusCode),
+        retryable: AppBackendClient.isTransientStatus(response.statusCode) &&
+            !AppBackendClient.isBalanceExhausted(
+                response.statusCode, response.body),
         retryAfter:
             AppBackendClient.parseRetryAfter(response.headers['retry-after']),
         kind: AiClientErrorKind.serverResponse,
@@ -271,6 +287,12 @@ class AiClientService {
         '${_responseErrorDetail(response.body)}',
         kind: AiClientErrorKind.responseFormat,
       );
+    }
+    final providerError = data['error'];
+    if (providerError != null &&
+        AppBackendClient.isBalanceExhausted(
+            response.statusCode, '$providerError')) {
+      throw const AiClientException('AI 服务余额不足或可用额度已用尽', retryable: false);
     }
     try {
       final content = isAnthropic
@@ -463,12 +485,14 @@ class AiClientException implements Exception {
     this.retryable = true,
     this.kind = AiClientErrorKind.serverResponse,
     this.retryAfter,
+    this.gatewayDetails,
   });
 
   final String message;
   final bool retryable;
   final AiClientErrorKind kind;
   final Duration? retryAfter;
+  final String? gatewayDetails;
 
   @override
   String toString() => message;

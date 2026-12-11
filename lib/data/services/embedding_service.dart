@@ -13,6 +13,7 @@ import 'ai_backend_preference.dart';
 import 'official_ai_service.dart';
 import '../repositories/app_auth_repository.dart';
 import 'ai_client_service.dart';
+import 'app_backend_client.dart';
 
 class EmbeddingService {
   const EmbeddingService();
@@ -59,7 +60,7 @@ class EmbeddingService {
     final models = await service.loadModels(type: 'embedding');
     final selected = await service.resolveModel(models, type: 'embedding');
     if (selected == null) {
-      throw const AiClientException('请在账号页面选择可用的向量模型');
+      throw const AiClientException('请在账号页面选择可用的向量模型', retryable: false);
     }
     return selected;
   }
@@ -108,7 +109,13 @@ class EmbeddingService {
 
   Future<AiEmbeddingResult> embedForAi(String text) async {
     final prefs = await SharedPreferences.getInstance();
-    final official = await _officialModel(prefs);
+    final OfficialAiModel? official;
+    try {
+      official = await _officialModel(prefs);
+    } on AppBackendException catch (error) {
+      throw AiClientException('无法读取官方向量模型：${error.message}',
+          retryable: error.retryable, retryAfter: error.retryAfter);
+    }
     if (official != null) {
       final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
       try {
@@ -121,7 +128,10 @@ class EmbeddingService {
             dimensions: vector.length,
             vector: vector,
             textHash: _hash(normalized).toRadixString(16));
-      } on Object catch (error) {
+      } on AppBackendException catch (error) {
+        throw AiClientException('官方向量生成失败：${error.message}',
+            retryable: error.retryable, retryAfter: error.retryAfter);
+      } on FormatException catch (error) {
         throw AiClientException('官方向量生成失败：$error');
       }
     }
@@ -145,19 +155,22 @@ class EmbeddingService {
       await prefs.setBool(_embeddingRemoteAvailableKey, true);
       return result;
     } on AiClientException catch (error) {
-      await prefs.setBool(_embeddingRemoteAvailableKey, false);
       throw AiClientException(
         '向量生成失败：${error.message}',
         retryable: error.retryable,
+        kind: error.kind,
+        retryAfter: error.retryAfter,
       );
     } on Object catch (error) {
-      await prefs.setBool(_embeddingRemoteAvailableKey, false);
       throw AiClientException('向量生成失败：$error');
     }
   }
 
   AiEmbeddingResult embed(String text) =>
       const LocalEmbeddingService().embed(text);
+
+  String textHashFor(String text) =>
+      _hash(text.replaceAll(RegExp(r'\s+'), ' ').trim()).toRadixString(16);
 
   Future<AiEmbeddingResult> _embedRemote(
     String text,
@@ -181,11 +194,33 @@ class EmbeddingService {
         )
         .timeout(const Duration(seconds: 15));
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw AiClientException('向量请求失败：${response.statusCode}');
+      if (AppBackendClient.isBalanceExhausted(
+          response.statusCode, response.body)) {
+        throw AiClientException(
+          '向量服务余额不足或可用额度已用尽（HTTP ${response.statusCode}）',
+          retryable: false,
+        );
+      }
+      if (response.statusCode == 404 || response.statusCode == 405) {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(_embeddingRemoteAvailableKey, false);
+      }
+      throw AiClientException(
+        '向量请求失败：HTTP ${response.statusCode}',
+        retryable: AppBackendClient.isTransientStatus(response.statusCode),
+        retryAfter:
+            AppBackendClient.parseRetryAfter(response.headers['retry-after']),
+      );
     }
     final data = jsonDecode(response.body);
     if (data is! Map<String, dynamic>) {
       throw const AiClientException('向量响应格式异常');
+    }
+    final providerError = data['error'];
+    if (providerError != null &&
+        AppBackendClient.isBalanceExhausted(
+            response.statusCode, '$providerError')) {
+      throw const AiClientException('向量服务余额不足或可用额度已用尽', retryable: false);
     }
     final items = data['data'];
     if (items is! List || items.isEmpty) {

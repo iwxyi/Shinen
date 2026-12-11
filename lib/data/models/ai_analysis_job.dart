@@ -44,6 +44,7 @@ class AiAnalysisJob {
     this.batchLabel,
     this.nextRetryAt,
     this.idempotencyGeneration = 0,
+    this.retryWhenAiAvailable = false,
   }) : _targetId = targetId;
 
   static const maxAutomaticRetries = 5;
@@ -72,6 +73,7 @@ class AiAnalysisJob {
   final String? batchLabel;
   final DateTime? nextRetryAt;
   final int idempotencyGeneration;
+  final bool retryWhenAiAvailable;
 
   Set<AiAnalysisStage> get plannedStages {
     switch (type) {
@@ -192,7 +194,7 @@ class AiAnalysisJob {
       case AiAnalysisStage.retrieving:
         return isWaitingForDiaryContext ? '等待按顺序关联历史记录' : '关联历史记录';
       case AiAnalysisStage.generatingInsight:
-        return '生成今日分析';
+        return '分析日记';
       case AiAnalysisStage.updatingMemory:
         return '更新长期记忆';
       case AiAnalysisStage.completed:
@@ -221,6 +223,7 @@ class AiAnalysisJob {
     DateTime? nextRetryAt,
     bool clearNextRetryAt = false,
     int? idempotencyGeneration,
+    bool? retryWhenAiAvailable,
   }) {
     return AiAnalysisJob(
       id: id,
@@ -246,6 +249,7 @@ class AiAnalysisJob {
       nextRetryAt: clearNextRetryAt ? null : nextRetryAt ?? this.nextRetryAt,
       idempotencyGeneration:
           idempotencyGeneration ?? this.idempotencyGeneration,
+      retryWhenAiAvailable: retryWhenAiAvailable ?? this.retryWhenAiAvailable,
     );
   }
 
@@ -272,6 +276,7 @@ class AiAnalysisJob {
         'batchLabel': batchLabel,
         'nextRetryAt': nextRetryAt?.toIso8601String(),
         'idempotencyGeneration': idempotencyGeneration,
+        if (retryWhenAiAvailable) 'retryWhenAiAvailable': true,
       };
 
   static AiAnalysisJob fromJson(Map<String, dynamic> json) {
@@ -324,6 +329,7 @@ class AiAnalysisJob {
       batchLabel: _nullableString(json['batchLabel']),
       nextRetryAt: DateTime.tryParse(_stringValue(json['nextRetryAt'])),
       idempotencyGeneration: _intValue(json['idempotencyGeneration']),
+      retryWhenAiAvailable: json['retryWhenAiAvailable'] == true,
     );
   }
 

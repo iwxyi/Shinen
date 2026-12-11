@@ -20,8 +20,17 @@ typedef AiTimelinePeriod = ({
   String period,
   int diaryCount,
   int matchingCount,
+  bool gapBefore,
   int clockSamples,
   int? medianWorkEndMinutes
+});
+
+typedef AiTimelinePhase = ({
+  String start,
+  String end,
+  int periods,
+  int diaryCount,
+  int matchingCount,
 });
 
 class AiDiaryTimeline {
@@ -38,6 +47,27 @@ class AiDiaryTimeline {
   final String? firstMatch;
   final String? lastMatch;
   final String granularity;
+
+  List<AiTimelinePhase> get matchingPhases {
+    final phases = <AiTimelinePhase>[];
+    AiTimelinePhase? active;
+    for (final period in periods) {
+      if (period.gapBefore || period.matchingCount == 0) {
+        if (active != null) phases.add(active);
+        active = null;
+      }
+      if (period.matchingCount == 0) continue;
+      active = (
+        start: active?.start ?? period.period,
+        end: period.period,
+        periods: (active?.periods ?? 0) + 1,
+        diaryCount: (active?.diaryCount ?? 0) + period.diaryCount,
+        matchingCount: (active?.matchingCount ?? 0) + period.matchingCount,
+      );
+    }
+    if (active != null) phases.add(active);
+    return phases;
+  }
 }
 
 class AiDiaryTimelineService {
@@ -60,6 +90,7 @@ class AiDiaryTimelineService {
     String? from,
     String? through,
     bool measureWorkEnd = false,
+    bool matchAllTerms = false,
   }) async {
     final topics = _normalizeTerms(terms);
     final people = await _confirmedNames(personNames);
@@ -113,7 +144,8 @@ class AiDiaryTimelineService {
         final matchedTerms = topics
             .where((term) => body.contains(term) || note.contains(term))
             .toList();
-        if (matchedTerms.isEmpty) continue;
+        if (matchedTerms.isEmpty ||
+            (matchAllTerms && matchedTerms.length != topics.length)) continue;
         final workEnd = measureWorkEnd ? _workEnd(entry.content) : null;
 
         bucket.matchingCount++;
@@ -173,11 +205,13 @@ class AiDiaryTimelineService {
       });
     return AiDiaryTimeline(
       periods: [
-        for (final period in periods)
+        for (final (index, period) in periods.indexed)
           (
             period: period,
             diaryCount: buckets[period]!.diaryCount,
             matchingCount: buckets[period]!.matchingCount,
+            gapBefore: index > 0 &&
+                _nextPeriod(periods[index - 1], granularity) != period,
             clockSamples: buckets[period]!.clockSamples,
             medianWorkEndMinutes: buckets[period]!.medianWorkEndMinutes
           ),
@@ -211,6 +245,24 @@ class AiDiaryTimelineService {
       }
     }
     return expanded;
+  }
+
+  Future<AiTimelineEvidence?> evidenceFromSearch(
+      String entryId, List<String> matchedTerms) async {
+    final entry = await _diaryRepository.getEntryById(entryId);
+    if (entry == null) return null;
+    final correction = await _feedbackRepository.getCorrection(entryId);
+    return (
+      entryId: entry.id,
+      day: entry.dayKey,
+      entryVersion: entry.updatedAt,
+      title: entry.title ?? '日记 ${entry.dayKey}',
+      excerpt: _excerpt(entry.content, _normalizeTerms(matchedTerms).toList()),
+      correction: correction?.note,
+      wasCorrected: correction != null,
+      correctionVersion: correction?.createdAt,
+      workEndMinutes: null,
+    );
   }
 
   Future<bool> isCurrent(AiTimelineEvidence evidence) async {
@@ -252,6 +304,24 @@ class AiDiaryTimelineService {
         'quarter' => '${date.year}-Q${(date.month - 1) ~/ 3 + 1}',
         _ => DiaryEntry.dateKey(date).substring(0, 7),
       };
+
+  String _nextPeriod(String period, String granularity) {
+    if (granularity == 'year') return (int.parse(period) + 1).toString();
+    if (granularity == 'quarter') {
+      final parts = period.split('-Q');
+      final startMonth = int.parse(parts[1]) * 3 - 2;
+      return _period(
+          DateTime(int.parse(parts[0]), startMonth + 3), granularity);
+    }
+    final start =
+        DateTime.parse(granularity == 'month' ? '$period-01' : period);
+    return _period(
+      granularity == 'month'
+          ? DateTime(start.year, start.month + 1)
+          : DateTime(start.year, start.month, start.day + 7),
+      granularity,
+    );
+  }
 
   String _excerpt(String content, List<String> terms) {
     final normalized = content.replaceAll(RegExp(r'\s+'), ' ').trim();

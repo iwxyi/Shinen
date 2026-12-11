@@ -1,3 +1,159 @@
+enum MemorySourceStatus { current, unverified, needsReview }
+
+enum ProfileObservationKind {
+  stablePreference,
+  recentNeed,
+  contextChoice,
+  hypothesis
+}
+
+class ProfileObservation {
+  const ProfileObservation({
+    required this.text,
+    required this.kind,
+    required this.sourceIds,
+    required this.from,
+    required this.through,
+    this.userRevised = false,
+    this.userConfirmed = false,
+    this.correctionId,
+    this.portrait,
+  });
+
+  final String text;
+  final ProfileObservationKind kind;
+  final List<String> sourceIds;
+  final DateTime from;
+  final DateTime through;
+  final bool userRevised;
+  final bool userConfirmed;
+  final String? correctionId;
+  final ProfilePortrait? portrait;
+
+  Map<String, dynamic> toJson() => {
+        'text': text,
+        'kind': kind.name,
+        'sourceIds': sourceIds,
+        'from': from.toIso8601String(),
+        'through': through.toIso8601String(),
+        if (userRevised) 'userRevised': true,
+        if (userConfirmed) 'userConfirmed': true,
+        if (correctionId != null) 'correctionId': correctionId,
+        if (portrait != null) 'portrait': portrait!.toJson(),
+      };
+
+  static ProfileObservation? fromJson(Object? value) {
+    if (value is! Map) return null;
+    final text = value['text'];
+    final from = DateTime.tryParse('${value['from']}');
+    final through = DateTime.tryParse('${value['through']}');
+    final kind = ProfileObservationKind.values
+        .where((kind) => kind.name == value['kind'])
+        .firstOrNull;
+    final rawIds = value['sourceIds'];
+    final ids = rawIds is List
+        ? rawIds
+            .whereType<String>()
+            .where((id) => id.isNotEmpty)
+            .toSet()
+            .toList()
+        : const <String>[];
+    if (text is! String ||
+        text.trim().isEmpty ||
+        kind == null ||
+        from == null ||
+        through == null ||
+        through.isBefore(from) ||
+        ids.isEmpty) return null;
+    return ProfileObservation(
+        text: text,
+        kind: kind,
+        sourceIds: ids,
+        from: from,
+        through: through,
+        userRevised: value['userRevised'] == true,
+        userConfirmed: value['userConfirmed'] == true,
+        correctionId: value['correctionId'] is String
+            ? value['correctionId'] as String
+            : null,
+        portrait: ProfilePortrait.fromJson(value['portrait']));
+  }
+}
+
+class ProfilePortrait {
+  const ProfilePortrait({
+    required this.scene,
+    required this.meaning,
+    required this.tension,
+    required this.counterpoint,
+    required this.question,
+    required this.quote,
+    required this.quoteSourceId,
+    required this.counterQuote,
+    required this.counterSourceId,
+    this.stage = '',
+    this.currentPhase = false,
+  });
+
+  final String scene;
+  final String meaning;
+  final String tension;
+  final String counterpoint;
+  final String question;
+  final String quote;
+  final String quoteSourceId;
+  final String counterQuote;
+  final String counterSourceId;
+  final String stage;
+  final bool currentPhase;
+
+  Map<String, dynamic> toJson() => {
+        'scene': scene,
+        'meaning': meaning,
+        'tension': tension,
+        'counterpoint': counterpoint,
+        'question': question,
+        'quote': quote,
+        'quoteSourceId': quoteSourceId,
+        'counterQuote': counterQuote,
+        'counterSourceId': counterSourceId,
+        'stage': stage,
+        'currentPhase': currentPhase,
+      };
+
+  static ProfilePortrait? fromJson(Object? value) {
+    if (value is! Map) return null;
+    String text(String key) =>
+        (value[key] is String ? value[key] as String : '').trim();
+    final requiredFields = [
+      'scene',
+      'meaning',
+      'tension',
+      'counterpoint',
+      'question',
+      'quote',
+      'quoteSourceId',
+      'counterQuote',
+      'counterSourceId',
+    ];
+    if (requiredFields.any((key) => text(key).isEmpty)) return null;
+    final stage = text('stage');
+    return ProfilePortrait(
+      scene: text('scene'),
+      meaning: text('meaning'),
+      tension: text('tension'),
+      counterpoint: text('counterpoint'),
+      question: text('question'),
+      quote: text('quote'),
+      quoteSourceId: text('quoteSourceId'),
+      counterQuote: text('counterQuote'),
+      counterSourceId: text('counterSourceId'),
+      stage: const {'萌芽', '活跃', '转折', '沉寂', '回响'}.contains(stage) ? stage : '',
+      currentPhase: value['currentPhase'] == true,
+    );
+  }
+}
+
 class MemoryEntry {
   const MemoryEntry({
     required this.id,
@@ -12,11 +168,18 @@ class MemoryEntry {
     required this.people,
     required this.tags,
     this.evidenceEntryIds = const [],
+    this.sourceVersions = const {},
+    this.correctionVersions = const {},
+    this.profileObservations = const [],
+    this.profileDiaryVersions,
+    this.conflictSources = const {},
+    this.mergedMemoryIds = const [],
     this.importance = 0.56,
     this.confidence = 0.58,
     this.referenceCount = 0,
     this.decay = 0,
     this.archived = false,
+    this.userImportant = false,
   })  : updatedAt = updatedAt ?? createdAt,
         lastReferencedAt = lastReferencedAt ?? createdAt;
 
@@ -32,11 +195,20 @@ class MemoryEntry {
   final List<String> people;
   final List<String> tags;
   final List<String> evidenceEntryIds;
+  final Map<String, DateTime> sourceVersions;
+  final Map<String, DateTime> correctionVersions;
+  final List<ProfileObservation> profileObservations;
+  final Map<String, DateTime>? profileDiaryVersions;
+  final Map<String, ({DateTime diaryVersion, DateTime memoryVersion})>
+      conflictSources;
+  // An in-memory projection. The underlying memory records are stored separately.
+  final List<String> mergedMemoryIds;
   final double importance;
   final double confidence;
   final int referenceCount;
   final double decay;
   final bool archived;
+  final bool userImportant;
 
   String get title {
     if (tags.isNotEmpty) return tags.first;
@@ -65,11 +237,34 @@ class MemoryEntry {
         'people': people,
         'tags': tags,
         'evidenceEntryIds': evidenceEntryIds,
+        if (sourceVersions.isNotEmpty)
+          'sourceVersions': sourceVersions.map(
+            (id, version) => MapEntry(id, version.toIso8601String()),
+          ),
+        if (correctionVersions.isNotEmpty)
+          'correctionVersions': correctionVersions.map(
+            (id, version) => MapEntry(id, version.toIso8601String()),
+          ),
+        if (profileObservations.isNotEmpty)
+          'profileObservations':
+              profileObservations.map((item) => item.toJson()).toList(),
+        if (profileDiaryVersions case final versions?)
+          'profileDiaryVersions': versions.map(
+            (id, version) => MapEntry(id, version.toIso8601String()),
+          ),
+        if (conflictSources.isNotEmpty)
+          'conflictSources': conflictSources.map(
+            (id, link) => MapEntry(id, [
+              link.diaryVersion.toIso8601String(),
+              link.memoryVersion.toIso8601String()
+            ]),
+          ),
         'importance': importance,
         'confidence': confidence,
         'referenceCount': referenceCount,
         'decay': decay,
         'archived': archived,
+        if (userImportant) 'userImportant': true,
       };
 
   static MemoryEntry fromJson(Map<String, dynamic> json) {
@@ -98,11 +293,24 @@ class MemoryEntry {
       evidenceEntryIds: evidenceEntryIds.isEmpty
           ? _legacyEvidenceEntryIds(json['sourceEntryId'])
           : evidenceEntryIds,
+      sourceVersions: _sourceVersions(json['sourceVersions']),
+      correctionVersions: _sourceVersions(json['correctionVersions']),
+      profileObservations: json['profileObservations'] is List
+          ? (json['profileObservations'] as List)
+              .map(ProfileObservation.fromJson)
+              .nonNulls
+              .toList()
+          : const [],
+      profileDiaryVersions: json['profileDiaryVersions'] is Map
+          ? _sourceVersions(json['profileDiaryVersions'])
+          : null,
+      conflictSources: _conflictSources(json['conflictSources']),
       importance: _doubleValue(json['importance'], fallback: 0.56),
       confidence: _doubleValue(json['confidence'], fallback: 0.58),
       referenceCount: _intValue(json['referenceCount']),
       decay: _doubleValue(json['decay'], fallback: 0),
       archived: _boolValue(json['archived']),
+      userImportant: json['userImportant'] == true,
     );
   }
 
@@ -115,8 +323,14 @@ class MemoryEntry {
     int? referenceCount,
     double? decay,
     bool? archived,
+    bool? userImportant,
     String? sourceEntryId,
     List<String>? evidenceEntryIds,
+    Map<String, DateTime>? sourceVersions,
+    Map<String, DateTime>? correctionVersions,
+    List<ProfileObservation>? profileObservations,
+    Map<String, ({DateTime diaryVersion, DateTime memoryVersion})>?
+        conflictSources,
   }) {
     return MemoryEntry(
       id: id,
@@ -131,16 +345,49 @@ class MemoryEntry {
       people: people,
       tags: tags,
       evidenceEntryIds: evidenceEntryIds ?? this.evidenceEntryIds,
+      sourceVersions: sourceVersions ?? this.sourceVersions,
+      correctionVersions: correctionVersions ?? this.correctionVersions,
+      profileObservations: profileObservations ?? this.profileObservations,
+      profileDiaryVersions: profileDiaryVersions,
+      conflictSources: conflictSources ?? this.conflictSources,
       importance: importance ?? this.importance,
       confidence: confidence ?? this.confidence,
       referenceCount: referenceCount ?? this.referenceCount,
       decay: decay ?? this.decay,
       archived: archived ?? this.archived,
+      userImportant: userImportant ?? this.userImportant,
     );
   }
 
   static String _stringValue(Object? value) =>
       value is String ? value : value?.toString() ?? '';
+
+  static Map<String, DateTime> _sourceVersions(Object? value) {
+    if (value is! Map) return const {};
+    final versions = <String, DateTime>{};
+    for (final item in value.entries) {
+      final id = _stringValue(item.key);
+      final version = DateTime.tryParse(_stringValue(item.value));
+      if (id.isNotEmpty && version != null) versions[id] = version;
+    }
+    return versions;
+  }
+
+  static Map<String, ({DateTime diaryVersion, DateTime memoryVersion})>
+      _conflictSources(Object? value) {
+    if (value is! Map) return const {};
+    final links = <String, ({DateTime diaryVersion, DateTime memoryVersion})>{};
+    for (final item in value.entries) {
+      final raw = item.value;
+      if (item.key is! String || raw is! List || raw.length != 2) continue;
+      final diary = DateTime.tryParse(_stringValue(raw.first));
+      final memory = DateTime.tryParse(_stringValue(raw.last));
+      if (diary != null && memory != null) {
+        links[item.key] = (diaryVersion: diary, memoryVersion: memory);
+      }
+    }
+    return links;
+  }
 
   static List<String> _stringList(Object? value) {
     if (value is! List) return const [];

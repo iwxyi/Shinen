@@ -3,9 +3,12 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:trace_stone/data/models/app_auth_session.dart';
+import 'package:trace_stone/data/models/diary_entry.dart';
 import 'package:trace_stone/data/repositories/app_auth_repository.dart';
+import 'package:trace_stone/data/repositories/insight_repository.dart';
 import 'package:trace_stone/data/services/official_ai_service.dart';
 import 'package:trace_stone/data/services/ai_client_service.dart';
+import 'package:trace_stone/data/services/diary_analysis_service.dart';
 import 'package:trace_stone/data/services/embedding_service.dart';
 
 void main() {
@@ -36,7 +39,9 @@ void main() {
     server.listen((request) async {
       final text = await utf8.decoder.bind(request).join();
       requests.add({
+        'method': request.method,
         'path': request.uri.path,
+        'appId': request.uri.queryParameters['appId'],
         'type': request.uri.queryParameters['type'],
         'platform': request.uri.queryParameters['platformId'],
         'body': text.isEmpty ? null : jsonDecode(text),
@@ -67,6 +72,12 @@ void main() {
                 'platformId': defaultPlatform
               }
           }
+        };
+      } else if (request.uri.path == '/api/ai/chat/requests/accepted-test') {
+        data = {
+          'requestId': 'accepted-test',
+          'status': 'SUCCEEDED',
+          'result': {'content': chatContent, 'requestId': 'accepted-test'},
         };
       } else if (request.uri.path.endsWith('/chat')) {
         if (chatFailureStatuses.isNotEmpty) {
@@ -162,6 +173,108 @@ void main() {
     expect(jsonDecode(result)['reflection'], '正常洞察');
   });
 
+  test('official 1452 exposes the gateway reason and request ID', () async {
+    chatFailureStatuses.add(200);
+    chatFailureBody = {
+      'code': 1452,
+      'message': 'AI 未返回完整的 JSON 对象',
+      'data': {
+        'reason': 'OUTPUT_TRUNCATED',
+        'requestId': 'gateway-request-123',
+      },
+    };
+
+    await expectLater(
+      const AiClientService().completeJsonWithConfig(
+        config: AiClientConfig.official(
+            const OfficialAiModel('deepseek-flash', 3, 'deepseek')),
+        systemPrompt: '输出 JSON',
+        userPrompt: '测试资料',
+        maxTokens: 8192,
+      ),
+      throwsA(isA<AiClientException>()
+          .having(
+              (error) => error.kind, 'kind', AiClientErrorKind.responseFormat)
+          .having(
+              (error) => error.message,
+              'message',
+              allOf([
+                contains('code=1452'),
+                contains('reason=OUTPUT_TRUNCATED'),
+                contains('requestId=gateway-request-123'),
+              ]))),
+    );
+    expect(requests, hasLength(1));
+  });
+
+  for (final validFallback in [true, false]) {
+    test(
+        'diary analysis handles gateway 1452 with validFallback=$validFallback',
+        () async {
+      chatFailureStatuses.add(200);
+      chatFailureBody = {
+        'code': 1452,
+        'message': 'AI 未返回完整的 JSON 对象',
+        'data': {
+          'reason': 'OUTPUT_TRUNCATED',
+          'requestId': 'first-attempt-123'
+        },
+      };
+      chatContent = validFallback ? '{"reflection":"精简分析"}' : '{"reflection":';
+      final date = DateTime(2026, 12, 11);
+      final entry = DiaryEntry(
+        id: 'incomplete-json-$validFallback',
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        title: '测试日记',
+        content: '今天散步十分钟。',
+        location: '',
+        weather: '',
+        temperature: '',
+      );
+      final result =
+          const DiaryAnalysisService().analyzeEntry(entry, retryGeneration: 1);
+
+      if (validFallback) {
+        expect((await result).reflection, '精简分析');
+      } else {
+        await expectLater(
+            result,
+            throwsA(isA<AiClientException>()
+                .having((error) => error.retryable, 'retryable', false)
+                .having((error) => error.kind, 'kind',
+                    AiClientErrorKind.responseFormat)
+                .having(
+                    (error) => error.message,
+                    'message',
+                    allOf([
+                      contains('精简重试后仍未收到完整 JSON'),
+                      contains('首轮网关诊断'),
+                      contains('reason=OUTPUT_TRUNCATED'),
+                      contains('requestId=first-attempt-123'),
+                    ]))));
+        expect(await const InsightRepository().getInsight(entry.id), isNull);
+      }
+
+      final chats = requests.where((r) => r['path'] == '/api/ai/chat').toList();
+      expect(chats, hasLength(2));
+      final first = chats.first['body'] as Map;
+      final second = chats.last['body'] as Map;
+      expect(first['response_format'], {'type': 'json_object'});
+      expect(second, isNot(contains('response_format')));
+      expect(second['model'], first['model']);
+      expect(second['platformId'], first['platformId']);
+      expect(second['max_completion_tokens'], first['max_completion_tokens']);
+      expect(chats.last['key'], isNot(chats.first['key']));
+      final firstMessages = first['messages'] as List;
+      final secondMessages = second['messages'] as List;
+      expect(secondMessages.first, firstMessages.first);
+      expect(secondMessages.last['content'], contains('今天散步十分钟。'));
+      expect(secondMessages.last['content'], contains('每个数组最多一项'));
+    });
+  }
+
   test('official chat retries transient failures with the same key', () async {
     chatFailureStatuses.addAll([429, 503]);
     chatContent = '{"reflection":"recovered"}';
@@ -176,8 +289,9 @@ void main() {
     );
 
     expect(jsonDecode(result)['reflection'], 'recovered');
-    expect(requests.map((request) => request['key']),
-        List.filled(3, 'stable-request-key'));
+    final key = requests.first['key'] as String;
+    expect(key, matches(RegExp(r'^[0-9a-f]{64}$')));
+    expect(requests.map((request) => request['key']), List.filled(3, key));
     expect(requests.map((request) => request['body']),
         everyElement(requests.first['body']));
   });
@@ -199,6 +313,30 @@ void main() {
           .having((error) => error.retryAfter, 'retryAfter', Duration.zero)),
     );
     expect(requests, hasLength(1));
+  });
+
+  test('official chat polls an accepted request without posting it again',
+      () async {
+    chatFailureStatuses.add(200);
+    chatFailureBody = {
+      'code': 1409,
+      'message': '请求已受理，请查询 /api/ai/chat/requests/accepted-test',
+    };
+    chatContent = '{"reflection":"completed by the accepted request"}';
+
+    final result = await const AiClientService().completeJsonWithConfig(
+      config: AiClientConfig.official(
+          const OfficialAiModel('chat-test', 2, 'moacode')),
+      systemPrompt: '输出 JSON',
+      userPrompt: '日记',
+      maxTokens: 8192,
+    );
+
+    expect(
+        jsonDecode(result)['reflection'], 'completed by the accepted request');
+    expect(requests.map((request) => request['method']), ['POST', 'GET']);
+    expect(requests.last['path'], '/api/ai/chat/requests/accepted-test');
+    expect(requests.last['appId'], '1003');
   });
 
   for (final (status, code, message, retryable) in [

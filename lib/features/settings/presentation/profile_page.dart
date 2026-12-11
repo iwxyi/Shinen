@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_route_observer.dart';
@@ -18,6 +19,9 @@ import '../../../data/services/app_auth_service.dart';
 import '../../../data/services/app_account_service.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/services/ai_user_profile_service.dart';
+import '../../../data/models/memory_entry.dart';
+import '../../../data/utils/ai_source_formatter.dart';
+import '../../diary/presentation/diary_preview_dialog.dart';
 import '../../../data/services/webdav_auto_sync.dart';
 import '../../../data/services/webdav_sync_service.dart';
 
@@ -156,7 +160,8 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     if (_rebuildingProfile) return;
     setState(() => _rebuildingProfile = true);
     try {
-      final profileState = await _userProfileService.currentState();
+      final profileState =
+          await _userProfileService.currentState(includeCorpusChanges: false);
       if (!mounted) return;
       if (profileState.totalEntryCount == 0) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -181,6 +186,33 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
       );
     } finally {
       if (mounted) setState(() => _rebuildingProfile = false);
+    }
+  }
+
+  Future<void> _reviseObservation(ProfileObservation observation) async {
+    final value = await showDialog<String>(
+      context: context,
+      builder: (context) => _ProfileObservationEditor(text: observation.text),
+    );
+    if (value == null || !mounted) return;
+    final saved =
+        await _userProfileService.reviseObservation(observation, value);
+    if (!mounted) return;
+    await _refresh();
+    if (mounted && !saved) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('这条画像已更新，请重新打开后修改')));
+    }
+  }
+
+  Future<void> _confirmObservation(ProfileObservation observation) async {
+    final saved = await _userProfileService
+        .reviseObservation(observation, observation.text, confirm: true);
+    if (!mounted) return;
+    await _refresh();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(saved ? '已记下你的确认' : '这条画像已更新，请重新打开')));
     }
   }
 
@@ -227,6 +259,8 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
           loadingInitial: _loadingInitial,
           rebuildingProfile: _rebuildingProfile,
           onRebuildProfile: _rebuildUserProfile,
+          onReviseObservation: _reviseObservation,
+          onConfirmObservation: _confirmObservation,
           onOpenAccount: _openAccount,
           onLogin: _openLogin,
         ),
@@ -241,6 +275,8 @@ class _ProfileContent extends StatelessWidget {
     required this.loadingInitial,
     required this.rebuildingProfile,
     required this.onRebuildProfile,
+    required this.onReviseObservation,
+    required this.onConfirmObservation,
     required this.onOpenAccount,
     required this.onLogin,
   });
@@ -249,6 +285,8 @@ class _ProfileContent extends StatelessWidget {
   final bool loadingInitial;
   final bool rebuildingProfile;
   final VoidCallback onRebuildProfile;
+  final ValueChanged<ProfileObservation> onReviseObservation;
+  final ValueChanged<ProfileObservation> onConfirmObservation;
   final VoidCallback onOpenAccount;
   final VoidCallback onLogin;
 
@@ -283,6 +321,8 @@ class _ProfileContent extends StatelessWidget {
             developerMode: data.developerMode,
             rebuildingProfile: rebuildingProfile,
             onRebuildProfile: onRebuildProfile,
+            onReviseObservation: onReviseObservation,
+            onConfirmObservation: onConfirmObservation,
           ),
       ],
     );
@@ -458,18 +498,117 @@ class _UserProfileCard extends StatelessWidget {
     required this.developerMode,
     required this.rebuildingProfile,
     required this.onRebuildProfile,
+    required this.onReviseObservation,
+    required this.onConfirmObservation,
   });
 
   final AiUserProfileState? profileState;
   final bool developerMode;
   final bool rebuildingProfile;
   final VoidCallback onRebuildProfile;
+  final ValueChanged<ProfileObservation> onReviseObservation;
+  final ValueChanged<ProfileObservation> onConfirmObservation;
+
+  List<String> _profileStatus(AiUserProfileState state) => [
+        state.label,
+        '引用 ${state.sourceEntryCount} 篇 · 日记共 ${state.totalEntryCount} 篇',
+        if (state.changedEntryCount > 0) '变化 ${state.changedEntryCount} 篇',
+      ];
+
+  List<String> _observationDetails(
+          ProfileObservation observation, AiUserProfileState? state) =>
+      [
+        switch (observation.kind) {
+          ProfileObservationKind.stablePreference => '持续偏好',
+          ProfileObservationKind.recentNeed => '近期需要',
+          ProfileObservationKind.contextChoice => '特定处境',
+          ProfileObservationKind.hypothesis => '待验证的解释',
+        },
+        _dateLabel(observation.from),
+        if (observation.from != observation.through)
+          _dateLabel(observation.through),
+        if (observation.sourceIds
+            .any((id) => state?.staleSourceIds.contains(id) == true))
+          '来源有变化，待复核'
+        else if (state?.needsRecentEvidence(observation) == true)
+          '缺少近期印证',
+        if (observation.userRevised) '已由你改写',
+        if (observation.userConfirmed) '已由你确认',
+      ];
+
+  Future<void> _copyProfile(BuildContext context, AiUserProfileState state,
+      MemoryEntry profile) async {
+    String sourceIds(Iterable<String> ids) =>
+        ids.map((id) => formatAiSourceId('entry', id)).join('、');
+
+    final text = [
+      '用户画像',
+      _profileStatus(state).join(' · '),
+      '更新 ${_dateLabel(profile.updatedAt)} · 可信度 ${profile.confidence.toStringAsFixed(2)}',
+      'memoryId: ${profile.id}',
+      if (profile.tags.isNotEmpty) '标签 ${profile.tags.join('、')}',
+      for (final observation in _visiblePortraits(profile, state))
+        [
+          '侧面像 · ${_isCurrentPhase(observation) ? '最近的处境' : '较长期的线索'}',
+          ..._portraitParagraphs(observation.portrait!),
+          '反例原文 “${observation.portrait!.counterQuote}”',
+          if (observation.portrait!.stage.isNotEmpty)
+            '线索阶段 ${observation.portrait!.stage}',
+        ].join('\n\n'),
+      if (profile.profileObservations.isEmpty) ...[
+        profile.summary.trim(),
+        if (profile.allSourceEntryIds.isNotEmpty)
+          '来源日记 ${sourceIds(profile.allSourceEntryIds)}',
+      ] else
+        for (final observation in profile.profileObservations)
+          '${observation.text}\n'
+              '${_observationDetails(observation, state).join(' · ')}\n'
+              '来源日记 ${sourceIds(observation.sourceIds)}',
+    ].where((line) => line.isNotEmpty).join('\n\n');
+
+    var status = '已复制用户画像';
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } on PlatformException {
+      status = '复制失败，请重试';
+    }
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(status)));
+    }
+  }
+
+  List<ProfileObservation> _visiblePortraits(
+          MemoryEntry profile, AiUserProfileState? state) =>
+      profile.profileObservations
+          .where((observation) =>
+              observation.portrait != null &&
+              !observation.sourceIds
+                  .any((id) => state?.staleSourceIds.contains(id) == true))
+          .take(5)
+          .toList();
+
+  bool _isCurrentPhase(ProfileObservation observation) =>
+      observation.kind == ProfileObservationKind.recentNeed ||
+      observation.portrait?.currentPhase == true;
+
+  List<String> _portraitParagraphs(ProfilePortrait portrait) => [
+        portrait.scene,
+        '“${portrait.quote}”',
+        portrait.meaning,
+        portrait.tension,
+        portrait.counterpoint,
+        portrait.question,
+      ];
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final state = profileState;
     final profile = state?.profile;
+    final portraits = profile == null
+        ? const <ProfileObservation>[]
+        : _visiblePortraits(profile, state);
     return Card(
       elevation: 0,
       child: Padding(
@@ -484,6 +623,12 @@ class _UserProfileCard extends StatelessWidget {
                 Expanded(
                   child: Text('用户画像', style: theme.textTheme.titleLarge),
                 ),
+                if (developerMode && profile != null && state != null)
+                  IconButton(
+                    tooltip: '复制画像',
+                    icon: const Icon(Icons.copy_outlined),
+                    onPressed: () => _copyProfile(context, state, profile),
+                  ),
                 FilledButton.tonalIcon(
                   onPressed: rebuildingProfile ? null : onRebuildProfile,
                   icon: rebuildingProfile
@@ -500,12 +645,7 @@ class _UserProfileCard extends StatelessWidget {
             const SizedBox(height: 12),
             if (state != null) ...[
               Text(
-                [
-                  state.label,
-                  '覆盖 ${state.sourceEntryCount}/${state.totalEntryCount} 篇',
-                  if (state.changedEntryCount > 0)
-                    '变化 ${state.changedEntryCount} 篇',
-                ].join(' · '),
+                _profileStatus(state).join(' · '),
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -518,26 +658,99 @@ class _UserProfileCard extends StatelessWidget {
                 style: theme.textTheme.bodyMedium,
               )
             else ...[
-              for (final paragraph in profile.summary
-                  .split(RegExp(r'\n\s*\n'))
-                  .map((item) => item.trim())
-                  .where((item) => item.isNotEmpty)) ...[
-                Text(paragraph),
-                const SizedBox(height: 10),
+              if (profile.profileObservations.isEmpty)
+                for (final paragraph in profile.summary
+                    .split(RegExp(r'\n\s*\n'))
+                    .map((item) => item.trim())
+                    .where((item) => item.isNotEmpty)) ...[
+                  Text(paragraph),
+                  const SizedBox(height: 10),
+                ]
+              else ...[
+                if (portraits.isEmpty)
+                  for (final observation in profile.profileObservations)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(observation.text),
+                    ),
+                for (final current in [false, true])
+                  if (portraits
+                      .any((item) => _isCurrentPhase(item) == current)) ...[
+                    Text(current ? '最近的处境' : '较长期的线索',
+                        style: theme.textTheme.titleSmall),
+                    for (final observation in portraits
+                        .where((item) => _isCurrentPhase(item) == current))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 10, bottom: 14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (final paragraph
+                                in _portraitParagraphs(observation.portrait!))
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(paragraph),
+                              ),
+                            PopupMenuButton<String>(
+                              tooltip: '回应这段侧面像',
+                              onSelected: (choice) {
+                                if (choice == 'confirm') {
+                                  onConfirmObservation(observation);
+                                } else {
+                                  onReviseObservation(observation);
+                                }
+                              },
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(
+                                    value: 'confirm', child: Text('说得对')),
+                                PopupMenuItem(
+                                    value: 'disagree', child: Text('不太对')),
+                                PopupMenuItem(value: 'add', child: Text('补充')),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ExpansionTile(
+                  title: const Text('查看观察依据与原文'),
+                  tilePadding: EdgeInsets.zero,
+                  children: [
+                    for (final observation in profile.profileObservations)
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        title: Text(observation.text),
+                        subtitle: Text(_observationDetails(observation, state)
+                            .join(' · ')),
+                        children: [
+                          for (final (index, id)
+                              in observation.sourceIds.indexed)
+                            DiaryPreviewLink(
+                                entryId: id, title: '查看来源日记 ${index + 1}'),
+                          TextButton(
+                            onPressed: () => onReviseObservation(observation),
+                            child: const Text('改写这条画像'),
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
               ],
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  Chip(label: Text('来源 ${profile.allSourceEntryIds.length} 条')),
-                  Chip(
-                      label:
-                          Text('可信度 ${profile.confidence.toStringAsFixed(2)}')),
-                  Chip(label: Text('更新 ${_dateLabel(profile.updatedAt)}')),
-                ],
-              ),
               if (developerMode) ...[
                 const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Chip(
+                        label:
+                            Text('来源 ${profile.allSourceEntryIds.length} 条')),
+                    Chip(
+                        label: Text(
+                            '可信度 ${profile.confidence.toStringAsFixed(2)}')),
+                    Chip(label: Text('更新 ${_dateLabel(profile.updatedAt)}')),
+                  ],
+                ),
                 Text('memoryId: ${profile.id}',
                     style: theme.textTheme.bodySmall),
                 Text('tags: ${profile.tags.join(', ')}',
@@ -552,4 +765,45 @@ class _UserProfileCard extends StatelessWidget {
 
   static String _dateLabel(DateTime date) =>
       '${date.year}年${date.month}月${date.day}日';
+}
+
+class _ProfileObservationEditor extends StatefulWidget {
+  const _ProfileObservationEditor({required this.text});
+  final String text;
+
+  @override
+  State<_ProfileObservationEditor> createState() =>
+      _ProfileObservationEditorState();
+}
+
+class _ProfileObservationEditorState extends State<_ProfileObservationEditor> {
+  late final _controller = TextEditingController(text: widget.text);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('改写这条画像'),
+        content: TextField(
+          controller: _controller,
+          maxLines: 4,
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('取消')),
+          FilledButton(
+            onPressed: () {
+              final value = _controller.text.trim();
+              if (value.isNotEmpty) Navigator.of(context).pop(value);
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      );
 }

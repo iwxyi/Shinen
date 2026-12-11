@@ -12,7 +12,10 @@ import '../models/diary_insight.dart';
 import '../models/memory_entry.dart';
 import '../models/memory_retrieval_result.dart';
 import '../services/embedding_service.dart';
+import '../services/ai_queue_storage.dart';
 import 'ai_embedding_repository.dart';
+import 'ai_feedback_repository.dart';
+import 'diary_repository.dart';
 
 class MemoryRepository {
   const MemoryRepository({
@@ -27,8 +30,10 @@ class MemoryRepository {
 
   static const _indexKey = 'memory.entries.index';
   static const _prefix = 'memory.entries.';
+  static const _mergePrefix = 'memory.merges.';
 
-  Future<void> saveMemory(MemoryEntry memory) async {
+  Future<void> saveMemory(MemoryEntry memory,
+      {bool refreshEmbedding = true}) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('$_prefix${memory.id}', jsonEncode(memory.toJson()));
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
@@ -36,11 +41,60 @@ class MemoryRepository {
       index.add(memory.id);
       await prefs.setStringList(_indexKey, index);
     }
+    if (!refreshEmbedding) return;
     try {
       await _saveEmbeddingIfNeeded(memory);
     } on Object {
       // Memory text is the durable artifact; embeddings can be rebuilt later.
     }
+  }
+
+  Future<MemoryEntry?> getUserCorrection(String target) async {
+    final prefs = await SharedPreferences.getInstance();
+    return _getMemory(prefs, 'user-correction:$target');
+  }
+
+  Future<bool> saveUserCorrection({
+    required String target,
+    required String label,
+    required String text,
+    required Iterable<String> sourceIds,
+  }) async {
+    final id = 'user-correction:$target';
+    final note = text.trim();
+    if (note.isEmpty) {
+      await deleteMemory(id);
+      return true;
+    }
+    final sources =
+        await const DiaryRepository().getEntriesByIds(sourceIds.toSet());
+    if (sources.isEmpty) return false;
+    final corrections = await const AiFeedbackRepository().listCorrections();
+    final now = DateTime.now();
+    await saveMemory(
+        MemoryEntry(
+          id: id,
+          sourceEntryId: sources.first.id,
+          date: sources.first.date,
+          createdAt: now,
+          summary: note,
+          keywords: [label],
+          emotion: '',
+          people: const [],
+          tags: ['作者补充', label],
+          evidenceEntryIds: sources.map((entry) => entry.id).toList(),
+          sourceVersions: {
+            for (final entry in sources) entry.id: entry.updatedAt
+          },
+          correctionVersions: {
+            for (final entry in sources)
+              if (corrections[entry.id] case final correction?)
+                entry.id: correction.createdAt,
+          },
+          userImportant: true,
+        ),
+        refreshEmbedding: false);
+    return true;
   }
 
   Future<void> saveGeneratedMemory(MemoryEntry memory) async {
@@ -62,15 +116,20 @@ class MemoryRepository {
       emotion: memory.emotion,
       people: memory.people,
       tags: memory.tags,
-      evidenceEntryIds: {
-        ...existing.allSourceEntryIds,
-        ...memory.allSourceEntryIds,
-      }.toList(growable: false),
+      evidenceEntryIds: memory.sourceVersions.isEmpty
+          ? {...existing.allSourceEntryIds, ...memory.allSourceEntryIds}
+              .toList()
+          : memory.evidenceEntryIds,
+      sourceVersions: memory.sourceVersions,
+      correctionVersions: memory.correctionVersions,
+      profileObservations: memory.profileObservations,
+      conflictSources: existing.conflictSources,
       importance: existing.importance,
       confidence: existing.confidence,
       referenceCount: existing.referenceCount,
       decay: existing.decay,
       archived: existing.archived,
+      userImportant: existing.userImportant,
     ));
   }
 
@@ -92,6 +151,210 @@ class MemoryRepository {
     await saveMemory(memory.copyWith(updatedAt: DateTime.now()));
   }
 
+  Future<Map<String, MemorySourceStatus>> sourceStatuses(
+      Iterable<MemoryEntry> memories) async {
+    final scoped = memories.toList();
+    final stale = await staleSources(scoped);
+    return {
+      for (final memory in scoped)
+        memory.id: memory.sourceVersions.isEmpty
+            ? MemorySourceStatus.unverified
+            : stale[memory.id]!.isNotEmpty
+                ? MemorySourceStatus.needsReview
+                : MemorySourceStatus.current,
+    };
+  }
+
+  Future<Map<String, Set<String>>> staleSources(
+      Iterable<MemoryEntry> memories) async {
+    final scoped = memories.toList();
+    final ids = {
+      for (final memory in scoped) ...memory.sourceVersions.keys,
+    }.toList();
+    final active = <String, DateTime>{};
+    final corrections = ids.isEmpty
+        ? const <String, AiFeedback>{}
+        : await const AiFeedbackRepository().listCorrections();
+    const diaries = DiaryRepository();
+    for (var offset = 0; offset < ids.length; offset += 64) {
+      final entries = await diaries.getEntriesByIds(ids.skip(offset).take(64));
+      for (final entry in entries) {
+        active[entry.id] = entry.updatedAt;
+      }
+    }
+    return {
+      for (final memory in scoped)
+        memory.id: memory.sourceVersions.entries
+            .where((source) {
+              final recorded = memory.correctionVersions[source.key];
+              final current = corrections[source.key]?.createdAt;
+              return active[source.key]?.isAtSameMomentAs(source.value) !=
+                      true ||
+                  (recorded == null
+                      ? current != null
+                      : current?.isAtSameMomentAs(recorded) != true);
+            })
+            .map((source) => source.key)
+            .toSet(),
+    };
+  }
+
+  Future<List<MemoryEntry>> listUsableMemories() async {
+    final memories = await listMemories();
+    final statuses = await sourceStatuses(memories);
+    final usable = memories
+        .where((item) => statuses[item.id] != MemorySourceStatus.needsReview)
+        .toList();
+    final groups = await activeMergeGroups(usable);
+    final hidden = <String>{};
+    final projected = <String, MemoryEntry>{};
+    final byId = {for (final item in usable) item.id: item};
+    for (final group in groups.entries) {
+      projected[group.key] =
+          _projectMerge(byId[group.key]!, byId[group.value]!);
+      hidden.add(group.value);
+    }
+    return [
+      for (final memory in usable)
+        if (!hidden.contains(memory.id)) projected[memory.id] ?? memory,
+    ];
+  }
+
+  Future<Map<String, String>> activeMergeGroups(
+      List<MemoryEntry> memories) async {
+    final prefs = await SharedPreferences.getInstance();
+    final byId = {for (final memory in memories) memory.id: memory};
+    final groups = <String, String>{};
+    final used = <String>{};
+    final keys = prefs
+        .getKeys()
+        .where((key) => key.startsWith(_mergePrefix))
+        .toList()
+      ..sort();
+    for (final key in keys) {
+      final raw = _safeGetStringList(prefs, key);
+      if (raw == null || raw.length < 5 || raw.length.isEven) continue;
+      final primary = byId[key.substring(_mergePrefix.length)];
+      final secondary = byId[raw[0]];
+      if (primary == null ||
+          secondary == null ||
+          primary.id == secondary.id ||
+          primary.archived ||
+          secondary.archived ||
+          used.contains(primary.id) ||
+          used.contains(secondary.id) ||
+          primary.updatedAt.toIso8601String() != raw[1] ||
+          secondary.updatedAt.toIso8601String() != raw[2]) continue;
+      final versions = {
+        for (var i = 3; i < raw.length; i += 2) raw[i]: raw[i + 1],
+      };
+      final sources =
+          await const DiaryRepository().getEntriesByIds(versions.keys);
+      if (sources.length != versions.length ||
+          sources.any((source) =>
+              source.updatedAt.toIso8601String() != versions[source.id]))
+        continue;
+      used.addAll([primary.id, secondary.id]);
+      groups[primary.id] = secondary.id;
+    }
+    return groups;
+  }
+
+  Future<bool> mergeMemories(MemoryEntry first, MemoryEntry second) async {
+    final sources = {...first.allSourceEntryIds, ...second.allSourceEntryIds};
+    if (first.id == second.id ||
+        first.allSourceEntryIds.isEmpty ||
+        second.allSourceEntryIds.isEmpty ||
+        [first, second]
+            .any((item) => item.id == 'ai-user-profile' || item.archived)) {
+      return false;
+    }
+    return AiQueueStorage.run(() async {
+      final all = await listMemories();
+      final states = await sourceStatuses(
+          all.where((item) => item.id == first.id || item.id == second.id));
+      final byId = {for (final item in all) item.id: item};
+      final groups = await activeMergeGroups(all);
+      if ([first, second].any((item) {
+        final active = byId[item.id];
+        return active == null ||
+            active.updatedAt != item.updatedAt ||
+            active.archived ||
+            states[item.id] == MemorySourceStatus.needsReview ||
+            groups.containsKey(item.id) ||
+            groups.containsValue(item.id);
+      })) return false;
+      final raw = await const DiaryRepository().getEntriesByIds(sources);
+      if (raw.length != sources.length) return false;
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.setStringList('$_mergePrefix${first.id}', [
+        second.id,
+        first.updatedAt.toIso8601String(),
+        second.updatedAt.toIso8601String(),
+        for (final source in raw) ...[
+          source.id,
+          source.updatedAt.toIso8601String()
+        ],
+      ]);
+    });
+  }
+
+  List<MemoryEntry> suggestMergeCandidates(
+      MemoryEntry selected, Iterable<MemoryEntry> available) {
+    final terms = _tokens(
+        [selected.summary, ...selected.keywords, ...selected.people].join(' '));
+    final scored = [
+      for (final item in available)
+        (
+          item: item,
+          overlap: terms
+              .intersection(_tokens(
+                  [item.summary, ...item.keywords, ...item.people].join(' ')))
+              .length
+        ),
+    ]..sort((a, b) => b.overlap.compareTo(a.overlap));
+    return scored.map((item) => item.item).toList();
+  }
+
+  Future<void> undoMemoryMerge(String primaryId) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('$_mergePrefix$primaryId');
+  }
+
+  MemoryEntry _projectMerge(MemoryEntry first, MemoryEntry second) {
+    final later = first.date.isAfter(second.date) ? first : second;
+    return MemoryEntry(
+      id: first.id,
+      sourceEntryId: later.sourceEntryId,
+      date: later.date,
+      createdAt: first.createdAt,
+      updatedAt: first.updatedAt,
+      summary: {first.summary, second.summary}.join('\n\n'),
+      emotion: {first.emotion, second.emotion}
+          .where((item) => item.isNotEmpty)
+          .join('、'),
+      keywords: {...first.keywords, ...second.keywords}.toList(),
+      people: {...first.people, ...second.people}.toList(),
+      tags: {...first.tags, ...second.tags}.toList(),
+      evidenceEntryIds:
+          {...first.allSourceEntryIds, ...second.allSourceEntryIds}.toList(),
+      sourceVersions: {...first.sourceVersions, ...second.sourceVersions},
+      correctionVersions: {
+        ...first.correctionVersions,
+        ...second.correctionVersions
+      },
+      mergedMemoryIds: [first.id, second.id],
+      importance: first.importance >= second.importance
+          ? first.importance
+          : second.importance,
+      confidence: first.confidence <= second.confidence
+          ? first.confidence
+          : second.confidence,
+      decay: first.decay >= second.decay ? first.decay : second.decay,
+      userImportant: first.userImportant || second.userImportant,
+    );
+  }
+
   Future<int> countMemories() async {
     final prefs = await SharedPreferences.getInstance();
     final ids = (_safeGetStringList(prefs, _indexKey) ?? []).toSet();
@@ -100,6 +363,7 @@ class MemoryRepository {
 
   Future<void> deleteMemory(String id) async {
     final prefs = await SharedPreferences.getInstance();
+    await _removeMergeRecipes(prefs, memoryId: id);
     await prefs.remove('$_prefix$id');
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     index.remove(id);
@@ -126,6 +390,7 @@ class MemoryRepository {
 
   Future<void> deleteForSourceEntry(String entryId) async {
     final prefs = await SharedPreferences.getInstance();
+    await _removeMergeRecipes(prefs, entryId: entryId);
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     final nextIndex = <String>[];
     for (final id in index) {
@@ -135,7 +400,7 @@ class MemoryRepository {
         final remainingSources = memory.allSourceEntryIds
             .where((sourceId) => sourceId != entryId)
             .toList(growable: false);
-        if (remainingSources.isNotEmpty) {
+        if (remainingSources.isNotEmpty && memory.sourceVersions.isEmpty) {
           final updated = memory.copyWith(
             sourceEntryId: memory.sourceEntryId == entryId
                 ? remainingSources.first
@@ -155,6 +420,11 @@ class MemoryRepository {
           sourceId: id,
         );
       } else {
+        if (memory.conflictSources.containsKey(entryId)) {
+          final conflicts = {...memory.conflictSources}..remove(entryId);
+          final updated = memory.copyWith(conflictSources: conflicts);
+          await prefs.setString('$_prefix$id', jsonEncode(updated.toJson()));
+        }
         nextIndex.add(id);
       }
     }
@@ -169,12 +439,29 @@ class MemoryRepository {
     return results.map((result) => result.memory).toList();
   }
 
+  Future<void> _removeMergeRecipes(SharedPreferences prefs,
+      {String? memoryId, String? entryId}) async {
+    final keys =
+        prefs.getKeys().where((key) => key.startsWith(_mergePrefix)).toList();
+    for (final key in keys) {
+      final raw = _safeGetStringList(prefs, key);
+      if (raw == null || raw.isEmpty) continue;
+      if ((memoryId != null &&
+              (key == '$_mergePrefix$memoryId' || raw.first == memoryId)) ||
+          (entryId != null &&
+              Iterable<int>.generate((raw.length - 3).clamp(0, raw.length) ~/ 2)
+                  .any((index) => raw[3 + index * 2] == entryId))) {
+        await prefs.remove(key);
+      }
+    }
+  }
+
   Future<List<MemoryRetrievalResult>> findRelatedWithReasons({
     required DiaryEntry entry,
     int limit = 8,
     bool Function(MemoryEntry)? include,
   }) async {
-    final memories = await listMemories();
+    final memories = await listUsableMemories();
     AiEmbeddingResult? queryEmbedding;
     Map<String, AiEmbedding> memoryEmbeddings = const {};
     try {
@@ -249,18 +536,28 @@ class MemoryRepository {
       }
       var semanticSimilarity = 0.0;
       var semanticScore = 0;
-      final memoryEmbedding = memoryEmbeddings[memory.id];
-      if (queryEmbedding != null &&
-          memoryEmbedding != null &&
-          memoryEmbedding.modelId == queryEmbedding.modelId &&
-          memoryEmbedding.modelVersion == queryEmbedding.modelVersion &&
-          memoryEmbedding.dimensions == queryEmbedding.dimensions) {
-        final similarity = kIsWeb
-            ? (await scoreVectorsInBackground(
-                    queryEmbedding.vector, [memoryEmbedding.vector]))
-                .single
-            : _embeddingService.cosineSimilarity(
-                queryEmbedding.vector, memoryEmbedding.vector);
+      final query = queryEmbedding;
+      if (query != null) {
+        final ids = memory.mergedMemoryIds.isEmpty
+            ? [memory.id]
+            : memory.mergedMemoryIds;
+        final vectors = ids
+            .map((id) => memoryEmbeddings[id])
+            .nonNulls
+            .where((embedding) =>
+                embedding.modelId == query.modelId &&
+                embedding.modelVersion == query.modelVersion &&
+                embedding.dimensions == query.dimensions)
+            .map((embedding) => embedding.vector)
+            .toList();
+        final similarities = vectors.isEmpty
+            ? const <double>[]
+            : kIsWeb
+                ? await scoreVectorsInBackground(query.vector, vectors)
+                : vectors.map((vector) =>
+                    _embeddingService.cosineSimilarity(query.vector, vector));
+        final similarity = similarities.fold(
+            0.0, (best, value) => value > best ? value : best);
         if (similarity > 0.12) {
           semanticSimilarity = similarity;
           semanticScore = (similarity * 10).round();
@@ -274,17 +571,13 @@ class MemoryRepository {
         reasons.add(
             '记忆权重：重要度 ${memory.importance.toStringAsFixed(2)}，置信度 ${memory.confidence.toStringAsFixed(2)}');
       }
-      if (memory.referenceCount > 0) {
-        score += memory.referenceCount.clamp(0, 3);
-      }
-      final referenceScore = memory.referenceCount.clamp(0, 3);
       var decayPenalty = 0;
       if (memory.decay > 0) {
         final penalty = (memory.decay * 4).round();
         decayPenalty = penalty;
         score -= penalty;
         if (penalty > 0) {
-          reasons.add('长期未引用降权：-$penalty');
+          reasons.add('记忆降权：-$penalty');
         }
       }
       if (score > 0) {
@@ -299,7 +592,6 @@ class MemoryRepository {
             if (peopleScore > 0) 'people': peopleScore.toDouble(),
             if (semanticScore > 0) 'semantic': semanticSimilarity,
             if (lifecycleScore > 0) 'lifecycle': lifecycleScore.toDouble(),
-            if (referenceScore > 0) 'reference': referenceScore.toDouble(),
             if (decayPenalty > 0) 'decay': -decayPenalty.toDouble(),
           },
         ));
@@ -326,6 +618,14 @@ class MemoryRepository {
     ));
   }
 
+  Future<void> markImportant(String id, {required bool important}) async {
+    final prefs = await SharedPreferences.getInstance();
+    final memory = await _getMemory(prefs, id);
+    if (memory == null) return;
+    final updated = memory.copyWith(userImportant: important);
+    await prefs.setString('$_prefix$id', jsonEncode(updated.toJson()));
+  }
+
   Future<void> correctSummary({
     required String id,
     required String summary,
@@ -337,6 +637,7 @@ class MemoryRepository {
     if (value.isEmpty) return;
     await saveMemory(memory.copyWith(
       summary: value,
+      profileObservations: const [],
       confidence: (memory.confidence + 0.12).clamp(0, 1).toDouble(),
       archived: false,
       updatedAt: DateTime.now(),
@@ -381,6 +682,7 @@ class MemoryRepository {
 
   Future<void> applyContradictions({
     required Iterable<InsightContradiction> contradictions,
+    required DiaryEntry source,
   }) async {
     final meaningful = contradictions
         .where((item) => item.oldMemoryId.trim().isNotEmpty)
@@ -393,20 +695,14 @@ class MemoryRepository {
         _normalizeMemoryId(contradiction.oldMemoryId),
       );
       if (memory == null) continue;
-      final confidence = (contradiction.confidence ?? 0.55).clamp(0, 1);
-      final confidencePenalty = (0.06 + confidence * 0.12).clamp(0, 0.18);
-      final importancePenalty = (0.04 + confidence * 0.08).clamp(0, 0.12);
-      final decayIncrease = (0.08 + confidence * 0.14).clamp(0, 0.22);
-      final nextConfidence =
-          (memory.confidence - confidencePenalty).clamp(0, 1).toDouble();
-      await saveMemory(memory.copyWith(
-        confidence: nextConfidence,
-        importance:
-            (memory.importance - importancePenalty).clamp(0, 1).toDouble(),
-        decay: (memory.decay + decayIncrease).clamp(0, 1).toDouble(),
-        archived: nextConfidence < 0.25,
-        updatedAt: DateTime.now(),
-      ));
+      final link =
+          (diaryVersion: source.updatedAt, memoryVersion: memory.updatedAt);
+      if (memory.conflictSources[source.id] == link) continue;
+      final updated = memory.copyWith(
+        conflictSources: {...memory.conflictSources, source.id: link},
+      );
+      await prefs.setString(
+          '$_prefix${memory.id}', jsonEncode(updated.toJson()));
     }
   }
 
@@ -420,25 +716,26 @@ class MemoryRepository {
   int _lifecycleScore(MemoryEntry memory, DateTime referenceDate) {
     final base = (memory.importance.clamp(0, 1) * 4) +
         (memory.confidence.clamp(0, 1) * 4);
-    final daysSinceReferenced =
-        referenceDate.difference(memory.lastReferencedAt).inDays.abs();
-    final recencyBonus = daysSinceReferenced <= 30
+    final age = referenceDate.difference(memory.date).inDays.abs();
+    final recencyBonus = age <= 30
         ? 1.5
-        : daysSinceReferenced <= 180
+        : age <= 180
             ? 0.8
             : 0;
-    return (base + recencyBonus).round();
+    return (base + recencyBonus + (memory.userImportant ? 3 : 0)).round();
   }
 
   Future<void> _markReferenced(Iterable<MemoryEntry> memories) async {
+    final prefs = await SharedPreferences.getInstance();
     final now = DateTime.now();
-    for (final memory in memories) {
-      await saveMemory(memory.copyWith(
+    for (final id in memories.map((memory) => memory.id).toSet()) {
+      final original = await _getMemory(prefs, id);
+      if (original == null) continue;
+      final updated = original.copyWith(
         lastReferencedAt: now,
-        referenceCount: memory.referenceCount + 1,
-        decay: (memory.decay * 0.7).clamp(0, 1).toDouble(),
-        updatedAt: now,
-      ));
+        referenceCount: original.referenceCount + 1,
+      );
+      await prefs.setString('$_prefix$id', jsonEncode(updated.toJson()));
     }
   }
 

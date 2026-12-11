@@ -1403,7 +1403,13 @@ class _AiQueueCardState extends State<_AiQueueCard> {
       counts.add(
           '$label ${items.where((j) => j.state == AiAnalysisJobState.completed).length}/${items.length}');
     }
-    final dependency = snapshot.dependencyReasons.values.firstOrNull;
+    final waitingDiaries = jobs.where((item) =>
+        item.type == AiAnalysisJobType.diary &&
+        snapshot.dependencyReasons.containsKey(item.id));
+    final waitingDiaryCount = waitingDiaries.length;
+    final dependency = waitingDiaryCount > 0
+        ? '另有 $waitingDiaryCount 篇日记在等前面的日记完成分析和记忆更新'
+        : snapshot.dependencyReasons.values.firstOrNull;
     final completion = Semantics(
       button: true,
       expanded: _showCounts,
@@ -1483,15 +1489,18 @@ class _AiQueueCardState extends State<_AiQueueCard> {
             style: theme.textTheme.bodySmall
                 ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
       ],
-      if (snapshot.failedCount > 0) ...[
+      if (snapshot.failedCount > 0 || snapshot.nextScheduledRetry != null) ...[
         const SizedBox(height: 8),
         Row(children: [
           Expanded(
-              child: Text('${snapshot.failedCount} 项失败',
-                  style: TextStyle(color: theme.colorScheme.error))),
+              child: snapshot.failedCount > 0
+                  ? Text('${snapshot.failedCount} 项失败',
+                      style: TextStyle(color: theme.colorScheme.error))
+                  : const SizedBox.shrink()),
           TextButton(
               onPressed: isContinuing ? null : onRetry,
-              child: const Text('重试失败项')),
+              child:
+                  Text(snapshot.nextScheduledRetry != null ? '立即重试' : '重试失败项')),
         ]),
       ],
       if (dependency != null) ...[
@@ -1562,7 +1571,7 @@ class _QueueTaskDescriptionState extends State<_QueueTaskDescription> {
         };
         final stage = switch (job.currentStage) {
           AiAnalysisStage.embedding => '建立相似记忆索引',
-          AiAnalysisStage.generatingInsight => '生成日记洞察',
+          AiAnalysisStage.generatingInsight => '分析日记',
           _ => job.stageLabel,
         };
         return ValueListenableBuilder<Map<String, AiQueueTaskProgress>>(

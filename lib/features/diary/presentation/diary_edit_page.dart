@@ -7,6 +7,7 @@ import 'package:calendar_date_picker2/calendar_date_picker2.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
@@ -19,14 +20,20 @@ import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_insight.dart';
+import '../../../data/models/entry_summary.dart';
+import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_media_repository.dart';
 import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/diary_change_bus.dart';
+import '../../../data/repositories/entry_summary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
+import '../../../data/repositories/memory_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
+import '../../../data/services/ai_queue_storage.dart';
 import '../../../data/services/ai_repair_service.dart';
 import '../../../data/services/location_weather_service.dart';
 import '../../ai_insight/presentation/ai_feedback_bar.dart';
+import '../../ai_insight/presentation/summary_copy_button.dart';
 import 'map_picker_page.dart';
 
 class DiaryEditPage extends StatefulWidget {
@@ -56,10 +63,13 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   final _controller = TextEditingController();
   final _titleController = TextEditingController();
   final _focusNode = FocusNode();
+  final _titleFocusNode = FocusNode();
   final _picker = ImagePicker();
   final _repository = const DiaryRepository();
   final _mediaRepository = const DiaryMediaRepository();
   final _insightRepository = const InsightRepository();
+  late final _developerMode =
+      const DeveloperSettingsRepository().isDeveloperModeEnabled();
   final _analysisQueueRunner = const AiAnalysisQueueRunner();
   final _aiRepairService = const AiRepairService();
   final _locationWeatherService = const LocationWeatherService();
@@ -142,6 +152,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     _autoSaveTimer?.cancel();
     _controller.removeListener(_onTextChanged);
     _focusNode.dispose();
+    _titleFocusNode.dispose();
     _controller.dispose();
     _titleController.dispose();
     super.dispose();
@@ -308,7 +319,15 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   Future<_ReadInsightData> _loadReadInsightData(String entryId) async {
     final insight = await _insightRepository.getInsight(entryId);
     final status = await _insightRepository.getStatus(entryId);
-    final data = _ReadInsightData(insight: insight, status: status);
+    final developerMode = await _developerMode;
+    final summary = developerMode || insight != null
+        ? await const EntrySummaryRepository().getSummary(entryId)
+        : null;
+    final data = _ReadInsightData(
+        insight: insight,
+        status: status,
+        summary: summary,
+        developerMode: developerMode);
     _scheduleInsightPollIfNeeded(entryId, data);
     return data;
   }
@@ -337,17 +356,17 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     });
   }
 
-  Future<void> _refreshInsight([DiaryEntry? source]) async {
-    final entry = source ?? _currentEntry();
-    if (entry.content.trim().isEmpty || _isAnalyzingDiary) return;
+  Future<void> _refreshInsight() async {
+    if (_isAnalyzingDiary) return;
     setState(() {
       _isAnalyzingDiary = true;
       _analysisError = null;
     });
     try {
-      await _repository.saveEntry(entry);
-      await _insightRepository.deleteForEntry(entry.id);
+      final entry = await _repository.getEntryById(_entryId);
+      if (entry == null || entry.content.trim().isEmpty || !mounted) return;
       await _analysisQueueRunner.enqueue(entry, start: false);
+      if (!mounted) return;
       setState(() {
         _insightFuture = _loadReadInsightData(entry.id);
       });
@@ -699,10 +718,21 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
   }
 
-  void _enterEditMode() {
-    setState(() => _isEditing = true);
+  void _enterEditMode({TextPosition? position, bool title = false}) {
+    if (_isBootstrapping || _isEditing) return;
+    if (position != null) {
+      final controller = title ? _titleController : _controller;
+      controller.selection = TextSelection.collapsed(
+        offset: position.offset.clamp(0, controller.text.length),
+        affinity: position.affinity,
+      );
+    }
+    setState(() {
+      _isEditing = true;
+      _isPreview = false;
+    });
     widget.onEditingChanged?.call(true);
-    _restoreFocus();
+    _restoreFocus(title ? _titleFocusNode : _focusNode);
   }
 
   Future<void> _closeEditor() async {
@@ -1248,9 +1278,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     });
   }
 
-  void _restoreFocus() {
+  void _restoreFocus([FocusNode? node]) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusNode.requestFocus();
+      if (mounted) (node ?? _focusNode).requestFocus();
     });
   }
 
@@ -1322,7 +1352,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Focus(
+    final page = Focus(
       onKeyEvent: (_, event) {
         if (!_isEditing ||
             event is! KeyDownEvent ||
@@ -1371,6 +1401,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
             title: _isEditing
                 ? TextField(
                     controller: _titleController,
+                    focusNode: _titleFocusNode,
+                    selectAllOnFocus: false,
                     autofocus: widget.entryId == null && widget.focusTitle,
                     onChanged: (_) => _onTextChanged(),
                     style: Theme.of(context).textTheme.titleLarge,
@@ -1382,18 +1414,23 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                       ),
                     ),
                   )
-                : Text(
-                    _titleController.text.trim().isEmpty
-                        ? '日记'
-                        : _titleController.text,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: _titleController.text.trim().isEmpty
-                        ? TextStyle(
-                            color:
-                                Theme.of(context).colorScheme.onSurfaceVariant,
-                          )
-                        : null,
+                : _DiaryReadText(
+                    onEdit: (position) =>
+                        _enterEditMode(position: position, title: true),
+                    child: Text(
+                      _titleController.text.trim().isEmpty
+                          ? '日记'
+                          : _titleController.text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: _titleController.text.trim().isEmpty
+                          ? TextStyle(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                            )
+                          : null,
+                    ),
                   ),
             actions: [
               if (!_isEditing && widget.onNavigate != null) ...[
@@ -1492,6 +1529,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                               ))
                         : _DiaryReadView(
                             text: _controller.text,
+                            onEdit: (position) =>
+                                _enterEditMode(position: position),
                             attachments: _attachments,
                             mediaRepository: _mediaRepository,
                             isAnalyzing: _isAnalyzingDiary,
@@ -1547,6 +1586,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         ),
       ),
     );
+    return widget.onNavigate == null ? SelectionArea(child: page) : page;
   }
 
   Future<void> _saveWithFeedback() async {
@@ -1578,6 +1618,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       if (!mounted) return;
       setState(() => _isEditing = false);
       _focusNode.unfocus();
+      _titleFocusNode.unfocus();
       widget.onEditingChanged?.call(false);
       widget.onNavigate?.call(direction);
     } on Exception catch (error) {
@@ -1653,7 +1694,7 @@ class _DiaryReaderState extends State<DiaryReader> {
 
   @override
   Widget build(BuildContext context) {
-    return Focus(
+    final reader = Focus(
       autofocus: true,
       onKeyEvent: (_, event) {
         if (_editing || event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -1702,6 +1743,8 @@ class _DiaryReaderState extends State<DiaryReader> {
         ),
       ),
     );
+    // Let the inner PageView claim horizontal drags before text selection.
+    return SelectionArea(child: reader);
   }
 }
 
@@ -2592,6 +2635,7 @@ class _AttachmentImage extends StatelessWidget {
 class _DiaryReadView extends StatelessWidget {
   const _DiaryReadView({
     required this.text,
+    required this.onEdit,
     required this.attachments,
     required this.mediaRepository,
     required this.isAnalyzing,
@@ -2602,6 +2646,7 @@ class _DiaryReadView extends StatelessWidget {
   });
 
   final String text;
+  final ValueChanged<TextPosition> onEdit;
   final List<DiaryAttachment> attachments;
   final DiaryMediaRepository mediaRepository;
   final bool isAnalyzing;
@@ -2613,33 +2658,43 @@ class _DiaryReadView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final lines = text.isEmpty ? ['还没有内容。'] : text.split('\n');
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(22, 18, 22, 34),
-          children: [
-            for (final line in lines)
-              _PreviewLine(
-                line: line,
-                attachments: attachments,
-                mediaRepository: mediaRepository,
-              ),
-            const SizedBox(height: 26),
-            _SoftDivider(),
-            const SizedBox(height: 20),
-            _ReadInsightSection(
-              isAnalyzing: isAnalyzing,
-              insightFuture: insightFuture,
-              error: error,
-              onRegenerationQueued: onRegenerationQueued,
-            ),
-            const SizedBox(height: 24),
-            _ReadEndMark(
-              onRefresh: isAnalyzing ? null : onRefresh,
-            ),
-          ],
-        ),
+    final paragraphs = <Widget>[];
+    var offset = 0;
+    for (final line in lines) {
+      final lineOffset = offset;
+      paragraphs.add(_PreviewLine(
+        line: line,
+        attachments: attachments,
+        mediaRepository: mediaRepository,
+        onEdit: (position) => onEdit(TextPosition(
+          offset: lineOffset + position.offset,
+          affinity: position.affinity,
+        )),
+      ));
+      offset += line.length + 1;
+    }
+    const editButtonClearance = 56.0 + kFloatingActionButtonMargin + 8.0;
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.paddingOf(context).bottom + editButtonClearance,
+      ),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
+        children: [
+          ...paragraphs,
+          const SizedBox(height: 26),
+          _SoftDivider(),
+          const SizedBox(height: 20),
+          _ReadInsightSection(
+            isAnalyzing: isAnalyzing,
+            insightFuture: insightFuture,
+            error: error,
+            onRefresh: onRefresh,
+            onRegenerationQueued: onRegenerationQueued,
+          ),
+          const SizedBox(height: 24),
+          const _ReadEndMark(),
+        ],
       ),
     );
   }
@@ -2673,9 +2728,9 @@ class _InkWashDividerPainter extends CustomPainter {
     final shader = LinearGradient(
       colors: [
         color.withValues(alpha: 0),
-        color.withValues(alpha: 0.18),
-        color.withValues(alpha: 0.56),
-        color.withValues(alpha: 0.18),
+        color.withValues(alpha: 0.30),
+        color.withValues(alpha: 0.78),
+        color.withValues(alpha: 0.30),
         color.withValues(alpha: 0),
       ],
       stops: const [0, 0.22, 0.52, 0.82, 1],
@@ -2685,7 +2740,7 @@ class _InkWashDividerPainter extends CustomPainter {
       ..shader = shader
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
-      ..strokeWidth = 1.2;
+      ..strokeWidth = 1.6;
 
     final path = Path()
       ..moveTo(0, centerY + 0.8)
@@ -2696,7 +2751,7 @@ class _InkWashDividerPainter extends CustomPainter {
     canvas.drawPath(path, basePaint);
 
     final corePaint = Paint()
-      ..color = color.withValues(alpha: 0.22)
+      ..color = color.withValues(alpha: 0.34)
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeWidth = 2.6;
@@ -2707,7 +2762,7 @@ class _InkWashDividerPainter extends CustomPainter {
     );
 
     final washPaint = Paint()
-      ..color = color.withValues(alpha: 0.08)
+      ..color = color.withValues(alpha: 0.12)
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeWidth = 4.2;
@@ -2725,9 +2780,7 @@ class _InkWashDividerPainter extends CustomPainter {
 }
 
 class _ReadEndMark extends StatelessWidget {
-  const _ReadEndMark({required this.onRefresh});
-
-  final VoidCallback? onRefresh;
+  const _ReadEndMark();
 
   @override
   Widget build(BuildContext context) {
@@ -2750,14 +2803,6 @@ class _ReadEndMark extends StatelessWidget {
             ),
           ),
           Container(width: 18, height: 1, color: color.withValues(alpha: 0.42)),
-          const SizedBox(width: 4),
-          IconButton(
-            tooltip: '重新分析',
-            visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-            onPressed: onRefresh,
-            icon: Icon(Icons.refresh, size: 14, color: color),
-          ),
         ],
       ),
     );
@@ -2769,40 +2814,141 @@ class _ReadInsightSection extends StatelessWidget {
     required this.isAnalyzing,
     required this.insightFuture,
     required this.error,
+    required this.onRefresh,
     required this.onRegenerationQueued,
   });
 
   final bool isAnalyzing;
   final Future<_ReadInsightData>? insightFuture;
   final String? error;
+  final VoidCallback onRefresh;
   final VoidCallback onRegenerationQueued;
+
+  Future<void> _editDayLine(BuildContext context, EntrySummary summary) async {
+    var draft = summary.dayUserLine;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('今天的一句话'),
+        content: TextFormField(
+          initialValue: draft,
+          autofocus: true,
+          maxLines: 3,
+          maxLength: 200,
+          onChanged: (value) => draft = value,
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('保存')),
+        ],
+      ),
+    );
+    if (accepted != true ||
+        !context.mounted ||
+        draft.trim() == summary.dayUserLine) return;
+    final saved = await AiQueueStorage.run(() async {
+      const diaries = DiaryRepository();
+      final entry = await diaries.getEntryById(summary.entryId);
+      if (entry == null ||
+          !entry.updatedAt.isAtSameMomentAs(summary.entryUpdatedAt))
+        return false;
+      if (!await const EntrySummaryRepository().saveDayUserLine(summary, draft))
+        return false;
+      await const MemoryRepository().saveUserCorrection(
+          target: 'day:${entry.id}',
+          label: '今天的一句话',
+          text: draft,
+          sourceIds: [entry.id]);
+      await diaries.markPeriodAnalysisChanged(entry);
+      return true;
+    });
+    if (!context.mounted) return;
+    if (saved) onRegenerationQueued();
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(saved ? '已保存今天的一句话' : '日记已有变化，请重新打开后再编辑')));
+  }
 
   @override
   Widget build(BuildContext context) {
     if (isAnalyzing) return const _InsightLoadingBlock();
-    if (error != null) return _InsightErrorBlock(message: error!);
     return FutureBuilder<_ReadInsightData>(
       future: insightFuture,
       builder: (context, snapshot) {
         final data = snapshot.data;
         final status = data?.status;
-        if (status?.state == DiaryAnalysisState.failed) {
-          return _InsightErrorBlock(message: status?.message ?? '分析失败');
-        }
-        if (status?.state == DiaryAnalysisState.incomplete) {
-          return _InsightIncompleteBlock(
-            message: status?.message ?? '分析未完成，稍后可以重新分析。',
-          );
-        }
-        if (status?.state == DiaryAnalysisState.queued ||
-            status?.state == DiaryAnalysisState.analyzing) {
-          return _InsightLoadingBlock(message: status?.message);
-        }
         final insight = data?.insight;
-        if (insight == null) return const _InsightEmptyBlock();
-        return _InsightResultBlock(
-          insight: insight,
-          onRegenerationQueued: onRegenerationQueued,
+        final summary = data?.summary;
+        final busy = status?.state == DiaryAnalysisState.queued ||
+            status?.state == DiaryAnalysisState.analyzing;
+        final actions = [
+          if (summary != null && data?.developerMode == true)
+            SummaryCopyButton(
+              title: '日记摘要',
+              buildText: () => diarySummaryCopyText(summary),
+              style: IconButton.styleFrom(iconSize: 17),
+            ),
+          IconButton(
+            tooltip: '重新分析',
+            onPressed: busy ? null : onRefresh,
+            icon: const Icon(Icons.refresh, size: 18),
+          ),
+        ];
+        final showFeedback = insight != null &&
+            error == null &&
+            !busy &&
+            status?.state != DiaryAnalysisState.failed &&
+            status?.state != DiaryAnalysisState.incomplete;
+        final content = error != null
+            ? _InsightErrorBlock(message: error!)
+            : switch (status?.state) {
+                DiaryAnalysisState.failed =>
+                  _InsightErrorBlock(message: status?.message ?? '分析失败'),
+                DiaryAnalysisState.incomplete => _InsightIncompleteBlock(
+                    message: status?.message ?? '分析未完成，稍后可以重新分析。'),
+                DiaryAnalysisState.queued ||
+                DiaryAnalysisState.analyzing =>
+                  _InsightLoadingBlock(message: status?.message),
+                _ => insight == null
+                    ? const _InsightEmptyBlock()
+                    : _InsightResultBlock(
+                        insight: insight,
+                        actions: actions,
+                        onRegenerationQueued: onRegenerationQueued,
+                      ),
+              };
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (summary != null &&
+                summary.dayNarrative.isNotEmpty &&
+                (status == null ||
+                    status.state == DiaryAnalysisState.completed))
+              ExpansionTile(
+                key: PageStorageKey('day-narrative-${summary.entryId}'),
+                initiallyExpanded: true,
+                tilePadding: EdgeInsets.zero,
+                title:
+                    Text(summary.dayTitle.isEmpty ? '日总结' : summary.dayTitle),
+                children: [
+                  SimpleMarkdownText(text: summary.dayNarrative),
+                  if (summary.dayQuote.isNotEmpty)
+                    Text('“${summary.dayQuote}”'),
+                  if (summary.dayUserLine.isNotEmpty)
+                    Text('你留下的一句话\n${summary.dayUserLine}'),
+                  TextButton(
+                      onPressed: () => _editDayLine(context, summary),
+                      child: const Text('今天的一句话')),
+                ],
+              ),
+            content,
+            if (!showFeedback)
+              Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Wrap(children: actions)),
+          ],
         );
       },
     );
@@ -2923,19 +3069,28 @@ class _InsightErrorBlock extends StatelessWidget {
 }
 
 class _ReadInsightData {
-  const _ReadInsightData({required this.insight, required this.status});
+  const _ReadInsightData({
+    required this.insight,
+    required this.status,
+    required this.summary,
+    required this.developerMode,
+  });
 
   final DiaryInsight? insight;
   final DiaryAnalysisStatus? status;
+  final EntrySummary? summary;
+  final bool developerMode;
 }
 
 class _InsightResultBlock extends StatelessWidget {
   const _InsightResultBlock({
     required this.insight,
+    required this.actions,
     required this.onRegenerationQueued,
   });
 
   final DiaryInsight insight;
+  final List<Widget> actions;
   final VoidCallback onRegenerationQueued;
 
   @override
@@ -2968,10 +3123,14 @@ class _InsightResultBlock extends StatelessWidget {
             SimpleMarkdownText(text: insight.stoneDescription),
         ],
         const SizedBox(height: 12),
-        AiFeedbackBar(
-          entryId: insight.entryId,
-          compact: true,
-          onRegenerationQueued: onRegenerationQueued,
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: AiFeedbackBar(
+            entryId: insight.entryId,
+            compact: true,
+            leadingActions: actions,
+            onRegenerationQueued: onRegenerationQueued,
+          ),
         ),
       ],
     );
@@ -3011,19 +3170,36 @@ class _PreviewLine extends StatelessWidget {
     required this.line,
     required this.attachments,
     required this.mediaRepository,
+    this.onEdit,
   });
 
   final String line;
   final List<DiaryAttachment> attachments;
   final DiaryMediaRepository mediaRepository;
+  final ValueChanged<TextPosition>? onEdit;
+
+  Widget _text({int prefixLength = 0, TextStyle? style}) {
+    final child = Text(line.substring(prefixLength), style: style);
+    final edit = onEdit;
+    if (edit == null) return child;
+    return _DiaryReadText(
+      onEdit: (position) => edit(TextPosition(
+        offset: prefixLength + position.offset,
+        affinity: position.affinity,
+      )),
+      child: child,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     if (line.startsWith('# ')) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 12),
-        child: Text(line.substring(2),
-            style: Theme.of(context).textTheme.headlineSmall),
+        child: _text(
+          prefixLength: 2,
+          style: Theme.of(context).textTheme.headlineSmall,
+        ),
       );
     }
     if (line.startsWith('> ')) {
@@ -3031,7 +3207,7 @@ class _PreviewLine extends StatelessWidget {
         elevation: 0,
         child: Padding(
           padding: const EdgeInsets.all(12),
-          child: Text(line.substring(2)),
+          child: _text(prefixLength: 2),
         ),
       );
     }
@@ -3071,7 +3247,44 @@ class _PreviewLine extends StatelessWidget {
     }
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
-      child: Text(line),
+      child: _text(),
+    );
+  }
+}
+
+class _DiaryReadText extends StatefulWidget {
+  const _DiaryReadText({required this.child, required this.onEdit});
+
+  final Text child;
+  final ValueChanged<TextPosition> onEdit;
+
+  @override
+  State<_DiaryReadText> createState() => _DiaryReadTextState();
+}
+
+class _DiaryReadTextState extends State<_DiaryReadText> {
+  Offset? _tapPosition;
+
+  RenderParagraph? _findParagraph(RenderObject? object) {
+    if (object is RenderParagraph) return object;
+    RenderParagraph? paragraph;
+    object?.visitChildren((child) => paragraph ??= _findParagraph(child));
+    return paragraph;
+  }
+
+  void _editAtTap() {
+    final tap = _tapPosition;
+    final paragraph = _findParagraph(context.findRenderObject());
+    if (tap == null || paragraph == null) return;
+    widget.onEdit(paragraph.getPositionForOffset(paragraph.globalToLocal(tap)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onDoubleTapDown: (details) => _tapPosition = details.globalPosition,
+      onDoubleTap: _editAtTap,
+      child: widget.child,
     );
   }
 }
