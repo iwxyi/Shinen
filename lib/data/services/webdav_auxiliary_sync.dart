@@ -4,6 +4,14 @@ String _auxDigest(String? value) => value == null || value == 'null'
     ? ''
     : sha256.convert(utf8.encode(value)).toString();
 
+const _auxPageSize = 64;
+
+Iterable<List<String>> _auxPages(List<String> ids) sync* {
+  for (var offset = 0; offset < ids.length; offset += _auxPageSize) {
+    yield ids.sublist(offset, (offset + _auxPageSize).clamp(0, ids.length));
+  }
+}
+
 extension _AuxiliarySynchronization on WebDavSyncService {
   Future<bool> _syncAuxiliary({required bool downloadOnly}) async {
     await SharedPreferences.flush();
@@ -26,6 +34,7 @@ extension _AuxiliarySynchronization on WebDavSyncService {
     final initialized = await store.read('${prefix}initialized');
     if (initialized == null)
       await SharedPreferences.initializeJournal(storage: store);
+    await _initializeThreadArchiveJournal(store);
     await store.write({'sync.aux.target.$scope': '1'});
     final oldCursor = await store.read('${prefix}cursor');
     final cursor = downloadOnly ? null : oldCursor;
@@ -84,33 +93,68 @@ extension _AuxiliarySynchronization on WebDavSyncService {
       next = commit['parent'] as String?;
     }
     final ids = incoming.keys.toSet();
-    for (final key in await store.keysWithPrefix('sync.aux.native.')) {
-      final item = key.substring('sync.aux.native.'.length);
-      final marker = await store.read(key);
-      if (marker != await store.read('${prefix}ack.$item'))
-        await store.write({'${prefix}pending.$item': marker});
-    }
-    final localPending = await store.keysWithPrefix('${prefix}pending.');
-    for (final key in localPending) {
-      final id = key.substring('${prefix}pending.'.length);
-      if (await store.read(key) != await store.read('${prefix}ack.$id'))
-        ids.add(id);
+    const nativePrefix = 'sync.aux.native.';
+    final pendingPrefix = '${prefix}pending.';
+    final localChanges = <String>{
+      for (final key in await store.keysWithPrefix(nativePrefix))
+        key.substring(nativePrefix.length),
+      for (final key in await store.keysWithPrefix(pendingPrefix))
+        key.substring(pendingPrefix.length),
+    }.toList()
+      ..sort();
+    for (final page in _auxPages(localChanges)) {
+      final values = await store.readMany([
+        for (final item in page) ...[
+          '$nativePrefix$item',
+          '$pendingPrefix$item',
+          '${prefix}ack.$item',
+        ],
+      ]);
+      for (final item in page) {
+        final ack = values['${prefix}ack.$item'];
+        final native = values['$nativePrefix$item'];
+        final pending = values['$pendingPrefix$item'];
+        // Native mutations already have a durable marker. Rediscover them
+        // until acknowledged instead of rewriting a second marker each pass.
+        if ((native != null && native != ack) ||
+            (pending != null && pending != ack)) {
+          ids.add(item);
+        }
+      }
     }
     if (initialized == null || downloadOnly) {
-      for (final key in await store.keysWithPrefix('sync.aux.value.')) {
-        final item = key.substring('sync.aux.value.'.length);
-        ids.add(item);
-        if (!downloadOnly) {
-          await store.write({
-            '${prefix}pending.$item':
-                await store.read('sync.aux.pending.$item') ?? 'bootstrap'
-          });
+      final allLocal = (await store.keysWithPrefix('sync.aux.value.'))
+          .map((key) => key.substring('sync.aux.value.'.length))
+          .toList();
+      ids.addAll(allLocal);
+      for (final page
+          in downloadOnly ? const <List<String>>[] : _auxPages(allLocal)) {
+        final values = await store.readMany([
+          for (final item in page) ...[
+            'sync.aux.pending.$item',
+            '$pendingPrefix$item'
+          ],
+        ]);
+        final bootstrap = <String, String?>{};
+        final expected = <String, String?>{};
+        for (final item in page) {
+          final key = '$pendingPrefix$item';
+          final source = 'sync.aux.pending.$item';
+          final marker = values[source] ?? 'bootstrap';
+          if (values[key] == marker) continue;
+          expected[key] = values[key];
+          expected[source] = values[source];
+          bootstrap[key] = marker;
+        }
+        if (bootstrap.isNotEmpty &&
+            !await store.compareAndWrite(expected, bootstrap)) {
+          throw const WebDavSyncException('同步期间整理数据已更改，请重试');
         }
       }
     }
     // Only 64 objects per automatic pass, including incoming vectors. Remote
     // references not yet applied are checkpointed atomically with the cursor.
-    final selected = (downloadOnly ? ids : ids.take(64)).toSet();
+    final selected = (downloadOnly ? ids : ids.take(_auxPageSize)).toSet();
     final expected = <String, String?>{'${prefix}cursor': oldCursor};
     final changes = <String, String?>{
       for (final key in publishedKeys) key: null,
@@ -121,19 +165,33 @@ extension _AuxiliarySynchronization on WebDavSyncService {
     final uploads = <String, Map>{};
     final id = const Uuid().v4();
     var completed = 0;
-    for (final item in selected) {
+    final selectedIds = selected.toList(growable: false);
+    var localRows = const <String, String>{};
+    for (final (index, item) in selectedIds.indexed) {
+      if (index % _auxPageSize == 0) {
+        final page = selectedIds.sublist(
+            index, (index + _auxPageSize).clamp(0, selectedIds.length));
+        localRows = await store.readMany([
+          for (final id in page) ...[
+            'sync.aux.value.$id',
+            'sync.aux.pending.$id',
+            '${prefix}baseline.$id',
+            '$pendingPrefix$id',
+            '${prefix}remote.$id',
+          ],
+        ]);
+      }
       final key = cloudName(item);
-      final local = await store.read('sync.aux.value.$item');
-      final pending = await store.read('sync.aux.pending.$item');
+      final local = localRows['sync.aux.value.$item'];
+      final pending = localRows['sync.aux.pending.$item'];
       final baseline =
-          ownBaselines[item] ?? await store.read('${prefix}baseline.$item');
+          ownBaselines[item] ?? localRows['${prefix}baseline.$item'];
       expected['sync.aux.value.$item'] = local;
       expected['sync.aux.pending.$item'] = pending;
-      expected['${prefix}pending.$item'] =
-          await store.read('${prefix}pending.$item');
-      changes['${prefix}pending.$item'] = null;
+      expected['$pendingPrefix$item'] = localRows['$pendingPrefix$item'];
+      changes['$pendingPrefix$item'] = null;
       var record = incoming[item];
-      var remote = await store.read('${prefix}remote.$item');
+      var remote = localRows['${prefix}remote.$item'];
       if (record != null) {
         if (record['deleted'] == true) {
           remote = null;
@@ -192,10 +250,15 @@ extension _AuxiliarySynchronization on WebDavSyncService {
       }
       final chosenHash = _auxDigest(chosen);
       if (downloadOnly || chosenHash != localHash) {
-        if (key.startsWith('diary.trash.') ||
-            key.startsWith('diary.recovery.')) {
+        if (isNativeAuxiliaryKey(key)) {
           expected[key] = await store.read(key);
-          changes[key] = chosen == null ? null : jsonDecode(chosen) as String?;
+          final value = chosen == null ? null : jsonDecode(chosen) as String?;
+          if (value != null &&
+              key.startsWith(narrativeArchivePrefix) &&
+              !MemoryThreadArchive.acceptsBackupRecord(key, value)) {
+            throw const WebDavSyncException('云端线索档案记录无效');
+          }
+          changes[key] = value;
           changes['sync.aux.value.$item'] = chosen ?? 'null';
         }
       }
@@ -213,9 +276,7 @@ extension _AuxiliarySynchronization on WebDavSyncService {
         }
         uploads[item] = record!;
       }
-      if (chosenHash != localHash &&
-          !key.startsWith('diary.trash.') &&
-          !key.startsWith('diary.recovery.')) {
+      if (chosenHash != localHash && !isNativeAuxiliaryKey(key)) {
         changes['sync.aux.apply.$item'] =
             jsonEncode({'before': local, 'value': chosen});
         changes['sync.aux.value.$item'] = chosen ?? 'null';
@@ -273,6 +334,30 @@ extension _AuxiliarySynchronization on WebDavSyncService {
       await store.compareAndWrite({key: request}, {key: null});
     }
     if (keys.isNotEmpty) DiaryChangeBus.refreshPages();
+  }
+
+  Future<void> _initializeThreadArchiveJournal(DiaryStorage store) async {
+    const marker = 'sync.aux.threadArchive.v2.initialized';
+    if (await store.read(marker) != null) return;
+    for (final page
+        in _auxPages(await store.keysWithPrefix(narrativeArchivePrefix))) {
+      final keys = [for (final key in page) 'sync.aux.value.${cloudKey(key)}'];
+      final values = await store.readMany([...page, ...keys]);
+      final expected = <String, String?>{};
+      final write = <String, String?>{};
+      for (final key in page) {
+        final value = values[key];
+        final mirror = 'sync.aux.value.${cloudKey(key)}';
+        if (value == null || values[mirror] != null) continue;
+        expected[key] = value;
+        expected[mirror] = null;
+        write[key] = value;
+      }
+      if (write.isNotEmpty && !await store.compareAndWrite(expected, write)) {
+        throw const WebDavSyncException('同步期间线索档案已更改，请重试');
+      }
+    }
+    await store.write({marker: '1'});
   }
 
   String _auxLabel(String key) => key.startsWith('ai.embeddings.')

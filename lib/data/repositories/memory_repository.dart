@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:math' show max;
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:uuid/uuid.dart';
 import '../services/diary_background.dart';
 import '../services/ui_work_budget.dart';
 
@@ -11,11 +13,17 @@ import '../models/diary_entry.dart';
 import '../models/diary_insight.dart';
 import '../models/memory_entry.dart';
 import '../models/memory_retrieval_result.dart';
+import '../models/narrative_proposal.dart';
+import '../models/narrative_thread.dart';
 import '../services/embedding_service.dart';
 import '../services/ai_queue_storage.dart';
 import 'ai_embedding_repository.dart';
 import 'ai_feedback_repository.dart';
 import 'diary_repository.dart';
+import 'diary_change_bus.dart';
+import 'diary_storage_backend.dart';
+
+part 'memory_thread_archive.dart';
 
 class MemoryRepository {
   const MemoryRepository({
@@ -31,6 +39,10 @@ class MemoryRepository {
   static const _indexKey = 'memory.entries.index';
   static const _prefix = 'memory.entries.';
   static const _mergePrefix = 'memory.merges.';
+
+  MemoryThreadArchive threads(
+          {DiaryRepository diaries = const DiaryRepository()}) =>
+      MemoryThreadArchive._(diaries);
 
   Future<void> saveMemory(MemoryEntry memory,
       {bool refreshEmbedding = true}) async {
@@ -200,7 +212,12 @@ class MemoryRepository {
   }
 
   Future<List<MemoryEntry>> listUsableMemories() async {
-    final memories = await listMemories();
+    // Profile narratives are recalled through the profile service, which
+    // checks each observation before returning it to the model.
+    final memories = (await listMemories())
+        .where((item) => !item.profileObservations
+            .any((observation) => observation.proposal != null))
+        .toList();
     final statuses = await sourceStatuses(memories);
     final usable = memories
         .where((item) => statuses[item.id] != MemorySourceStatus.needsReview)
@@ -460,7 +477,9 @@ class MemoryRepository {
     required DiaryEntry entry,
     int limit = 8,
     bool Function(MemoryEntry)? include,
+    Iterable<String> matchingDiaryIds = const [],
   }) async {
+    if (limit < 1) return const [];
     final memories = await listUsableMemories();
     AiEmbeddingResult? queryEmbedding;
     Map<String, AiEmbedding> memoryEmbeddings = const {};
@@ -603,9 +622,80 @@ class MemoryRepository {
       if (byScore != 0) return byScore;
       return b.memory.date.compareTo(a.memory.date);
     });
-    final results = scored.take(limit).toList();
-    await _markReferenced(results.map((result) => result.memory));
-    return results;
+    final originals = scored.take(limit).toList();
+    await _markReferenced(originals.map((result) => result.memory));
+    final byDiary = <String, int>{};
+    for (final result in originals.reversed) {
+      for (final id in result.memory.allSourceEntryIds) {
+        byDiary[id] = result.score;
+      }
+    }
+    // Search already verified these diary matches against the query. Seed the
+    // archive from them even when the diary has no legacy memory record.
+    final searchScores = <String, int>{};
+    var rank = 0;
+    for (final id in matchingDiaryIds.toSet()) {
+      if (id == entry.id) continue;
+      searchScores[id] = (12 - rank++).clamp(1, 12);
+    }
+    if (byDiary.isEmpty && searchScores.isEmpty) return originals;
+    final archiveStore = threads();
+    await archiveStore
+        .importVerifiedMemories(originals.map((item) => item.memory));
+    final archive = await archiveStore.archive(
+        asOf: entry.date, sourceIds: {...byDiary.keys, ...searchScores.keys});
+    final projections = <MemoryRetrievalResult>[];
+    for (final thread in archive) {
+      final direct = thread.chain
+          .where((item) =>
+              item.evidence.entryId != entry.id && item.supportsProposal)
+          .toList();
+      final directIds = direct.map((item) => item.evidence.entryId).toSet();
+      if (directIds.isEmpty ||
+          (directIds.length == 1 &&
+              !searchScores.containsKey(directIds.single))) {
+        continue;
+      }
+      final latest = direct.last.evidence;
+      final memory = MemoryEntry(
+        id: 'thread:${thread.id}',
+        date: latest.date,
+        sourceEntryId: latest.entryId,
+        createdAt: thread.firstSeen,
+        summary: direct.reversed
+            .take(3)
+            .map((item) =>
+                '${DiaryEntry.dateKey(item.evidence.date)}「${item.evidence.quote}」')
+            .join('\n'),
+        keywords: [thread.name],
+        emotion: '',
+        people: const [],
+        tags: [thread.name],
+        evidenceEntryIds: directIds.toList(),
+        sourceVersions: {
+          for (final item in direct)
+            item.evidence.entryId:
+                DateTime.fromMicrosecondsSinceEpoch(item.evidence.version),
+        },
+        confidence: thread.confidence,
+      );
+      if (include != null && !include(memory)) continue;
+      final score = directIds
+          .map((id) => max(byDiary[id] ?? 0, searchScores[id] ?? 0))
+          .reduce((a, b) => a > b ? a : b);
+      projections.add(MemoryRetrievalResult(
+        memory: memory,
+        score: score + 1,
+        reasons: [directIds.length > 1 ? '来自同一条线索的多篇原文' : '来自线索档案的原文'],
+        matchedTokens: [thread.name],
+      ));
+    }
+    if (projections.isEmpty) return originals;
+    final result = [...projections, ...originals]..sort((a, b) {
+        final byScore = b.score.compareTo(a.score);
+        return byScore == 0 ? b.memory.date.compareTo(a.memory.date) : byScore;
+      });
+    return result.take(limit).toList();
   }
 
   Future<void> archiveMemory(String id, {required bool archived}) async {

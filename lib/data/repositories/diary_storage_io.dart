@@ -64,15 +64,20 @@ class SqliteDiaryStorage implements DiaryStorage {
     await database.transaction((transaction) async {
       for (var offset = 0; offset < requested.length; offset += 400) {
         final page = requested.skip(offset).take(400).toList();
-        final rows = await transaction.query('records',
-            where: 'key IN (${List.filled(page.length, '?').join(',')})',
-            whereArgs: page);
-        for (final row in rows) {
-          result[row['key'] as String] = row['value'] as String;
-        }
+        result.addAll(await _readPage(transaction, page));
       }
     });
     return result;
+  }
+
+  Future<Map<String, String>> _readPage(
+      DatabaseExecutor transaction, List<String> keys) async {
+    final rows = await transaction.query('records',
+        where: 'key IN (${List.filled(keys.length, '?').join(',')})',
+        whereArgs: keys);
+    return {
+      for (final row in rows) row['key'] as String: row['value'] as String,
+    };
   }
 
   @override
@@ -110,10 +115,13 @@ class SqliteDiaryStorage implements DiaryStorage {
     final records = diaryRecordChanges(changes);
     final dates = diaryDateChanges(changes);
     return database.transaction((transaction) async {
-      for (final item in expected.entries) {
-        final rows = await transaction.query('records',
-            columns: ['value'], where: 'key = ?', whereArgs: [item.key]);
-        if (rows.firstOrNull?['value'] != item.value) return false;
+      const pageSize = 64;
+      final keys = expected.keys.toList(growable: false);
+      for (var offset = 0; offset < keys.length; offset += pageSize) {
+        final page =
+            keys.sublist(offset, (offset + pageSize).clamp(0, keys.length));
+        final values = await _readPage(transaction, page);
+        if (page.any((key) => values[key] != expected[key])) return false;
       }
       final batch = transaction.batch();
       for (final change in records.entries) {

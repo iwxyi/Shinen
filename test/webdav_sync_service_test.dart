@@ -8,6 +8,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:trace_stone/data/models/diary_attachment.dart';
 import 'package:trace_stone/data/models/diary_entry.dart';
 import 'package:trace_stone/data/models/webdav_config.dart';
+import 'package:trace_stone/data/repositories/ai_analysis_queue_repository.dart';
 import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/data/repositories/diary_media_store.dart';
 import 'package:trace_stone/data/repositories/webdav_config_repository.dart';
@@ -216,7 +217,7 @@ void main() {
   test('packs 356 diaries into 4 requests and restores each container once',
       () async {
     SharedPreferences.setMockInitialValues({});
-    final remote = _FakeWebDavClient();
+    final remote = _FakeWebDavClient()..failOnMissingPreferences = true;
     final config =
         WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
     await config.saveConfig(_config());
@@ -248,7 +249,17 @@ void main() {
     expect(preview.scannedCount, 356);
     expect(preview.allRemoteEntries, hasLength(356));
     expect(remote.reads.where((p) => p.contains('/entries/')), hasLength(4));
+    expect(remote.reads.where((p) => p.endsWith('/data/preferences.json')),
+        isEmpty);
     expect(preview.invalidFiles, isEmpty);
+    await const AiAnalysisQueueRepository().setPaused(true);
+    final restored = await service.restorePreview(
+      preview,
+      selectedEntryIds: {'sample-1'},
+    );
+    expect(restored.importedCount, 1);
+    expect(remote.reads.where((p) => p.endsWith('/data/preferences.json')),
+        isEmpty);
   });
 
   test('splits batches by UTF8 size and preserves oversized diaries', () async {
@@ -643,6 +654,7 @@ class _FakeWebDavClient implements WebDavClient {
   final files = <String, Uint8List>{};
   final reads = <String>[];
   bool failReadDir = false;
+  bool failOnMissingPreferences = false;
 
   void seedEntry(DiaryEntry entry) {
     mkdirAll('/Shinen/entries');
@@ -700,6 +712,11 @@ class _FakeWebDavClient implements WebDavClient {
   @override
   Future<List<int>> read(String path) async {
     reads.add(path);
+    if (failOnMissingPreferences &&
+        path.endsWith('/data/preferences.json') &&
+        !files.containsKey(path)) {
+      throw StateError('404 Not Found');
+    }
     return files[path] ?? Uint8List(0);
   }
 

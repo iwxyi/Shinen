@@ -54,6 +54,16 @@ class PeriodSummaryRepository {
     return _getSummary(prefs, '$_prefix$id');
   }
 
+  Future<bool> hasReusableSummary(String id,
+      {bool allowQuickReview = false}) async {
+    final summary = await getSummary(id);
+    return summary != null &&
+        (summary.generator.startsWith('ai-') ||
+            (allowQuickReview &&
+                summary.generator.startsWith('local-fallback'))) &&
+        (await getStatus(id))?.needsUpdate != true;
+  }
+
   Future<void> saveStatus(PeriodSummaryStatus status) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(

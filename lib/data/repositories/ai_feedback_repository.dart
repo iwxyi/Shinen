@@ -53,10 +53,12 @@ class AiFeedbackRepository {
     }
   }
 
-  Future<Map<String, AiFeedback>> listCorrections() async {
+  Future<Map<String, AiFeedback>> listCorrections({
+    Iterable<String>? entryIds,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     final corrections = <String, AiFeedback>{};
-    for (final id in _entryIds(prefs)) {
+    for (final id in entryIds?.toSet() ?? _entryIds(prefs)) {
       final feedback = await _readCorrection(prefs, id);
       if (feedback != null) {
         corrections[id] = feedback;

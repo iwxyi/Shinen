@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import '../services/ai_cpu_background.dart';
 import '../services/ai_queue_storage.dart';
 import '../services/diary_background.dart';
+import '../services/ui_work_budget.dart';
 
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
@@ -96,8 +97,13 @@ class AiAnalysisQueueRepository {
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     final indexed = index.toSet();
     final jobs = <AiAnalysisJob>[];
+    final changes = <String, String?>{};
     for (final entry in scoped) {
-      final existing = _jobFromPrefs(prefs, entry.id);
+      await UiWorkBudget.checkpoint();
+      final pending = changes[entry.id];
+      final existing = pending == null
+          ? _jobFromPrefs(prefs, entry.id)
+          : _jobFromRaw(pending);
       if (_tracksVersion(existing, entry)) {
         jobs.add(existing!);
         continue;
@@ -118,11 +124,11 @@ class AiAnalysisQueueRepository {
         batchId: batchId ?? existing?.batchId,
         batchLabel: batchLabel ?? existing?.batchLabel,
       );
-      await prefs.setString('$_prefix${job.id}', jsonEncode(job.toJson()));
+      changes[job.id] = jsonEncode(job.toJson());
       if (indexed.add(job.id)) index.add(job.id);
       jobs.add(job);
     }
-    await prefs.setStringList(_indexKey, index);
+    await prefs.writeLocalAnalysisJobs(changes, index);
     AiAnalysisQueueBus.bump();
     return jobs;
   }
@@ -211,8 +217,16 @@ class AiAnalysisQueueRepository {
           .toList()
         ..sort();
       for (final month in monthsWithEntries) {
+        final date = DateTime(year, month);
+        final monthId = PeriodSummaryRepository.monthId(date);
+        final existing = await getJob(monthId);
+        if ((existing == null ||
+                existing.state == AiAnalysisJobState.completed) &&
+            await _periodSummaryRepository.hasReusableSummary(monthId)) {
+          continue;
+        }
         await enqueueMonthSummary(
-          DateTime(year, month),
+          date,
           pipelineVersion: targetPipelineVersion,
           batchId: monthBatchId,
           batchLabel: monthBatchLabel,
@@ -479,6 +493,17 @@ class AiAnalysisQueueRepository {
     AiAnalysisQueueBus.bump();
   }
 
+  Future<void> deleteJobs(Iterable<String> ids) async {
+    final removed = ids.toSet();
+    if (removed.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    final index = _safeGetStringList(prefs, _indexKey) ?? [];
+    index.removeWhere(removed.contains);
+    await prefs
+        .writeLocalAnalysisJobs({for (final id in removed) id: null}, index);
+    AiAnalysisQueueBus.bump();
+  }
+
   Future<void> replaceJobs(List<AiAnalysisJob> next) async {
     final prefs = await SharedPreferences.getInstance();
     final ids = next.map((job) => job.id).toSet();
@@ -499,13 +524,21 @@ class AiAnalysisQueueRepository {
     AiAnalysisQueueBus.bump();
   }
 
-  Future<List<AiAnalysisJob>> listJobs() async {
+  Future<List<AiAnalysisJob>> listJobs() => _listJobs();
+
+  Future<List<AiAnalysisJob>> _listJobs({bool includeCompleted = true}) async {
     final prefs = await SharedPreferences.getInstance();
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     final jobs = <AiAnalysisJob>[];
-    var decodedJobs = 0;
+    var inspectedJobs = 0;
     for (final id in index.toSet()) {
-      if (++decodedJobs % 16 == 0) await Future<void>.delayed(Duration.zero);
+      if (++inspectedJobs % 16 == 0) {
+        if (kIsWeb) {
+          await UiWorkBudget.checkpoint();
+        } else {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
       final key = '$_prefix$id';
       final raw = _safeGetString(prefs, key);
       if (raw == null) continue;
@@ -544,6 +577,9 @@ class AiAnalysisQueueRepository {
                 .any((i) => storedIndex[i] != repairedIndex[i]))) {
       await prefs.setStringList(_indexKey, repairedIndex);
     }
+    if (!includeCompleted) {
+      jobs.removeWhere((job) => job.state == AiAnalysisJobState.completed);
+    }
     jobs.sort((a, b) {
       if (a.canRun && b.canRun) {
         final byType = _typePriority(a.type).compareTo(_typePriority(b.type));
@@ -562,14 +598,21 @@ class AiAnalysisQueueRepository {
   Future<AiAnalysisQueueSnapshot> snapshot({bool liveDisplay = false}) async {
     final revision =
         (AiAnalysisQueueBus.version.value, DiaryChangeBus.version.value);
-    final jobs = await _jobsInDisplayOrder(await listJobs());
+    final storedJobs = await listJobs();
+    final entryJobs = await _orderedVisibleEntryJobs(storedJobs);
+    final jobs = _jobsInDisplayOrder(storedJobs, entryJobs);
+    // Display moves running jobs to the top. Dependencies still use the
+    // chronological order calculated before that split.
+    final orderedDiaries = entryJobs
+        .where((job) => job.type == AiAnalysisJobType.diary)
+        .toList(growable: false);
     final paused = await isPaused();
     final runningJob = jobs
         .where((job) => job.state == AiAnalysisJobState.running)
         .firstOrNull;
     final dependencyReasons = await (liveDisplay
-        ? _liveDependencyReasons(jobs, revision)
-        : _dependencyReasons(jobs));
+        ? _liveDependencyReasons(jobs, orderedDiaries, revision)
+        : _dependencyReasons(jobs, orderedDiaries: orderedDiaries));
     final currentJob = runningJob ??
         (paused
             ? null
@@ -586,13 +629,13 @@ class AiAnalysisQueueRepository {
     );
   }
 
-  Future<Map<String, String>> _liveDependencyReasons(
-      List<AiAnalysisJob> jobs, (int, int) revision) async {
+  Future<Map<String, String>> _liveDependencyReasons(List<AiAnalysisJob> jobs,
+      List<AiAnalysisJob> orderedDiaries, (int, int) revision) async {
     final cached = _liveDependencies;
     if (cached?.revision == revision && identical(cached?.repository, this)) {
       return cached!.reasons;
     }
-    final reasons = _dependencyReasons(jobs);
+    final reasons = _dependencyReasons(jobs, orderedDiaries: orderedDiaries);
     _liveDependencies =
         (revision: revision, repository: this, reasons: reasons);
     try {
@@ -607,7 +650,9 @@ class AiAnalysisQueueRepository {
   /// Lightweight view for the live queue page. Dependency diagnostics can
   /// scan every diary and summary, so they are reserved for the debug page.
   Future<AiAnalysisQueueSnapshot> snapshotForDisplay() async {
-    final jobs = await _jobsInDisplayOrder(await listJobs());
+    final storedJobs = await listJobs();
+    final jobs = _jobsInDisplayOrder(
+        storedJobs, await _orderedVisibleEntryJobs(storedJobs));
     final paused = await isPaused();
     final currentJob = paused
         ? jobs
@@ -664,7 +709,7 @@ class AiAnalysisQueueRepository {
   }) async {
     if (await isPaused()) return null;
     final jobs = await _recoverInterruptedJobs(
-      await listJobs(),
+      await _listJobs(includeCompleted: false),
       reservedIds: reservedIds,
     );
     final now = DateTime.now();
@@ -710,14 +755,18 @@ class AiAnalysisQueueRepository {
         .toList());
   }
 
-  Future<List<AiAnalysisJob>> _jobsInDisplayOrder(
-      List<AiAnalysisJob> jobs) async {
-    final entryJobs = await _orderedEntryJobs(jobs
+  Future<List<AiAnalysisJob>> _orderedVisibleEntryJobs(
+      List<AiAnalysisJob> jobs) {
+    return _orderedEntryJobs(jobs
         .where((job) =>
             (job.canRun || job.state == AiAnalysisJobState.running) &&
             (job.type == AiAnalysisJobType.diary ||
                 job.type == AiAnalysisJobType.embeddingRebuild))
         .toList());
+  }
+
+  List<AiAnalysisJob> _jobsInDisplayOrder(
+      List<AiAnalysisJob> jobs, List<AiAnalysisJob> entryJobs) {
     final entryIds = entryJobs.map((job) => job.id).toSet();
     return [
       ...entryJobs.where((job) => job.state == AiAnalysisJobState.running),
@@ -737,32 +786,17 @@ class AiAnalysisQueueRepository {
   Future<List<AiAnalysisJob>> _orderedEntryJobs(
       List<AiAnalysisJob> entries) async {
     if (entries.length < 2) return entries;
-    final dates = await _diaryRepository.listEntryDates();
-    final counts = <String, int>{};
-    for (final job in entries) {
-      final day = dates[job.entryId];
-      if (day != null)
-        counts.update(day, (count) => count + 1, ifAbsent: () => 1);
-    }
-    final sameDayIds = entries
-        .map((job) => job.entryId)
-        .where((id) => (counts[dates[id]] ?? 0) > 1)
-        .toSet();
-    final creationTimes = {
-      if (sameDayIds.isNotEmpty)
-        for (final entry in await _diaryRepository.getEntriesByIds(sameDayIds))
-          entry.id: entry.createdAt,
-    };
+    final order = await _diaryRepository
+        .entryOrder(entries.map((job) => job.entryId).toList(growable: false));
     return entries
       ..sort((a, b) {
-        final day = (dates[a.entryId] ?? '').compareTo(dates[b.entryId] ?? '');
+        final left = order[a.entryId];
+        final right = order[b.entryId];
+        final day = (left?.day ?? '').compareTo(right?.day ?? '');
         return day != 0
             ? day
-            : DiaryRepository.compareWithinDay(
-                creationTimes[a.entryId] ?? a.createdAt,
-                a.entryId,
-                creationTimes[b.entryId] ?? b.createdAt,
-                b.entryId);
+            : DiaryRepository.compareWithinDay(left?.createdAt ?? a.createdAt,
+                a.entryId, right?.createdAt ?? b.createdAt, b.entryId);
       });
   }
 
@@ -782,7 +816,7 @@ class AiAnalysisQueueRepository {
     Set<String> reservedEntryIds = const {},
   }) async {
     if (await isPaused()) return null;
-    final jobs = await listJobs();
+    final jobs = await _listJobs(includeCompleted: false);
     final scheduled =
         jobs.where((job) => job.canRun && job.nextRetryAt != null);
     final dependencies = scheduled.isEmpty

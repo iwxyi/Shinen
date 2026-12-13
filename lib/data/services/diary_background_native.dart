@@ -180,23 +180,19 @@ List<Map<String, dynamic>> _splitText((String, String, int?, int) request) {
   return records;
 }
 
-// Return only matching IDs; vector arrays stay off the UI isolate.
-Future<List<String>> findEmbeddingIdsInBackground(
-        List<String> records, String entryId) =>
-    compute(_findEmbeddingIds, (records, entryId));
-List<String> _findEmbeddingIds((List<String>, String) request) {
-  final ids = <String>[];
-  for (final raw in request.$1) {
+Future<List<List<String>?>> readEmbeddingOwners(List<String> records) async {
+  return records.map((raw) {
     try {
       final value = jsonDecode(raw);
-      if (value is Map &&
-          value['entryId'] == request.$2 &&
-          value['id'] is String) {
-        ids.add(value['id'] as String);
+      if (value is Map) {
+        return [
+          for (final field in ['id', 'entryId', 'sourceType'])
+            value[field]?.toString() ?? '',
+        ];
       }
     } on FormatException {
       // Legacy corrupt records must not prevent rebuilding healthy entries.
     }
-  }
-  return ids;
+    return null;
+  }).toList();
 }

@@ -4,6 +4,13 @@ import '../repositories/ai_feedback_repository.dart';
 import '../repositories/ai_profile_preference_repository.dart';
 import '../repositories/diary_repository.dart';
 
+typedef AiTimelineQuery = ({
+  List<String> terms,
+  List<String> personNames,
+  bool measureWorkEnd,
+  bool matchAllTerms,
+});
+
 typedef AiTimelineEvidence = ({
   String entryId,
   String day,
@@ -92,22 +99,43 @@ class AiDiaryTimelineService {
     bool measureWorkEnd = false,
     bool matchAllTerms = false,
   }) async {
-    final topics = _normalizeTerms(terms);
-    final people = await _confirmedNames(personNames);
+    final result = await queryBatch([
+      (
+        terms: terms,
+        personNames: personNames,
+        measureWorkEnd: measureWorkEnd,
+        matchAllTerms: matchAllTerms,
+      ),
+    ], from: from, through: through);
+    return result.single;
+  }
+
+  /// Probes sharing a date range can inspect the same bounded pages.
+  Future<List<AiDiaryTimeline>> queryBatch(List<AiTimelineQuery> queries,
+      {String? from, String? through}) async {
+    if (queries.isEmpty) return const [];
+    final scans = [
+      for (final query in queries)
+        _TimelineScan(query, _normalizeTerms(query.terms),
+            await _confirmedNames(query.personNames)),
+    ];
+    bool inRange(String day) =>
+        (from == null || day.compareTo(from) >= 0) &&
+        (through == null || day.compareTo(through) <= 0);
     final dates = (await _diaryRepository.listEntryDates())
         .entries
-        .where((item) =>
-            (from == null || item.value.compareTo(from) >= 0) &&
-            (through == null || item.value.compareTo(through) <= 0))
+        .where((item) => inRange(item.value))
         .toList()
       ..sort((a, b) => a.value.compareTo(b.value));
-    if (dates.isEmpty || topics.isEmpty) {
-      return const AiDiaryTimeline(
-          periods: [],
-          evidence: [],
-          firstMatch: null,
-          lastMatch: null,
-          granularity: 'month');
+    final activeScans = scans.where((scan) => scan.topics.isNotEmpty).toList();
+    const empty = AiDiaryTimeline(
+        periods: [],
+        evidence: [],
+        firstMatch: null,
+        lastMatch: null,
+        granularity: 'month');
+    if (dates.isEmpty || activeScans.isEmpty) {
+      return List.filled(queries.length, empty);
     }
 
     final span = DateTime.parse(dates.last.value)
@@ -121,52 +149,62 @@ class AiDiaryTimelineService {
                 ? 'quarter'
                 : 'month';
     final corrections = await _feedbackRepository.listCorrections();
-    final buckets = <String, _TimelineBucket>{};
-    String? firstMatch;
-    String? lastMatch;
 
     for (var offset = 0; offset < dates.length; offset += 64) {
       final entries = await _diaryRepository
           .getEntriesByIds(dates.skip(offset).take(64).map((item) => item.key));
       for (final entry in entries) {
         final day = entry.dayKey;
-        if ((from != null && day.compareTo(from) < 0) ||
-            (through != null && day.compareTo(through) > 0)) continue;
+        if (!inRange(day)) continue;
         final period = _period(entry.date, granularity);
-        final bucket = buckets.putIfAbsent(period, _TimelineBucket.new);
-        bucket.diaryCount++;
         final correction = corrections[entry.id];
         final body = entry.content.toLowerCase();
         final note = correction?.note?.toLowerCase() ?? '';
-        if (people.isNotEmpty &&
-            !people.any((name) => body.contains(name) || note.contains(name)))
-          continue;
-        final matchedTerms = topics
-            .where((term) => body.contains(term) || note.contains(term))
-            .toList();
-        if (matchedTerms.isEmpty ||
-            (matchAllTerms && matchedTerms.length != topics.length)) continue;
-        final workEnd = measureWorkEnd ? _workEnd(entry.content) : null;
+        bool contains(String term) =>
+            body.contains(term) || note.contains(term);
+        late final workEnd = _workEnd(entry.content);
+        for (final scan in activeScans) {
+          final bucket = scan.buckets.putIfAbsent(period, _TimelineBucket.new);
+          bucket.diaryCount++;
+          if (scan.people.isNotEmpty && !scan.people.any(contains)) continue;
+          final matchedTerms = scan.topics.where(contains).toList();
+          if (matchedTerms.isEmpty ||
+              (scan.query.matchAllTerms &&
+                  matchedTerms.length != scan.topics.length)) {
+            continue;
+          }
+          final clock = scan.query.measureWorkEnd ? workEnd : null;
 
-        bucket.matchingCount++;
-        if (firstMatch == null || day.compareTo(firstMatch) < 0)
-          firstMatch = day;
-        if (lastMatch == null || day.compareTo(lastMatch) > 0) lastMatch = day;
-        bucket.add((
-          entryId: entry.id,
-          day: day,
-          entryVersion: entry.updatedAt,
-          title: entry.title ?? '日记 $day',
-          excerpt: _excerpt(entry.content, matchedTerms),
-          correction: correction?.note,
-          wasCorrected: correction != null,
-          correctionVersion: correction?.createdAt,
-          workEndMinutes: workEnd,
-        ), matchedTerms.length + (workEnd == null ? 0 : 1));
+          bucket.matchingCount++;
+          if (scan.first == null || day.compareTo(scan.first!) < 0) {
+            scan.first = day;
+          }
+          if (scan.last == null || day.compareTo(scan.last!) > 0) {
+            scan.last = day;
+          }
+          bucket.add((
+            entryId: entry.id,
+            day: day,
+            entryVersion: entry.updatedAt,
+            title: entry.title ?? '日记 $day',
+            excerpt: _excerpt(entry.content, matchedTerms),
+            correction: correction?.note,
+            wasCorrected: correction != null,
+            correctionVersion: correction?.createdAt,
+            workEndMinutes: clock,
+          ), matchedTerms.length + (clock == null ? 0 : 1));
+        }
       }
       if (offset + 64 < dates.length) await Future<void>.delayed(Duration.zero);
     }
+    return [
+      for (final scan in scans)
+        scan.topics.isEmpty ? empty : _summarize(scan, granularity),
+    ];
+  }
 
+  AiDiaryTimeline _summarize(_TimelineScan scan, String granularity) {
+    final buckets = scan.buckets;
     final periods = buckets.keys.toList()..sort();
     final matchingPeriods =
         periods.where((period) => buckets[period]!.matchingCount > 0).toList();
@@ -185,6 +223,11 @@ class AiDiaryTimelineService {
     if (matchingPeriods.isNotEmpty) {
       include(buckets[matchingPeriods.first]!.first);
       include(buckets[matchingPeriods.last]!.last);
+      if (scan.query.matchAllTerms) {
+        // Exact-event lookup keeps distinct mentions from its newest period.
+        // The single representative can otherwise be the last entry again.
+        include(buckets[matchingPeriods.last]!.first);
+      }
     }
     final corrected = matchingPeriods
         .map((period) => buckets[period]!.corrected)
@@ -217,8 +260,8 @@ class AiDiaryTimelineService {
           ),
       ],
       evidence: evidence,
-      firstMatch: firstMatch,
-      lastMatch: lastMatch,
+      firstMatch: scan.first,
+      lastMatch: scan.last,
       granularity: granularity,
     );
   }
@@ -247,22 +290,27 @@ class AiDiaryTimelineService {
     return expanded;
   }
 
-  Future<AiTimelineEvidence?> evidenceFromSearch(
-      String entryId, List<String> matchedTerms) async {
-    final entry = await _diaryRepository.getEntryById(entryId);
-    if (entry == null) return null;
-    final correction = await _feedbackRepository.getCorrection(entryId);
-    return (
-      entryId: entry.id,
-      day: entry.dayKey,
-      entryVersion: entry.updatedAt,
-      title: entry.title ?? '日记 ${entry.dayKey}',
-      excerpt: _excerpt(entry.content, _normalizeTerms(matchedTerms).toList()),
-      correction: correction?.note,
-      wasCorrected: correction != null,
-      correctionVersion: correction?.createdAt,
-      workEndMinutes: null,
-    );
+  Future<Map<String, AiTimelineEvidence>> evidenceFromSearch(
+      Map<String, List<String>> matchedTerms) async {
+    if (matchedTerms.isEmpty) return {};
+    final entries = await _diaryRepository.getEntriesByIds(matchedTerms.keys);
+    final corrections = await _feedbackRepository.listCorrections(
+        entryIds: entries.map((entry) => entry.id));
+    return {
+      for (final entry in entries)
+        entry.id: (
+          entryId: entry.id,
+          day: entry.dayKey,
+          entryVersion: entry.updatedAt,
+          title: entry.title ?? '日记 ${entry.dayKey}',
+          excerpt: _excerpt(entry.content,
+              _normalizeTerms(matchedTerms[entry.id] ?? const []).toList()),
+          correction: corrections[entry.id]?.note,
+          wasCorrected: corrections.containsKey(entry.id),
+          correctionVersion: corrections[entry.id]?.createdAt,
+          workEndMinutes: null,
+        ),
+    };
   }
 
   Future<bool> isCurrent(AiTimelineEvidence evidence) async {
@@ -334,6 +382,17 @@ class AiDiaryTimelineService {
     final start = (index - 80).clamp(0, normalized.length - width);
     return normalized.substring(start, start + width);
   }
+}
+
+class _TimelineScan {
+  _TimelineScan(this.query, this.topics, this.people);
+
+  final AiTimelineQuery query;
+  final Set<String> topics;
+  final Set<String> people;
+  final buckets = <String, _TimelineBucket>{};
+  String? first;
+  String? last;
 }
 
 class _TimelineBucket {

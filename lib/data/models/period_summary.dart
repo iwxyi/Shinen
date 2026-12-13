@@ -1,4 +1,86 @@
+import 'narrative_proposal.dart';
+import 'narrative_thread.dart';
+
 enum PeriodSummaryType { month, year }
+
+enum AnnualThreadFate {
+  continued('延续'),
+  transformed('转化'),
+  bypassed('被绕过'),
+  resolved('有记录表明已解决'),
+  silent('这一年未再写到');
+
+  const AnnualThreadFate(this.label);
+  final String label;
+}
+
+class AnnualThreadContinuation {
+  const AnnualThreadContinuation({
+    required this.threadId,
+    required this.threadName,
+    required this.firstSeen,
+    required this.lastSeen,
+    required this.priorQuote,
+    required this.fate,
+    required this.note,
+    required this.entryIds,
+    this.proposal,
+  });
+
+  final String threadId, threadName, firstSeen, lastSeen, priorQuote, note;
+  final AnnualThreadFate fate;
+  final List<String> entryIds;
+  final NarrativeProposal? proposal;
+
+  String get text => describe(threadName, fate, priorQuote, note);
+
+  static String describe(String threadName, AnnualThreadFate fate,
+          String priorQuote, String note) =>
+      '$threadName · ${fate.label}\n上一年留下：「$priorQuote」\n$note';
+
+  Map<String, Object> toJson() => {
+        'thread_id': threadId,
+        'thread_name': threadName,
+        'first_seen': firstSeen,
+        'last_seen': lastSeen,
+        'prior_unresolved': priorQuote,
+        'fate': fate.name,
+        'note': note,
+        'entry_ids': entryIds,
+        if (proposal case final candidate?) 'proposal': candidate.toJson(),
+      };
+
+  static AnnualThreadContinuation? tryFromJson(Map json) {
+    final fate = AnnualThreadFate.values
+        .where((item) => item.name == json['fate'])
+        .firstOrNull;
+    if (fate == null) return null;
+    final fields = [
+      for (final key in [
+        'thread_id',
+        'thread_name',
+        'first_seen',
+        'last_seen',
+        'prior_unresolved',
+        'note',
+      ])
+        if (json[key] case final String value when value.trim().isNotEmpty)
+          value,
+    ];
+    if (fields.length != 6) return null;
+    return AnnualThreadContinuation(
+      threadId: fields[0],
+      threadName: fields[1],
+      firstSeen: fields[2],
+      lastSeen: fields[3],
+      priorQuote: fields[4],
+      note: fields[5],
+      fate: fate,
+      entryIds: PeriodSummary._stringList(json['entry_ids']),
+      proposal: NarrativeProposal.tryFromJson(json['proposal']),
+    );
+  }
+}
 
 enum PeriodSummaryState {
   idle,
@@ -8,12 +90,99 @@ enum PeriodSummaryState {
 }
 
 class PeriodPassage {
-  const PeriodPassage({required this.text, required this.entryIds});
+  const PeriodPassage({
+    required this.text,
+    required this.entryIds,
+    this.proposal,
+    this.direction = '',
+    this.evidenceLevel = '',
+    this.userEndings = const {},
+  });
 
   final String text;
   final List<String> entryIds;
+  final NarrativeProposal? proposal;
+  final String direction, evidenceLevel;
+  final Map<String, DateTime> userEndings;
 
-  Map<String, dynamic> toJson() => {'text': text, 'entryIds': entryIds};
+  Map<String, dynamic> toJson() => {
+        'text': text,
+        'entryIds': entryIds,
+        if (proposal case final reading?) 'proposal': reading.toJson(),
+        if (direction.isNotEmpty) 'direction': direction,
+        if (evidenceLevel.isNotEmpty) 'evidence_level': evidenceLevel,
+        if (userEndings.isNotEmpty)
+          'user_endings': userEndings
+              .map((id, date) => MapEntry(id, date.toIso8601String())),
+      };
+}
+
+class PeriodThreadCrossing {
+  const PeriodThreadCrossing(this.threadNames, this.evidenceByThread,
+      {this.subjectThreadIds = const []});
+
+  final List<String> threadNames;
+  final Map<String, List<ThreadEvidence>> evidenceByThread;
+  final List<List<String>> subjectThreadIds;
+
+  Iterable<ThreadEvidence> get evidence =>
+      evidenceByThread.values.expand((items) => items);
+  List<String> get entryIds =>
+      evidence.map((item) => item.entryId).toSet().toList();
+  Set<String> replacedEntryIds(Map<String, Set<String>> replaced) => {
+        for (final row in evidenceByThread.entries)
+          for (final item in row.value)
+            if (replaced[row.key]?.contains(item.id) == true) item.entryId,
+      };
+  String get text => '「${threadNames.first}」和「${threadNames.last}」共同出现在这些日记里。';
+
+  Map<String, dynamic> toJson() => {
+        'thread_names': threadNames,
+        if (subjectThreadIds.isNotEmpty) 'subject_thread_ids': subjectThreadIds,
+        'evidence_by_thread': evidenceByThread.map((id, sources) =>
+            MapEntry(id, sources.map((item) => item.toJson()).toList())),
+      };
+
+  static PeriodThreadCrossing? fromJson(Map json) {
+    final names = PeriodSummary._stringList(json['thread_names']);
+    final raw = json['evidence_by_thread'];
+    if (names.length != 2 || raw is! Map || raw.length < 2) return null;
+    try {
+      final byThread = {
+        for (final row in raw.entries)
+          row.key as String: [
+            for (final item in row.value as List)
+              ThreadEvidence.fromJson(Map<String, dynamic>.from(item as Map)),
+          ],
+      };
+      final groups = json['subject_thread_ids'] is List
+          ? (json['subject_thread_ids'] as List)
+              .map(PeriodSummary._stringList)
+              .toList()
+          : byThread.keys.map((id) => [id]).toList();
+      final ids = groups.expand((ids) => ids).toList();
+      if (groups.length != 2 ||
+          ids.length != byThread.length ||
+          ids.toSet().length != ids.length ||
+          !ids.every(byThread.containsKey)) return null;
+      Set<String> sources(List<String> group) => group
+          .expand((id) => byThread[id]!)
+          .map((item) => item.entryId)
+          .toSet();
+      final lead = sources(groups.first);
+      final peer = sources(groups.last);
+      if (lead.length < 2 ||
+          lead.length != peer.length ||
+          !lead.containsAll(peer)) return null;
+      return PeriodThreadCrossing(names, byThread,
+          subjectThreadIds:
+              json.containsKey('subject_thread_ids') ? groups : const []);
+    } on TypeError {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
 }
 
 class PeriodSummaryStatus {
@@ -108,6 +277,12 @@ class PeriodSummary {
     this.quietThreads = const [],
     this.passages = const [],
     this.passageSourceVersions = const {},
+    this.evidenceBoundary = '',
+    this.previousContext = const [],
+    this.annualContinuations = const [],
+    this.annualMainProposalId,
+    this.monthlyContext,
+    this.threadCrossings = const [],
   });
 
   final String id;
@@ -132,6 +307,39 @@ class PeriodSummary {
   final List<String> quietThreads;
   final List<PeriodPassage> passages;
   final Map<String, DateTime> passageSourceVersions;
+  final String evidenceBoundary;
+  final List<String> previousContext;
+  final List<AnnualThreadContinuation> annualContinuations;
+  final String? annualMainProposalId;
+  final PeriodPassage? monthlyContext;
+  final List<PeriodThreadCrossing> threadCrossings;
+
+  Iterable<PeriodPassage> get visiblePassages sync* {
+    if (monthlyContext case final context?) yield context;
+    yield* passages;
+  }
+
+  Iterable<NarrativeProposal> get narrativeProposals sync* {
+    yield* visiblePassages.map((item) => item.proposal).nonNulls;
+    yield* annualContinuations.map((item) => item.proposal).nonNulls;
+  }
+
+  Map<String, Map<String, DateTime>> get proposalUserEndings => {
+        for (final item in visiblePassages)
+          if (item.proposal case final proposal?
+              when item.userEndings.isNotEmpty)
+            proposal.id: item.userEndings,
+      };
+
+  Map<String, List<ThreadEvidence>> get crossingEvidenceByThread {
+    final grouped = <String, List<ThreadEvidence>>{};
+    for (final crossing in threadCrossings) {
+      for (final row in crossing.evidenceByThread.entries) {
+        grouped.putIfAbsent(row.key, () => []).addAll(row.value);
+      }
+    }
+    return grouped;
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -159,6 +367,18 @@ class PeriodSummary {
         if (passageSourceVersions.isNotEmpty)
           'passageSourceVersions': passageSourceVersions
               .map((key, value) => MapEntry(key, value.toIso8601String())),
+        if (evidenceBoundary.isNotEmpty) 'evidence_boundary': evidenceBoundary,
+        if (previousContext.isNotEmpty) 'previous_context': previousContext,
+        if (annualContinuations.isNotEmpty)
+          'annual_continuations':
+              annualContinuations.map((item) => item.toJson()).toList(),
+        if (annualMainProposalId != null)
+          'main_melody_proposal_id': annualMainProposalId,
+        if (monthlyContext case final context?)
+          'monthly_context': context.toJson(),
+        if (threadCrossings.isNotEmpty)
+          'thread_crossings':
+              threadCrossings.map((item) => item.toJson()).toList(),
       };
 
   static PeriodSummary fromJson(Map<String, dynamic> json) {
@@ -182,6 +402,26 @@ class PeriodSummary {
           ? DateTime.tryParse(json['generatedAt'] as String) ?? DateTime.now()
           : DateTime.now(),
       entryCount: entryCount is num ? entryCount.toInt() : 0,
+      evidenceBoundary: json['evidence_boundary'] is String
+          ? json['evidence_boundary'] as String
+          : '',
+      previousContext: _stringList(json['previous_context']),
+      annualContinuations: [
+        if (json['annual_continuations'] case final List values)
+          for (final value in values.whereType<Map>())
+            if (AnnualThreadContinuation.tryFromJson(value) case final item?)
+              item,
+      ],
+      annualMainProposalId: json['main_melody_proposal_id'] is String
+          ? json['main_melody_proposal_id'] as String
+          : null,
+      monthlyContext: _passages([json['monthly_context']]).firstOrNull,
+      threadCrossings: [
+        if (json['thread_crossings'] case final List values)
+          for (final value in values.whereType<Map>())
+            if (PeriodThreadCrossing.fromJson(value) case final crossing?)
+              crossing,
+      ],
       brief: json['brief'] is String ? json['brief'] as String : '',
       themes: _stringList(json['themes']),
       emotions: _stringList(json['emotions']),
@@ -215,7 +455,16 @@ class PeriodSummary {
           for (final item in value.whereType<Map>())
             if (item['text'] case final String text when text.trim().isNotEmpty)
               PeriodPassage(
-                  text: text, entryIds: _stringList(item['entryIds'])),
+                  text: text,
+                  entryIds: _stringList(item['entryIds']),
+                  proposal: NarrativeProposal.tryFromJson(item['proposal']),
+                  direction: item['direction'] is String
+                      ? item['direction'] as String
+                      : '',
+                  evidenceLevel: item['evidence_level'] is String
+                      ? item['evidence_level'] as String
+                      : '',
+                  userEndings: _versions(item['user_endings'])),
       ];
 
   static Map<String, DateTime> _versions(Object? value) => {

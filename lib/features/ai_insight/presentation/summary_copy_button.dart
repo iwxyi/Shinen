@@ -37,16 +37,23 @@ class SummaryCopyButton extends StatelessWidget {
       );
 }
 
-String diarySummaryCopyText(EntrySummary summary) => [
-      if (summary.dayNarrative.isNotEmpty) ...[
+String diarySummaryCopyText(EntrySummary summary,
+        {required bool narrativeVerified}) =>
+    [
+      if (summary.dayNarrative.isNotEmpty && narrativeVerified) ...[
         '日总结 · ${_day(summary.date)}',
         if (summary.dayTitle.isNotEmpty) summary.dayTitle,
         summary.dayNarrative,
+        if (summary.dayProposal case final proposal?) ...[
+          proposal.claim,
+          proposal.question,
+        ],
         if (summary.dayQuote.isNotEmpty) '值得留下一句\n${summary.dayQuote}',
         if (summary.dayUserLine.isNotEmpty) '你留下的一句话\n${summary.dayUserLine}',
         '来源日记 ${formatAiSourceId('entry', summary.entryId)}',
       ] else ...[
         '日记摘要 · ${_day(summary.date)}',
+        if (summary.dayNarrative.isNotEmpty) '日总结待复核',
         if (summary.title.isNotEmpty) summary.title,
         if (summary.brief.isNotEmpty) summary.brief,
         if (summary.keyPoints.isNotEmpty) _section('要点', summary.keyPoints),
@@ -61,10 +68,13 @@ String diarySummaryCopyText(EntrySummary summary) => [
         if (summary.qualityWarnings.isNotEmpty)
           _section('摘要提示', summary.qualityWarnings),
       ],
+      narrativeEvidenceCopyBlock({'day': summary.toJson()}),
     ].join('\n\n');
 
 String periodSummaryCopyText(PeriodSummary summary,
-        {String update = '', String userNote = ''}) =>
+        {String update = '',
+        String userNote = '',
+        PeriodSummaryStatus? status}) =>
     [
       '${summary.type == PeriodSummaryType.month ? '月度总结' : '年度总结'} · '
           '${_day(summary.startDate)} 至 ${_day(summary.endDate)} · ${summary.entryCount} 篇日记',
@@ -85,6 +95,11 @@ String periodSummaryCopyText(PeriodSummary summary,
         _section('值得注意的变化', summary.notableChanges),
       if (summary.quietThreads.isNotEmpty)
         _section('本期未再写到的线索', summary.quietThreads),
+      if (summary.threadCrossings.isNotEmpty)
+        _section('线索交叉', [
+          for (final crossing in summary.threadCrossings)
+            '${crossing.text}\n来源 ${crossing.entryIds.map((id) => formatAiSourceId('entry', id)).join('、')}',
+        ]),
       if (summary.stoneHighlights.isNotEmpty)
         _section('成长记录', summary.stoneHighlights),
       if (summary.outlook.isNotEmpty) '接下来\n${summary.outlook}',
@@ -104,6 +119,12 @@ String periodSummaryCopyText(PeriodSummary summary,
             summary.contextDebugSummary,
           ...summary.contextSourceLines,
         ].join('\n'),
+      narrativeEvidenceCopyBlock({
+        summary.type.name: summary.toJson()
+          ..remove('contextSourceLines')
+          ..remove('contextDebugSummary'),
+        if (status != null) 'status': status.toJson(),
+      }),
     ].join('\n\n');
 
 String _day(DateTime date) => date.toIso8601String().split('T').first;

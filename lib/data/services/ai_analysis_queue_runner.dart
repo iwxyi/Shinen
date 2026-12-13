@@ -311,28 +311,36 @@ class AiAnalysisQueueRunner {
   }
 
   Future<void> reconcileRestoredEntries(Iterable<DiaryEntry> entries) async {
+    final restored = entries.toList(growable: false);
     final now = DateTime.now();
     final batchId = 'restore:${now.microsecondsSinceEpoch}';
     const batchLabel = '恢复备份后补齐 AI 资料';
     final daily = <DiaryEntry>[];
-    for (final entry in entries) {
-      await _queueRepository.deleteJob(entry.id);
-      await _queueRepository.deleteJob('embedding:${entry.id}');
+    final embeddings = <DiaryEntry>[];
+    for (final entry in restored) {
       if (entry.content.trim().isEmpty) continue;
       switch (await _missingDiaryWork(entry)) {
         case AiAnalysisJobType.diary:
           daily.add(entry);
         case AiAnalysisJobType.embeddingRebuild:
-          await _queueRepository.enqueueEmbeddingRebuildEntry(entry,
-              batchId: batchId, batchLabel: batchLabel);
+          embeddings.add(entry);
         default:
           break;
       }
     }
-    await _queueRepository.enqueueEntries(daily,
-        batchId: batchId,
-        batchLabel: batchLabel,
-        minimumGeneration: now.microsecondsSinceEpoch);
+    await AiQueueStorage.run(() async {
+      await _queueRepository.deleteJobs([
+        for (final entry in restored) ...[entry.id, 'embedding:${entry.id}'],
+      ]);
+      for (final entry in embeddings) {
+        await _queueRepository.enqueueEmbeddingRebuildEntry(entry,
+            batchId: batchId, batchLabel: batchLabel);
+      }
+      await _queueRepository.enqueueEntries(daily,
+          batchId: batchId,
+          batchLabel: batchLabel,
+          minimumGeneration: now.microsecondsSinceEpoch);
+    });
   }
 
   Future<AiAnalysisJobType?> _missingDiaryWork(DiaryEntry entry,
@@ -1360,8 +1368,11 @@ class AiAnalysisQueueRunner {
         job,
         state: AiAnalysisJobState.completed,
         stage: AiAnalysisStage.completed,
-        message:
-            job.type == AiAnalysisJobType.monthSummary ? '月度总结已生成' : '年度总结已生成',
+        message: summary.generator.startsWith('local-fallback')
+            ? '已生成快速整理'
+            : job.type == AiAnalysisJobType.monthSummary
+                ? '月度总结已生成'
+                : '年度总结已生成',
         completedStages: completedStages,
         outputSummary: [
           'summary=${summary.id}',
@@ -1540,13 +1551,15 @@ class AiAnalysisQueueRunner {
       ..sort((a, b) => a.compareTo(b));
     for (final month in months) {
       final id = PeriodSummaryRepository.monthId(month);
-      final existing = await _periodSummaryRepository.getSummary(id);
-      final status = await _periodSummaryRepository.getStatus(id);
-      if (existing != null &&
-          existing.generator.startsWith('ai-') &&
-          status?.needsUpdate != true) {
-        continue;
-      }
+      final monthlyJob = await _queueRepository.getJob(id);
+      // A quick review produced by this batch already settled the month.
+      // A later request can try AI again under a new pipeline version.
+      final finishedInBatch = monthlyJob != null &&
+          monthlyJob.state == AiAnalysisJobState.completed &&
+          monthlyJob.batchId == job.batchId &&
+          monthlyJob.pipelineVersion == job.pipelineVersion;
+      if (await _periodSummaryRepository.hasReusableSummary(id,
+          allowQuickReview: finishedInBatch)) continue;
       await _savePeriodStage(
         job,
         state: AiAnalysisJobState.running,
@@ -1604,7 +1617,8 @@ class AiAnalysisQueueRunner {
       stage: AiAnalysisStage.preparing,
       message: '准备用户画像资料',
       inputSummary: 'target=${job.targetId}',
-      outputSummary: 'source=diary periodSummaries summaries memories insights relationships',
+      outputSummary:
+          'source=diary periodSummaries summaries memories insights relationships',
       clearLastError: true,
     );
     var completedStages = _markCompleted(

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../models/diary_insight.dart';
 
 const _knownSourceTypes = {
@@ -27,6 +29,9 @@ String formatAiSourceId(String sourceType, String sourceId) {
 String formatInsightEvidenceId(InsightEvidence evidence) {
   return formatAiSourceId(evidence.type, evidence.id);
 }
+
+String narrativeEvidenceCopyBlock(Map<String, Object?> snapshot) =>
+    '验收数据\n\n```json narrative-evidence\n${const JsonEncoder.withIndent('  ').convert(snapshot)}\n```';
 
 bool _hasKnownSourcePrefix(String sourceId) {
   final separator = sourceId.indexOf(':');

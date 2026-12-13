@@ -138,25 +138,26 @@ Future<List<Map<String, dynamic>>> splitTextInBackground(
   return values.map((row) => Map<String, dynamic>.from(row as Map)).toList();
 }
 
-Future<List<String>> findEmbeddingIdsInBackground(
-    List<String> records, String entryId) async {
-  final values = await _run('embeddingIds', records, payload: entryId) as List;
-  return values.cast<String>();
+Future<List<List<String>?>> readEmbeddingOwners(List<String> records) async {
+  final values = await _run('embeddingOwners', records) as List;
+  return values.map((value) => (value as List?)?.cast<String>()).toList();
 }
 
 const _source = r'''
 self.onmessage = function(event) {
   try {
     const task = event.data;
-    if (task.operation === 'embeddingIds') {
-      const ids = [];
-      for (const raw of task.records) {
+    if (task.operation === 'embeddingOwners') {
+      const owners = task.records.map(raw => {
         try {
           const value = JSON.parse(raw);
-          if (value && value.entryId === task.payload && typeof value.id === 'string') ids.push(value.id);
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            return [String(value.id ?? ''), String(value.entryId ?? ''), String(value.sourceType ?? '')];
+          }
         } catch (_) { /* Ignore corrupt legacy records. */ }
-      }
-      self.postMessage({id:task.id,value:ids});return;
+        return null;
+      });
+      self.postMessage({id:task.id,value:owners});return;
     }
     if(task.operation==='text'){
       const regex=new RegExp(task.records[1]);let year=JSON.parse(task.records[2]),prev=null,current=null,body=[];const rows=[];

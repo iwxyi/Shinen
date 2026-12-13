@@ -5,6 +5,7 @@ class DiaryEntry {
     required this.id,
     required this.date,
     required this.createdAt,
+    this.firstSavedAt,
     required this.content,
     this.title,
     required this.location,
@@ -18,6 +19,9 @@ class DiaryEntry {
   final String id;
   final DateTime date;
   final DateTime createdAt;
+
+  /// The first save from the diary editor. Imports and older records may lack it.
+  final DateTime? firstSavedAt;
   final String content;
   final String? title;
   final String location;
@@ -57,6 +61,8 @@ class DiaryEntry {
         'id': id,
         'date': date.toIso8601String(),
         'createdAt': createdAt.toIso8601String(),
+        if (firstSavedAt case final saved?)
+          'firstSavedAt': saved.toIso8601String(),
         'content': content,
         'title': title,
         'location': location,
@@ -78,6 +84,7 @@ class DiaryEntry {
       date: date,
       createdAt:
           DateTime.tryParse(json['createdAt'] as String? ?? '') ?? updatedAt,
+      firstSavedAt: DateTime.tryParse(json['firstSavedAt'] as String? ?? ''),
       content: json['content'] as String? ?? '',
       title: (json['title'] as String?)?.trim().isNotEmpty == true
           ? (json['title'] as String).trim()

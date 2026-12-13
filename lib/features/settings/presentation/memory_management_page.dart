@@ -3,10 +3,44 @@ import 'package:flutter/services.dart';
 
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/memory_entry.dart';
+import '../../../data/models/narrative_thread.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/memory_repository.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
+
+class _MemoryThreadCard extends StatelessWidget {
+  const _MemoryThreadCard({required this.thread, required this.onEnd});
+  final NarrativeThread thread;
+  final VoidCallback onEnd;
+  static const _stages = {
+    ThreadStage.seed: '首次写到',
+    ThreadStage.active: '持续记录',
+    ThreadStage.turning: '出现转折',
+    ThreadStage.dormant: '近期沉寂',
+    ThreadStage.echo: '再次写到',
+    ThreadStage.ended: '已结束',
+  };
+
+  @override
+  Widget build(BuildContext context) => ExpansionTile(
+        key: PageStorageKey(thread.id),
+        title: Text(thread.name),
+        subtitle: Text(
+            '${_stages[thread.stage]} · 最近写到 ${thread.lastSeen.toIso8601String().substring(0, 10)}'),
+        children: [
+          if (thread.tension case final tension?) Text(tension),
+          for (final certificate in thread.chain.reversed)
+            DiaryPreviewLink(
+              entryId: certificate.evidence.entryId,
+              title: certificate.evidence.quote,
+            ),
+          TextButton(
+              onPressed: onEnd,
+              child: Text(thread.manuallyEnded ? '撤销手动结束' : '标记线索结束')),
+        ],
+      );
+}
 
 class MemoryManagementPage extends StatefulWidget {
   const MemoryManagementPage({super.key});
@@ -21,6 +55,7 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
   late final Future<bool> _developerModeFuture =
       _developerSettings.isDeveloperModeEnabled();
   List<MemoryEntry> _memories = const [];
+  List<NarrativeThread> _threads = const [];
   Map<String, MemorySourceStatus> _sourceStatuses = const {};
   Map<String, String> _mergeGroups = const {};
   Object? _loadError;
@@ -44,6 +79,10 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
     try {
       final memories = await _repository.listMemories();
       final statuses = await _repository.sourceStatuses(memories);
+      final archive = _repository.threads();
+      await archive.importVerifiedMemories(memories.where(
+          (memory) => statuses[memory.id] != MemorySourceStatus.needsReview));
+      final threads = await archive.archive(asOf: DateTime.now());
       final groups = await _repository.activeMergeGroups(memories
           .where(
               (memory) => statuses[memory.id] != MemorySourceStatus.needsReview)
@@ -51,6 +90,7 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
       if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _memories = memories;
+        _threads = threads;
         _sourceStatuses = statuses;
         _mergeGroups = groups;
         _loadError = null;
@@ -187,16 +227,17 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('AI 记忆')),
+      appBar: AppBar(title: const Text('线索档案')),
       body: _buildBody(),
     );
   }
 
   Widget _buildBody() {
-    if (_loadingInitial && _memories.isEmpty) {
+    final empty = _memories.isEmpty && _threads.isEmpty;
+    if (_loadingInitial && empty) {
       return const Center(child: CircularProgressIndicator());
     }
-    if (_loadError != null && _memories.isEmpty) {
+    if (_loadError != null && empty) {
       return Center(
         child: FilledButton.icon(
           onPressed: () => _loadMemories(showLoading: true),
@@ -205,7 +246,7 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
         ),
       );
     }
-    if (_memories.isEmpty) return const _EmptyMemoryState();
+    if (empty) return const _EmptyMemoryState();
     return FutureBuilder<bool>(
       future: _developerModeFuture,
       builder: (context, developerSnapshot) {
@@ -215,35 +256,64 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
           child: ListView.separated(
             key: const PageStorageKey('memory-management-list'),
             padding: const EdgeInsets.all(20),
-            itemCount: _memories.length,
+            itemCount: _threads.isEmpty
+                ? _memories.length
+                : _threads.length + (_memories.isEmpty ? 0 : 1),
             separatorBuilder: (_, __) => const SizedBox(height: 10),
             itemBuilder: (context, index) {
-              final memory = _memories[index];
-              final group = _mergeGroups.containsKey(memory.id)
-                  ? memory.id
-                  : _mergeGroups.entries
-                      .where((item) => item.value == memory.id)
-                      .firstOrNull
-                      ?.key;
-              return _MemoryCard(
-                memory: memory,
-                sourceStatus: _sourceStatuses[memory.id],
-                developerMode: developerMode,
-                onDelete: () => _delete(memory),
-                onToggleArchive: () => _toggleArchive(memory),
-                onCorrect: () => _correct(memory),
-                onToggleImportant: () async {
-                  await _repository.markImportant(memory.id,
-                      important: !memory.userImportant);
-                  if (mounted) await _loadMemories();
-                },
-                onMerge: _canMerge(memory) ? () => _merge(memory) : null,
-                onUndoMerge: group == null ? null : () => _undoMerge(group),
-              );
+              if (index < _threads.length) {
+                final thread = _threads[index];
+                return _MemoryThreadCard(
+                    thread: thread,
+                    onEnd: () async {
+                      final archive = _repository.threads();
+                      if (thread.manuallyEnded) {
+                        await archive.clearEnding(thread.id);
+                      } else {
+                        await archive.markEnded(thread.id, DateTime.now());
+                      }
+                      if (mounted) await _loadMemories();
+                    });
+              }
+              if (_threads.isNotEmpty) {
+                return ExpansionTile(
+                  title: const Text('早期整理'),
+                  subtitle: Text('${_memories.length} 条，可回看原有整理'),
+                  children: [
+                    for (final memory in _memories)
+                      _legacyCard(memory, developerMode),
+                  ],
+                );
+              }
+              return _legacyCard(_memories[index], developerMode);
             },
           ),
         );
       },
+    );
+  }
+
+  Widget _legacyCard(MemoryEntry memory, bool developerMode) {
+    final group = _mergeGroups.containsKey(memory.id)
+        ? memory.id
+        : _mergeGroups.entries
+            .where((item) => item.value == memory.id)
+            .firstOrNull
+            ?.key;
+    return _MemoryCard(
+      memory: memory,
+      sourceStatus: _sourceStatuses[memory.id],
+      developerMode: developerMode,
+      onDelete: () => _delete(memory),
+      onToggleArchive: () => _toggleArchive(memory),
+      onCorrect: () => _correct(memory),
+      onToggleImportant: () async {
+        await _repository.markImportant(memory.id,
+            important: !memory.userImportant);
+        if (mounted) await _loadMemories();
+      },
+      onMerge: _canMerge(memory) ? () => _merge(memory) : null,
+      onUndoMerge: group == null ? null : () => _undoMerge(group),
     );
   }
 }

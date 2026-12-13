@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:idb_shim/idb_browser.dart' as idb;
 
+import '../models/diary_entry.dart';
 import 'diary_storage_backend.dart';
 
 const _records = 'records';
@@ -36,7 +39,7 @@ Future<DiaryStorage> _open() async {
   return _IndexedDiaryStorage(database);
 }
 
-class _IndexedDiaryStorage implements DiaryStorage {
+class _IndexedDiaryStorage implements DiaryStorage, DiaryOrderIndex {
   const _IndexedDiaryStorage(this.database);
 
   final idb.Database database;
@@ -75,15 +78,80 @@ class _IndexedDiaryStorage implements DiaryStorage {
 
   @override
   Future<Map<String, String>> dates(String start, String end) async {
+    final rows = await _dateRows(start, end);
+    return {
+      for (final (index, key) in rows[0].indexed)
+        key as String: (rows[1][index] as Map)['day'] as String,
+    };
+  }
+
+  Future<List<List<Object?>>> _dateRows(String start, String end) {
     final transaction = database.transaction('dates', 'readonly');
     final index = transaction.objectStore('dates').index('day');
     final range = idb.KeyRange.bound(start, end, false, true);
-    final results =
-        await Future.wait([index.getAllKeys(range), index.getAll(range)]);
-    return {
-      for (var i = 0; i < results[0].length; i++)
-        results[0][i] as String: (results[1][i] as Map)['day'] as String,
-    };
+    return Future.wait([index.getAllKeys(range), index.getAll(range)]);
+  }
+
+  @override
+  Future<Map<String, DiaryEntryOrder>> readEntryOrder(List<String> ids) async {
+    final requested = ids.toSet();
+    final rows = await _dateRows('0000-01-01', '9999-12-32');
+    final order = <String, DiaryEntryOrder>{};
+    for (final (index, key) in rows[0].indexed) {
+      if (!requested.contains(key)) continue;
+      final row = rows[1][index] as Map;
+      order[key as String] = (
+        day: row['day'] as String,
+        createdAt: row['createdAtMicros'] is int
+            ? DateTime.fromMicrosecondsSinceEpoch(row['createdAtMicros'] as int)
+            : null,
+      );
+    }
+    final shared = entriesOnSharedDays(
+        ids, order.map((id, order) => MapEntry(id, order.day)));
+    final missing = shared.where((id) => order[id]!.createdAt == null).toList();
+    for (var offset = 0; offset < missing.length; offset += 64) {
+      final page =
+          missing.sublist(offset, (offset + 64).clamp(0, missing.length));
+      await _fillLegacyCreationTimes(page, order);
+    }
+    return order;
+  }
+
+  // Each page reads the authoritative diary and updates just its local date
+  // index in one transaction. A concurrent edit can't publish stale metadata.
+  Future<void> _fillLegacyCreationTimes(
+      List<String> ids, Map<String, DiaryEntryOrder> order) async {
+    final transaction =
+        database.transactionList([_records, 'dates'], 'readwrite');
+    final records = transaction.objectStore(_records);
+    final dates = transaction.objectStore('dates');
+    final values = await Future.wait(
+        ids.map((id) => records.getObject('diary.entries.$id')));
+    final writes = <Future<Object?>>[];
+    for (final (index, id) in ids.indexed) {
+      final raw = values[index] as String?;
+      if (raw == null) {
+        order.remove(id);
+        continue;
+      }
+      final json = jsonDecode(raw) as Map<String, dynamic>;
+      final row = _dateRecord(json);
+      final micros = row['createdAtMicros'];
+      if (json['id'] == id && micros is int) {
+        order[id] = (
+          day: row['day'] as String,
+          createdAt: DateTime.fromMicrosecondsSinceEpoch(micros),
+        );
+        writes.add(dates.put(row, id));
+      } else {
+        final entry = DiaryEntry.fromJson(json);
+        if (entry.id == id) {
+          order[id] = (day: row['day'] as String, createdAt: entry.createdAt);
+        }
+      }
+    }
+    await Future.wait([transaction.completed, ...writes]);
   }
 
   @override
@@ -96,7 +164,12 @@ class _IndexedDiaryStorage implements DiaryStorage {
   Future<bool> compareAndWrite(
       Map<String, String?> expected, Map<String, String?> changes) async {
     final records = diaryRecordChanges(changes);
-    final dates = diaryDateChanges(changes);
+    final dates = {
+      for (final change in diaryEntryChanges(changes))
+        change.key: change.value == null
+            ? null
+            : _dateRecord(jsonDecode(change.value!) as Map<String, dynamic>)
+    };
     final transaction =
         database.transactionList([_records, 'dates'], 'readwrite');
     final store = transaction.objectStore(_records);
@@ -111,8 +184,8 @@ class _IndexedDiaryStorage implements DiaryStorage {
     await Future.wait([
       transaction.completed,
       for (final date in dates.entries)
-        if (date.value case final day?)
-          transaction.objectStore('dates').put({'day': day}, date.key)
+        if (date.value case final row?)
+          transaction.objectStore('dates').put(row, date.key)
         else
           transaction.objectStore('dates').delete(date.key),
       for (final change in records.entries)
@@ -123,4 +196,13 @@ class _IndexedDiaryStorage implements DiaryStorage {
     ]);
     return true;
   }
+}
+
+Map<String, Object> _dateRecord(Map<String, dynamic> entry) {
+  final createdAt = DateTime.tryParse(entry['createdAt']?.toString() ?? '') ??
+      DateTime.tryParse(entry['updatedAt']?.toString() ?? '');
+  return {
+    'day': entry['date'].toString().substring(0, 10),
+    if (createdAt != null) 'createdAtMicros': createdAt.microsecondsSinceEpoch,
+  };
 }

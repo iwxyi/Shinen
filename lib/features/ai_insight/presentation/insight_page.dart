@@ -1,18 +1,23 @@
 import 'dart:convert';
 
+import 'package:characters/characters.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
+import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/entry_summary.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
+import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/entry_summary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
+import '../../../data/repositories/memory_repository.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../../data/utils/profile_display_formatter.dart';
 import 'ai_feedback_bar.dart';
+import 'narrative_verdict_actions.dart';
 import 'summary_copy_button.dart';
 
 class InsightPage extends StatefulWidget {
@@ -33,9 +38,21 @@ class _InsightPageState extends State<InsightPage> {
   Future<_InsightPageData?> _loadData() async {
     final insight = await _repository.getLatestInsight();
     if (insight == null) return null;
+    final summary = await _summaryRepository.getSummary(insight.entryId);
+    final source = await const DiaryRepository().getEntryById(insight.entryId);
+    final proposal = summary?.dayProposal;
+    final hasVerifiedDayNarrative =
+        summary?.hasVerifiedDayNarrative(source) == true &&
+            (await const MemoryRepository()
+                    .threads()
+                    .proposalsWithReplacedEvidence([proposal!],
+                        asOf: DateTime.now()))
+                .isEmpty;
     return _InsightPageData(
       insight: insight,
-      summary: await _summaryRepository.getSummary(insight.entryId),
+      summary: summary,
+      source: source,
+      hasVerifiedDayNarrative: hasVerifiedDayNarrative,
     );
   }
 
@@ -81,10 +98,14 @@ class _InsightPageData {
   const _InsightPageData({
     required this.insight,
     required this.summary,
+    required this.source,
+    required this.hasVerifiedDayNarrative,
   });
 
   final DiaryInsight insight;
   final EntrySummary? summary;
+  final DiaryEntry? source;
+  final bool hasVerifiedDayNarrative;
 }
 
 class _InsightBody extends StatelessWidget {
@@ -116,6 +137,8 @@ class _InsightBody extends StatelessWidget {
           const SizedBox(height: 16),
           _EntrySummaryCard(
             summary: data.summary!,
+            source: data.source,
+            hasVerifiedDayNarrative: data.hasVerifiedDayNarrative,
             onChanged: onSummaryChanged,
             developerMode: developerMode,
           ),
@@ -268,11 +291,15 @@ class _InsightBody extends StatelessWidget {
 class _EntrySummaryCard extends StatefulWidget {
   const _EntrySummaryCard({
     required this.summary,
+    required this.source,
+    required this.hasVerifiedDayNarrative,
     required this.onChanged,
     required this.developerMode,
   });
 
   final EntrySummary summary;
+  final DiaryEntry? source;
+  final bool hasVerifiedDayNarrative;
   final Future<void> Function() onChanged;
   final bool developerMode;
 
@@ -302,8 +329,17 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
   @override
   Widget build(BuildContext context) {
     final summary = widget.summary;
-    final hasDayNarrative = summary.dayNarrative.isNotEmpty;
-    final title = (hasDayNarrative ? summary.dayTitle : summary.title).trim();
+    final hasDayNarrative = widget.hasVerifiedDayNarrative;
+    final userCorrected = summary.correctedAt != null;
+    final source = widget.source;
+    final title = (hasDayNarrative
+            ? summary.dayTitle
+            : userCorrected
+                ? summary.title
+                : source?.title ?? '')
+        .trim();
+    final original = source?.content.trim() ?? '';
+    final excerpt = original.characters.take(120).toString();
     return _SectionCard(
       title: '日记摘要',
       icon: Icons.summarize_outlined,
@@ -313,7 +349,8 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
           if (widget.developerMode)
             SummaryCopyButton(
               title: '日记摘要',
-              buildText: () => diarySummaryCopyText(summary),
+              buildText: () => diarySummaryCopyText(summary,
+                  narrativeVerified: hasDayNarrative),
             ),
           IconButton(
             tooltip: '修正摘要',
@@ -329,11 +366,23 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
             Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
             const SizedBox(height: 6),
           ],
-          SimpleMarkdownText(
-            text: hasDayNarrative ? summary.dayNarrative : summary.brief,
-            emptyText: '还没有摘要。',
-          ),
-          if (!hasDayNarrative && summary.keyPoints.isNotEmpty) ...[
+          if (hasDayNarrative || userCorrected)
+            SimpleMarkdownText(
+              text: hasDayNarrative ? summary.dayNarrative : summary.brief,
+              emptyText: '还没有摘要。',
+            )
+          else ...[
+            Text(summary.dayNarrative.isEmpty ? '日总结尚未生成' : '日总结待复核',
+                style: Theme.of(context).textTheme.bodySmall),
+            if (excerpt.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text('原文节选 · ${source!.dayKey}'),
+              Text(excerpt == original ? excerpt : '$excerpt…'),
+            ],
+          ],
+          if (userCorrected &&
+              !hasDayNarrative &&
+              summary.keyPoints.isNotEmpty) ...[
             const SizedBox(height: 10),
             for (final point in summary.keyPoints.take(5))
               Padding(
@@ -344,13 +393,20 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
           if (hasDayNarrative && summary.dayQuote.isNotEmpty) ...[
             const SizedBox(height: 10),
             Text('值得留下一句\n“${summary.dayQuote}”'),
-          ] else if (!hasDayNarrative && summary.importantQuotes.isNotEmpty) ...[
+          ] else if (userCorrected && summary.importantQuotes.isNotEmpty) ...[
             const SizedBox(height: 10),
             for (final quote in summary.importantQuotes.take(3))
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Text('“$quote”'),
               ),
+          ],
+          if (summary.dayProposal case final proposal?
+              when hasDayNarrative) ...[
+            const SizedBox(height: 10),
+            Text(proposal.claim),
+            Text(proposal.question),
+            NarrativeVerdictActions(proposal: proposal),
           ],
           if (widget.developerMode) ...[
             const SizedBox(height: 8),

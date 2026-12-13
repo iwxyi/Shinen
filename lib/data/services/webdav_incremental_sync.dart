@@ -130,30 +130,43 @@ extension _IncrementalSynchronization on WebDavSyncService {
     final remoteRecords = <String, Map<String, dynamic>>{};
     final baseline = <String, String>{};
     var prepared = 0;
-    for (final id in ids) {
-      if (++prepared % 16 == 0) await Future<void>.delayed(Duration.zero);
-      final key = 'diary.entries.$id';
-      final raw = await store.read(key);
-      expected[key] = raw;
-      if (raw != null)
-        local[id] =
-            DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
-      final marker = await store.read('diary.sync.pending.$id');
-      pending[id] = marker;
-      expected['diary.sync.pending.$id'] = marker;
-      final common =
-          ownBaselines[id] ?? await store.read('${prefix}baseline.$id');
-      if (common != null && common.isNotEmpty) baseline[id] = common;
-      final cached = await store.read('${prefix}remote.$id');
-      final record = incoming[id] ??
-          (cached == null
-              ? null
-              : Map<String, dynamic>.from(jsonDecode(cached) as Map));
-      if (record != null) {
-        remoteRecords[id] = record;
-        if (record['entry'] != null) {
-          remote[id] = DiaryEntry.fromJson(
-              Map<String, dynamic>.from(record['entry'] as Map));
+    final orderedIds = ids.toList(growable: false);
+    for (var offset = 0; offset < orderedIds.length; offset += 64) {
+      final page =
+          orderedIds.sublist(offset, (offset + 64).clamp(0, orderedIds.length));
+      final records = await store.readMany([
+        for (final id in page) ...[
+          'diary.entries.$id',
+          'diary.sync.pending.$id',
+          if (!ownBaselines.containsKey(id)) '${prefix}baseline.$id',
+          if (!incoming.containsKey(id)) '${prefix}remote.$id',
+        ],
+      ]);
+      for (final id in page) {
+        if (++prepared % 16 == 0) await Future<void>.delayed(Duration.zero);
+        final key = 'diary.entries.$id';
+        final raw = records[key];
+        expected[key] = raw;
+        if (raw != null) {
+          local[id] =
+              DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+        }
+        final marker = records['diary.sync.pending.$id'];
+        pending[id] = marker;
+        expected['diary.sync.pending.$id'] = marker;
+        final common = ownBaselines[id] ?? records['${prefix}baseline.$id'];
+        if (common != null && common.isNotEmpty) baseline[id] = common;
+        final cached = records['${prefix}remote.$id'];
+        final record = incoming[id] ??
+            (cached == null
+                ? null
+                : Map<String, dynamic>.from(jsonDecode(cached) as Map));
+        if (record != null) {
+          remoteRecords[id] = record;
+          if (record['entry'] != null) {
+            remote[id] = DiaryEntry.fromJson(
+                Map<String, dynamic>.from(record['entry'] as Map));
+          }
         }
       }
     }

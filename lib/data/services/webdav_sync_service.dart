@@ -16,6 +16,7 @@ import '../repositories/diary_media_store.dart';
 import '../repositories/diary_repository.dart';
 import '../repositories/diary_change_bus.dart';
 import '../repositories/diary_storage_backend.dart';
+import '../repositories/memory_repository.dart';
 import '../repositories/webdav_config_repository.dart';
 import 'ai_analysis_queue_runner.dart';
 import 'webdav_client_factory.dart';
@@ -492,7 +493,8 @@ class WebDavSyncService {
     final config = snapshotId == null
         ? await _resolveSnapshot(client, root)
         : _snapshotConfig(root, snapshotId);
-    final entryFiles = await _entryFilesForRestore(client, config);
+    final restoreFiles = await _entryFilesForRestore(client, config);
+    final entryFiles = restoreFiles.files;
     final localEntries = await _diaryRepository.listEntries();
     final localById = {for (final entry in localEntries) entry.id: entry};
     final importEntries = <DiaryEntry>[];
@@ -501,7 +503,7 @@ class WebDavSyncService {
     final invalidFiles = <String>[];
     final remoteIds = <String>{};
     var scanned = 0;
-    for (final file in entryFiles) {
+    for (final (index, file) in entryFiles.indexed) {
       final decoded = await _decodeBackupEntries(await client.read(file.path));
       if (decoded == null) {
         invalidFiles.add(file.name);
@@ -524,7 +526,7 @@ class WebDavSyncService {
       onProgress?.call(
         WebDavSyncProgress(
           stage: '读取备份',
-          completed: entryFiles.indexOf(file) + 1,
+          completed: index + 1,
           total: entryFiles.length,
         ),
       );
@@ -537,7 +539,9 @@ class WebDavSyncService {
       0,
       (total, entry) => total + entry.attachments.length,
     );
-    final dataItemCount = await _previewRecoverablePreferences(client, config);
+    final dataItemCount = restoreFiles.hasPreferencesPayload
+        ? await _previewRecoverablePreferences(client, config)
+        : 0;
     return WebDavRestorePreview(
       scannedCount: scanned,
       importEntries: importEntries,
@@ -550,6 +554,7 @@ class WebDavSyncService {
       mediaCount: mediaCount,
       dataItemCount: dataItemCount,
       config: config,
+      hasPreferencesPayload: restoreFiles.hasPreferencesPayload,
     );
   }
 
@@ -633,7 +638,9 @@ class WebDavSyncService {
         attachmentBytes[attachment.relativePath] = Uint8List.fromList(bytes);
       }
     }
-    await _previewRecoverablePreferences(client, config);
+    if (preview.hasPreferencesPayload) {
+      await _previewRecoverablePreferences(client, config);
+    }
     if (overwriteLocal) {
       final localEntries = await _diaryRepository.listEntries();
       for (final entry in localEntries) {
@@ -673,11 +680,10 @@ class WebDavSyncService {
       }
     }
     await _diaryRepository.saveImportedEntries(toSave);
-    final restoredDataCount = await _restoreRecoverablePreferences(
-      client,
-      config,
-      replaceExisting: overwriteLocal,
-    );
+    final restoredDataCount = preview.hasPreferencesPayload
+        ? await _restoreRecoverablePreferences(client, config,
+            replaceExisting: overwriteLocal)
+        : 0;
     final now = DateTime.now();
     await _configRepository.saveLastRestoreAt(now);
     const runner = AiAnalysisQueueRunner();
@@ -711,7 +717,8 @@ class WebDavSyncService {
   String _entriesPath(WebDavConfig config) =>
       '${config.normalizedRoot}/entries';
 
-  Future<List<WebDavRemoteFile>> _entryFilesForRestore(
+  Future<({List<WebDavRemoteFile> files, bool hasPreferencesPayload})>
+      _entryFilesForRestore(
     WebDavClient client,
     WebDavConfig config,
   ) async {
@@ -719,12 +726,16 @@ class WebDavSyncService {
     if (manifestFiles != null) return manifestFiles;
 
     final files = await client.readDir(_entriesPath(config));
-    return files
-        .where((file) => !file.isDir && file.name.endsWith('.json'))
-        .toList(growable: false);
+    return (
+      files: files
+          .where((file) => !file.isDir && file.name.endsWith('.json'))
+          .toList(growable: false),
+      hasPreferencesPayload: true,
+    );
   }
 
-  Future<List<WebDavRemoteFile>?> _entryFilesFromManifest(
+  Future<({List<WebDavRemoteFile> files, bool hasPreferencesPayload})?>
+      _entryFilesFromManifest(
     WebDavClient client,
     WebDavConfig config,
   ) async {
@@ -752,7 +763,10 @@ class WebDavSyncService {
           ),
         );
       }
-      return files;
+      return (
+        files: files,
+        hasPreferencesPayload: decoded['dataItemCount'] != 0,
+      );
     } on WebDavEncryptionException {
       rethrow;
     } on Object {
@@ -1002,8 +1016,8 @@ class WebDavSyncService {
       final store = await _diaryRepository.synchronizationStorage();
       final localKeys = <String>{
         ...prefs.getKeys().where((key) => !_isDiaryAuxiliaryKey(key)),
-        ...await store.keysWithPrefix('diary.trash.'),
-        ...await store.keysWithPrefix('diary.recovery.')
+        for (final prefix in nativeAuxiliaryPrefixes)
+          ...(await store.keysWithPrefix(prefix)).where(isNativeAuxiliaryKey),
       };
       final backedUp = _inspectionCategories(remoteKeys),
           current = _inspectionCategories(localKeys);
@@ -1054,7 +1068,7 @@ class WebDavSyncService {
     for (final group in <String, List<String>>{
       '摘要与总结': ['ai.entrySummaries.', 'ai.periodSummaries.'],
       '日记感悟': ['diary.insights.'],
-      '记忆': ['memory.entries.', 'memory.merges.'],
+      '记忆': ['memory.entries.', 'memory.merges.', narrativeArchivePrefix],
       '纪念日': ['calendar.memories.'],
       '行动计划': ['stone.tasks.'],
       '回收站': ['diary.trash.'],
@@ -1123,8 +1137,8 @@ class WebDavSyncService {
       ...prefs
           .getKeys()
           .where((key) => isCloudDataKey(key) && !_isDiaryAuxiliaryKey(key)),
-      ...await store.keysWithPrefix('diary.trash.'),
-      ...await store.keysWithPrefix('diary.recovery.'),
+      for (final prefix in nativeAuxiliaryPrefixes)
+        ...(await store.keysWithPrefix(prefix)).where(isNativeAuxiliaryKey),
     };
     final current = _inspectionCategories(localKeys);
     final synced = <String, int>{}, downloads = <String, int>{};
@@ -1184,9 +1198,7 @@ class WebDavSyncService {
     }
   }
 
-  bool _isDiaryAuxiliaryKey(String key) =>
-      (key.startsWith('diary.trash.') && key != 'diary.trash.index') ||
-      key.startsWith('diary.recovery.');
+  bool _isDiaryAuxiliaryKey(String key) => isNativeAuxiliaryKey(key);
 
   bool _isRecoverablePreferenceKey(String key) {
     if (isCloudDataKey(key)) return true;
@@ -1317,6 +1329,7 @@ class WebDavRestorePreview {
     required this.mediaCount,
     required this.dataItemCount,
     required this.config,
+    this.hasPreferencesPayload = true,
   });
 
   final int scannedCount;
@@ -1328,6 +1341,7 @@ class WebDavRestorePreview {
   final int mediaCount;
   final int dataItemCount;
   final WebDavConfig config;
+  final bool hasPreferencesPayload;
 
   int get importCount => importEntries.length;
   int get updateCount => updateEntries.length;

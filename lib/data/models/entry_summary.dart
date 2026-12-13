@@ -1,3 +1,6 @@
+import 'diary_entry.dart';
+import 'narrative_proposal.dart';
+
 class EntrySummary {
   const EntrySummary({
     required this.entryId,
@@ -23,6 +26,7 @@ class EntrySummary {
     this.dayQuote = '',
     this.dayAnchor = '',
     this.dayUserLine = '',
+    this.dayProposal,
   });
 
   final String entryId;
@@ -48,6 +52,21 @@ class EntrySummary {
   final String dayQuote;
   final String dayAnchor;
   final String dayUserLine;
+  final NarrativeProposal? dayProposal;
+
+  bool hasVerifiedDayNarrative(DiaryEntry? source) {
+    final proposal = dayProposal;
+    return source != null &&
+        source.id == entryId &&
+        entryUpdatedAt.isAtSameMomentAs(source.updatedAt) &&
+        dayNarrative.isNotEmpty &&
+        dayAnchor.isNotEmpty &&
+        source.content.contains(dayAnchor) &&
+        (dayQuote.isEmpty || source.content.contains(dayQuote)) &&
+        proposal != null &&
+        proposal.sources.isNotEmpty &&
+        proposal.sources.every((anchor) => anchor.matches(source));
+  }
 
   EntrySummary copyWith({
     DateTime? date,
@@ -72,6 +91,8 @@ class EntrySummary {
     String? dayQuote,
     String? dayAnchor,
     String? dayUserLine,
+    NarrativeProposal? dayProposal,
+    bool clearDayProposal = false,
   }) {
     return EntrySummary(
       entryId: entryId,
@@ -97,6 +118,7 @@ class EntrySummary {
       dayQuote: dayQuote ?? this.dayQuote,
       dayAnchor: dayAnchor ?? this.dayAnchor,
       dayUserLine: dayUserLine ?? this.dayUserLine,
+      dayProposal: clearDayProposal ? null : dayProposal ?? this.dayProposal,
     );
   }
 
@@ -126,6 +148,7 @@ class EntrySummary {
           if (dayAnchor.isNotEmpty) 'dayAnchor': dayAnchor,
         },
         if (dayUserLine.isNotEmpty) 'dayUserLine': dayUserLine,
+        if (dayProposal case final proposal?) 'dayProposal': proposal.toJson(),
       };
 
   static EntrySummary fromJson(Map<String, dynamic> json) {
@@ -155,6 +178,7 @@ class EntrySummary {
       dayQuote: _stringValue(json['dayQuote']),
       dayAnchor: _stringValue(json['dayAnchor']),
       dayUserLine: _stringValue(json['dayUserLine']),
+      dayProposal: NarrativeProposal.tryFromJson(json['dayProposal']),
     );
   }
 

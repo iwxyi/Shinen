@@ -133,7 +133,17 @@ class AiSearchService {
   Future<AiSearchResponse> searchWithDiagnostics(
     String query, {
     int limit = 12,
-  }) async {
+  }) =>
+      _rank(query, limit: limit);
+
+  Future<List<AiSearchMatch>> searchWithinDiaries(String query,
+      {required Set<String> diaryIds, int limit = 12}) async {
+    if (diaryIds.isEmpty || limit <= 0) return const [];
+    return (await _rank(query, limit: limit, onlyDiaryIds: diaryIds)).matches;
+  }
+
+  Future<AiSearchResponse> _rank(String query,
+      {required int limit, Set<String>? onlyDiaryIds}) async {
     final queryTokens = _tokens(query);
     if (queryTokens.isEmpty) {
       return const AiSearchResponse(
@@ -147,15 +157,19 @@ class AiSearchService {
       queryTokens,
       limit: limit,
       diagnostics: diagnostics,
+      onlyDiaryIds: onlyDiaryIds,
     );
     final keywordMatches = await _keywordMatches(
       queryTokens,
       limit: limit,
       diagnostics: diagnostics,
+      onlyDiaryIds: onlyDiaryIds,
     );
     final merged = <String, AiSearchMatch>{};
     for (final match in [...vectorMatches, ...keywordMatches]) {
-      final key = '${match.sourceType}:${match.sourceId}';
+      final key = onlyDiaryIds == null
+          ? '${match.sourceType}:${match.sourceId}'
+          : match.entryId;
       final previous = merged[key];
       if (previous == null || match.score > previous.score) {
         merged[key] = match;
@@ -345,14 +359,35 @@ class AiSearchService {
     Set<String> queryTokens, {
     required int limit,
     required _AiSearchDiagnosticsBuilder diagnostics,
+    Set<String>? onlyDiaryIds,
   }) async {
     final matches = <AiSearchMatch>[];
     final candidateBudget = _keywordCandidateBudget(limit);
-    await for (final page in _diaryRepository.scanEntries()) {
+    final sources = <_SearchSource>[];
+    Future<void> flushSources() async {
+      if (sources.isEmpty) return;
+      final tokens =
+          await tokenizeInBackground(sources.map(_searchableText).toList());
+      for (final (index, source) in sources.indexed) {
+        final match = _matchSource(
+            queryTokens: queryTokens,
+            source: source,
+            precomputedTokens: tokens[index].toSet());
+        if (match != null) matches.add(match);
+      }
+      sources.clear();
+    }
+
+    await for (final page
+        in _diaryRepository.scanEntries(entryIds: onlyDiaryIds)) {
       diagnostics.keywordPages++;
       diagnostics.keywordEntriesScanned += page.length;
       for (final entry in page) {
-        final summary = await _summaryRepository.getSummary(entry.id);
+        final stored = await _summaryRepository.getSummary(entry.id);
+        final summary = onlyDiaryIds == null ||
+                stored?.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt) == true
+            ? stored
+            : null;
         if (summary != null) {
           final text = [
             summary.title,
@@ -364,8 +399,7 @@ class AiSearchService {
             summary.emotion,
             ...summary.importantQuotes,
           ].join(' ');
-          final match = await _matchText(
-            queryTokens: queryTokens,
+          sources.add(_SearchSource(
             sourceType: 'entry_summary',
             sourceId: entry.id,
             entryId: entry.id,
@@ -377,11 +411,9 @@ class AiSearchService {
             people: summary.people,
             emotion: summary.emotion,
             text: text,
-          );
-          if (match != null) matches.add(match);
+          ));
         } else {
-          final match = await _matchText(
-            queryTokens: queryTokens,
+          sources.add(_SearchSource(
             sourceType: 'entry',
             sourceId: entry.id,
             entryId: entry.id,
@@ -390,14 +422,14 @@ class AiSearchService {
             importance: 0,
             date: entry.date,
             text: entry.bodyPreview,
-          );
-          if (match != null) matches.add(match);
+          ));
         }
+        if (sources.length >= 32) await flushSources();
 
+        if (onlyDiaryIds != null && summary == null) continue;
         final segments = await _summaryRepository.listSegments(entry.id);
         for (final segment in segments) {
-          final match = await _matchText(
-            queryTokens: queryTokens,
+          sources.add(_SearchSource(
             sourceType: 'segment',
             sourceId: segment.id,
             entryId: entry.id,
@@ -413,21 +445,24 @@ class AiSearchService {
               ...segment.topics,
               ...segment.people,
             ].join(' '),
-          );
-          if (match != null) matches.add(match);
+          ));
+          if (sources.length >= 32) await flushSources();
         }
       }
+      await flushSources();
       diagnostics.keywordCandidatesTrimmed +=
           _trimCandidates(matches, candidateBudget);
     }
-    for (final memory in await _memoryRepository.listUsableMemories()) {
-      final source = _sourceForMemory(memory);
-      if (source == null) continue;
-      final match = _matchSource(queryTokens: queryTokens, source: source);
-      if (match != null) matches.add(match);
+    if (onlyDiaryIds == null) {
+      for (final memory in await _memoryRepository.listUsableMemories()) {
+        final source = _sourceForMemory(memory);
+        if (source == null) continue;
+        final match = _matchSource(queryTokens: queryTokens, source: source);
+        if (match != null) matches.add(match);
+      }
+      matches.addAll(await _profileMatches(queryTokens));
+      matches.addAll(await _stoneMatches(queryTokens));
     }
-    matches.addAll(await _profileMatches(queryTokens));
-    matches.addAll(await _stoneMatches(queryTokens));
     diagnostics.keywordCandidatesTrimmed +=
         _trimCandidates(matches, candidateBudget);
     return matches;
@@ -866,39 +901,6 @@ class AiSearchService {
         memory.emotion,
       ].join(' '),
     );
-  }
-
-  Future<AiSearchMatch?> _matchText({
-    required Set<String> queryTokens,
-    required String sourceType,
-    required String sourceId,
-    required String entryId,
-    required String title,
-    required String summary,
-    required double importance,
-    required DateTime date,
-    List<String> topics = const [],
-    List<String> people = const [],
-    String emotion = '',
-    required String text,
-  }) async {
-    final source = _SearchSource(
-      sourceType: sourceType,
-      sourceId: sourceId,
-      entryId: entryId,
-      title: title,
-      summary: summary,
-      importance: importance,
-      date: date,
-      topics: topics,
-      people: people,
-      emotion: emotion,
-      text: text,
-    );
-    final tokens =
-        (await tokenizeInBackground([_searchableText(source)])).single.toSet();
-    return _matchSource(
-        queryTokens: queryTokens, source: source, precomputedTokens: tokens);
   }
 
   AiSearchMatch? _matchSource({

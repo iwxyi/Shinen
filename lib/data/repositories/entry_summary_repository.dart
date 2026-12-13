@@ -104,6 +104,8 @@ class EntrySummaryRepository {
       dayTitle: '',
       dayNarrative: '',
       dayQuote: '',
+      dayAnchor: '',
+      clearDayProposal: true,
     );
     await saveSummary(updated);
     await _saveSummaryRevision(
@@ -129,7 +131,10 @@ class EntrySummaryRepository {
         revisions.add(revision);
       }
     }
-    revisions.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    revisions.sort((a, b) {
+      final time = b.createdAt.compareTo(a.createdAt);
+      return time == 0 ? b.revision.compareTo(a.revision) : time;
+    });
     await prefs.setStringList(
       indexKey,
       revisions.map((item) => item.id).toList(growable: false),

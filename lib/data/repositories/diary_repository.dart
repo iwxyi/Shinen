@@ -39,9 +39,11 @@ class DiaryRepository {
   static Future<DiaryStorage>? _openingStorage;
   static DiaryStorage? _testStorage;
 
+  /// A snapshot copied from an initialized database can omit migration keys.
   @visibleForTesting
-  static void useStorageForTesting(DiaryStorage storage) {
-    _openingStorage = null;
+  static void useStorageForTesting(DiaryStorage storage,
+      {bool alreadyMigrated = false}) {
+    _openingStorage = alreadyMigrated ? Future.value(storage) : null;
     _testStorage = storage;
   }
 
@@ -99,22 +101,28 @@ class DiaryRepository {
     final prefs = await _storage();
     final changes = <String, String?>{};
     final periodChangedEntries = <DiaryEntry>[];
-    for (final entry in entries) {
-      final previousRaw = await prefs.read('$_entryPrefix${entry.id}');
-      final previous = previousRaw == null
-          ? null
-          : DiaryEntry.fromJson(
-              jsonDecode(previousRaw) as Map<String, dynamic>,
-            );
-      changes['$_entryPrefix${entry.id}'] = jsonEncode(entry.toJson());
-      changes['$_recoveryPrefix${entry.id}'] = null;
-      if (previous == null) {
-        periodChangedEntries.add(entry);
-      } else if (previous.date.year != entry.date.year ||
-          previous.date.month != entry.date.month) {
-        periodChangedEntries
-          ..add(previous)
-          ..add(entry);
+    for (var offset = 0; offset < entries.length; offset += 64) {
+      final page =
+          entries.sublist(offset, (offset + 64).clamp(0, entries.length));
+      final previousRecords =
+          await prefs.readMany(page.map((entry) => '$_entryPrefix${entry.id}'));
+      for (final entry in page) {
+        final previousRaw = previousRecords['$_entryPrefix${entry.id}'];
+        final previous = previousRaw == null
+            ? null
+            : DiaryEntry.fromJson(
+                jsonDecode(previousRaw) as Map<String, dynamic>,
+              );
+        changes['$_entryPrefix${entry.id}'] = jsonEncode(entry.toJson());
+        changes['$_recoveryPrefix${entry.id}'] = null;
+        if (previous == null) {
+          periodChangedEntries.add(entry);
+        } else if (previous.date.year != entry.date.year ||
+            previous.date.month != entry.date.month) {
+          periodChangedEntries
+            ..add(previous)
+            ..add(entry);
+        }
       }
     }
     await prefs.write(changes);
@@ -148,9 +156,11 @@ class DiaryRepository {
     return entries;
   }
 
-  Stream<List<DiaryEntry>> scanEntries({int pageSize = 64}) async* {
+  Stream<List<DiaryEntry>> scanEntries(
+      {int pageSize = 64, Set<String>? entryIds}) async* {
     final prefs = await _storage();
-    final ids = await _activeEntryIds(prefs);
+    final ids =
+        entryIds?.toList(growable: false) ?? await _activeEntryIds(prefs);
     final effectivePageSize = pageSize <= 0 ? 64 : pageSize;
     for (var offset = 0; offset < ids.length; offset += effectivePageSize) {
       final nextOffset = offset + effectivePageSize;
@@ -189,6 +199,25 @@ class DiaryRepository {
 
   Future<Map<String, String>> listEntryDates() async {
     return (await _storage()).dates('0000-01-01', '9999-12-32');
+  }
+
+  Future<Map<String, DiaryEntryOrder>> entryOrder(List<String> ids) async {
+    final storage = await _storage();
+    if (storage is DiaryOrderIndex) {
+      return (storage as DiaryOrderIndex).readEntryOrder(ids);
+    }
+    final dates = await listEntryDates();
+    final sameDayIds = entriesOnSharedDays(ids, dates);
+    final creationTimes = {
+      if (sameDayIds.isNotEmpty)
+        for (final entry in await getEntriesByIds(sameDayIds))
+          entry.id: entry.createdAt,
+    };
+    return {
+      for (final id in ids)
+        if (dates[id] case final day?)
+          id: (day: day, createdAt: creationTimes[id]),
+    };
   }
 
   Future<Map<String, String>> entryDatesForMonth(DateTime month) async {
@@ -410,17 +439,20 @@ class DiaryRepository {
 
   Future<void> purgeExpiredTrash() async {
     final prefs = await _storage();
-    final ids = await _trashIds(prefs);
+    final keys = await prefs.keysWithPrefix(_trashPrefix);
     final now = DateTime.now();
-    for (final id in ids) {
-      final item = await _trashItem(prefs, id);
-      if (item == null) {
-        await _removeTrashItem(prefs, id);
-        continue;
-      }
-      if (now.isAfter(item.expiresAt)) {
-        await _removeTrashItem(prefs, id);
-        await _deleteAiArtifactsForEntry(id);
+    for (var offset = 0; offset < keys.length; offset += 64) {
+      final page = keys.sublist(offset, (offset + 64).clamp(0, keys.length));
+      final values = await prefs.readMany(page);
+      for (final key in page) {
+        final raw = values[key];
+        if (raw == null) continue;
+        final item = _parseTrashItem(raw);
+        if (item != null && !now.isAfter(item.expiresAt)) continue;
+        if (await prefs.compareAndWrite({key: raw}, {key: null}) &&
+            item != null) {
+          await _deleteAiArtifactsForEntry(key.substring(_trashPrefix.length));
+        }
       }
     }
   }
@@ -440,11 +472,9 @@ class DiaryRepository {
   Future<Map<String, String>> exportAuxiliaryRecords() async {
     final storage = await _storage();
     final records = <String, String>{};
-    for (final prefix in [_trashPrefix, _recoveryPrefix]) {
-      for (final key in await storage.keysWithPrefix(prefix)) {
-        final raw = await storage.read(key);
-        if (raw != null) records[key] = raw;
-      }
+    for (final prefix in nativeAuxiliaryPrefixes) {
+      final keys = await storage.keysWithPrefix(prefix);
+      records.addAll(await storage.readMany(keys.where(isNativeAuxiliaryKey)));
     }
     return records;
   }
@@ -454,6 +484,16 @@ class DiaryRepository {
     final storage = await _storage();
     final changes = <String, String?>{};
     for (final record in records.entries) {
+      if (record.key.startsWith(narrativeArchivePrefix)) {
+        if (!MemoryThreadArchive.acceptsBackupRecord(
+            record.key, record.value)) {
+          throw const FormatException('线索档案备份记录无效');
+        }
+        if (replaceExisting || await storage.read(record.key) == null) {
+          changes[record.key] = record.value;
+        }
+        continue;
+      }
       final prefix =
           record.key.startsWith(_trashPrefix) ? _trashPrefix : _recoveryPrefix;
       if (!record.key.startsWith(prefix)) {
@@ -473,7 +513,12 @@ class DiaryRepository {
     }
     if (replaceExisting) {
       for (final key in (await exportAuxiliaryRecords()).keys) {
-        if (!records.containsKey(key)) changes[key] = null;
+        // Backups created before structured memory contain no verdict keys.
+        // Restore matching archive records without erasing newer user decisions.
+        if (!key.startsWith(narrativeArchivePrefix) &&
+            !records.containsKey(key)) {
+          changes[key] = null;
+        }
       }
     }
     await storage.write(changes);
@@ -537,7 +582,10 @@ class DiaryRepository {
 
   Future<DiaryTrashItem?> _trashItem(DiaryStorage storage, String id) async {
     final value = await storage.read('$_trashPrefix$id');
-    if (value == null) return null;
+    return value == null ? null : _parseTrashItem(value);
+  }
+
+  DiaryTrashItem? _parseTrashItem(String value) {
     try {
       final parsed = jsonDecode(value) as Map<String, dynamic>;
       final hasMetadata = parsed['entry'] is Map<String, dynamic>;
@@ -573,6 +621,9 @@ class DiaryRepository {
     await const AiFeedbackRepository().deleteFeedback(id);
     await promptTraceRepository.deleteForEntry(id);
     await const EntrySummaryRepository().deleteForEntry(id);
+    await const MemoryRepository()
+        .threads(diaries: this)
+        .removeDiaryEvidence(id);
     await retrievalTraceRepository.deleteForEntry(id);
     try {
       await const DiaryMediaRepository().deleteForEntry(id);

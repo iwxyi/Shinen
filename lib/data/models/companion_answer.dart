@@ -1,3 +1,5 @@
+import 'narrative_proposal.dart';
+
 class CompanionAnswer {
   const CompanionAnswer({
     required this.answer,
@@ -6,6 +8,9 @@ class CompanionAnswer {
     required this.usedFallback,
     this.researchSteps = const [],
     this.interpretations = const [],
+    this.proposals = const [],
+    this.threadIds = const [],
+    this.threadContext,
   });
 
   final String answer;
@@ -14,6 +19,41 @@ class CompanionAnswer {
   final bool usedFallback;
   final List<CompanionResearchStep> researchSteps;
   final List<String> interpretations;
+  final List<NarrativeProposal> proposals;
+  final List<String> threadIds;
+  final CompanionThreadContext? threadContext;
+}
+
+/// A saved context with no range represents the full archive timeline.
+class CompanionThreadContext {
+  const CompanionThreadContext({this.range, this.questionAwaitingSelection});
+
+  final ({DateTime start, DateTime end})? range;
+  final String? questionAwaitingSelection;
+
+  Map<String, Object> toJson() => {
+        if (range case final window?) ...{
+          'start': window.start.toIso8601String(),
+          'end': window.end.toIso8601String(),
+        },
+        if (questionAwaitingSelection case final question?)
+          'questionAwaitingSelection': question,
+      };
+
+  static CompanionThreadContext? fromJson(Object? raw) {
+    if (raw is! Map<String, dynamic>) return null;
+    final start = DateTime.tryParse(_string(raw['start']));
+    final end = DateTime.tryParse(_string(raw['end']));
+    if ((raw.containsKey('start') || raw.containsKey('end')) &&
+        (start == null || end == null || start.isAfter(end))) {
+      return null;
+    }
+    return CompanionThreadContext(
+      range: start == null || end == null ? null : (start: start, end: end),
+      questionAwaitingSelection:
+          _nullableString(raw['questionAwaitingSelection']),
+    );
+  }
 }
 
 class CompanionAnswerSource {

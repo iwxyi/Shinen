@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "ids": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},
+    "question": {"type": "string", "pattern": "^[^?？]{7,}[?？]$"},
+    "cited_quote": {
+      "type": "object", "required": ["evidence_id", "quote"],
+      "properties": {
+        "evidence_id": {"$ref": "#/$defs/text"},
+        "quote": {"$ref": "#/$defs/text"}
+      }
+    },
+    "increment": {
+      "type": "object",
+      "required": ["type", "name", "increment_type", "quote", "context"],
+      "properties": {
+        "thread_id": {"type": "string"},
+        "type": {"enum": ["event", "relationship", "pattern", "state"]},
+        "name": {"type": "string", "minLength": 2, "maxLength": 45},
+        "increment_type": {"enum": ["new", "state_change", "counter_example", "silence_broken", "none"]},
+        "quote": {"type": "string", "minLength": 4, "maxLength": 500},
+        "context": {"$ref": "#/$defs/text"},
+        "unresolved_tension": {"type": ["string", "null"]},
+        "supersedes_evidence_id": {"type": ["string", "null"]}
+      }
+    },
+    "day": {
+      "type": "object",
+      "required": ["title", "narrative", "anchor", "hypothesis_key", "candidate_meaning_chain", "verdict_question"],
+      "properties": {
+        "title": {"type": "string", "minLength": 4, "maxLength": 45},
+        "narrative": {"type": "string", "minLength": 1, "maxLength": 200},
+        "anchor": {"$ref": "#/$defs/text"},
+        "hypothesis_key": {"$ref": "#/$defs/text"},
+        "candidate_meaning_chain": {"type": "string", "pattern": "可能|也许|是不是"},
+        "verdict_question": {"$ref": "#/$defs/question"}
+      }
+    },
+    "story": {
+      "type": "object",
+      "required": ["hypothesis_key", "thread_ids", "evidence_ids", "text", "tension", "direction", "evidence_level", "verdict_question"],
+      "properties": {
+        "hypothesis_key": {"$ref": "#/$defs/text"},
+        "thread_ids": {"$ref": "#/$defs/ids"},
+        "evidence_ids": {"$ref": "#/$defs/ids"},
+        "text": {"$ref": "#/$defs/text"},
+        "tension": {"$ref": "#/$defs/text"},
+        "direction": {"enum": ["continuing", "turning", "dormant", "echo", "ended", "resolved"]},
+        "evidence_level": {"enum": ["direct", "inferred"]},
+        "historical_quotes": {"type": "array", "maxItems": 3, "items": {"$ref": "#/$defs/cited_quote"}},
+        "verdict_question": {"$ref": "#/$defs/question"}
+      }
+    },
+    "period": {
+      "type": "object",
+      "required": ["stories", "closing_question", "previous_lines"],
+      "properties": {
+        "stories": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"$ref": "#/$defs/story"}},
+        "closing_question": {"$ref": "#/$defs/question"},
+        "previous_lines": {"type": "array", "maxItems": 5, "items": {"$ref": "#/$defs/text"}},
+        "month_context": {
+          "type": "object",
+          "required": ["text", "current_entry_id", "current_quote", "thread_ids", "earlier_quotes", "verdict_question"],
+          "properties": {
+            "text": {"$ref": "#/$defs/text"},
+            "current_entry_id": {"$ref": "#/$defs/text"},
+            "current_quote": {"$ref": "#/$defs/text"},
+            "thread_ids": {"$ref": "#/$defs/ids"},
+            "verdict_question": {"$ref": "#/$defs/question"},
+            "earlier_quotes": {
+              "type": "array", "minItems": 2, "maxItems": 3,
+              "items": {"$ref": "#/$defs/cited_quote"}
+            }
+          }
+        }
+      }
+    },
+    "month": {"$ref": "#/$defs/period"},
+    "year": {
+      "type": "object",
+      "required": ["stories", "closing_question", "main_melody", "previous_year_threads"],
+      "properties": {
+        "stories": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"$ref": "#/$defs/story"}},
+        "closing_question": {"$ref": "#/$defs/question"},
+        "main_melody": {"$ref": "#/$defs/text"},
+        "previous_year_threads": {
+          "type": "array", "maxItems": 5,
+          "items": {
+            "type": "object",
+            "required": ["thread_id", "prior_unresolved", "fate", "note", "evidence_ids"],
+            "properties": {
+              "thread_id": {"$ref": "#/$defs/text"},
+              "prior_unresolved": {"$ref": "#/$defs/text"},
+              "fate": {"enum": ["continued", "transformed", "bypassed", "resolved", "silent"]},
+              "note": {"$ref": "#/$defs/text"},
+              "evidence_ids": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}}
+            }
+          }
+        }
+      }
+    },
+    "portrait": {
+      "type": "object",
+      "required": ["hypothesis_key", "thread_ids", "evidence_ids", "possible_cost", "portrait"],
+      "properties": {
+        "hypothesis_key": {"$ref": "#/$defs/text"},
+        "thread_ids": {"$ref": "#/$defs/ids"},
+        "evidence_ids": {"$ref": "#/$defs/ids"},
+        "possible_cost": {"$ref": "#/$defs/text"},
+        "portrait": {
+          "type": "object",
+          "required": ["scene", "meaning", "tension", "counterpoint", "question", "quote", "quoteSourceId", "counterQuote", "counterSourceId", "emotion", "need", "possibleProtection", "counterCondition"],
+          "properties": {
+            "scene": {"$ref": "#/$defs/text"}, "meaning": {"$ref": "#/$defs/text"},
+            "tension": {"$ref": "#/$defs/text"}, "counterpoint": {"$ref": "#/$defs/text"},
+            "question": {"$ref": "#/$defs/question"},
+            "quote": {"$ref": "#/$defs/text"}, "quoteSourceId": {"$ref": "#/$defs/text"},
+            "counterQuote": {"$ref": "#/$defs/text"}, "counterSourceId": {"$ref": "#/$defs/text"},
+            "emotion": {"$ref": "#/$defs/text"}, "need": {"$ref": "#/$defs/text"},
+            "possibleProtection": {"$ref": "#/$defs/text"}, "counterCondition": {"$ref": "#/$defs/text"}
+          }
+        }
+      }
+    },
+    "reading": {
+      "type": "object",
+      "required": ["hypothesis_key", "claim", "thread_ids", "support_refs", "counter_refs", "verdict_question"],
+      "properties": {
+        "hypothesis_key": {"$ref": "#/$defs/text"}, "claim": {"$ref": "#/$defs/text"},
+        "thread_ids": {"$ref": "#/$defs/ids"}, "support_refs": {"$ref": "#/$defs/ids"},
+        "counter_refs": {"type": "array", "maxItems": 6, "items": {"$ref": "#/$defs/text"}},
+        "counter_search": {"enum": ["found", "not_found"]},
+        "verdict_question": {"$ref": "#/$defs/question"}
+      }
+    },
+    "hollow": {
+      "type": "object",
+      "required": ["readings"],
+      "properties": {
+        "readings": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"$ref": "#/$defs/reading"}},
+        "externalizing_question": {"type": ["string", "null"]}
+      }
+    },
+    "hollow_review": {
+      "type": "object",
+      "required": ["accepted"],
+      "properties": {
+        "accepted": {"type": "array", "maxItems": 3, "items": {"$ref": "#/$defs/text"}},
+        "counter_matches": {
+          "type": "array", "maxItems": 3,
+          "items": {
+            "type": "object", "required": ["id", "evidence_ids"],
+            "properties": {
+              "id": {"$ref": "#/$defs/text"},
+              "evidence_ids": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"$ref": "#/$defs/text"}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

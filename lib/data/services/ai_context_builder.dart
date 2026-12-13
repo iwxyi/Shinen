@@ -122,16 +122,6 @@ class AiContextBuilder {
     }
     final summary = await _summaryRepository.getSummary(entry.id);
     final segments = await _summaryRepository.listSegments(entry.id);
-    final relatedMemories = await _withUserProfileMemory(
-      await _memoryRepository.findRelatedWithReasons(
-        entry: entry,
-        limit: _todayMemoryLimit,
-        include: earlierMemory,
-      ),
-      includeProfile: (profile) =>
-          profile.allSourceEntryIds.isNotEmpty &&
-          profile.allSourceEntryIds.every(earlierSource),
-    );
     var historicalEvidence = const <AiSearchMatch>[];
     var historicalEvidenceAvailable = true;
     try {
@@ -145,6 +135,18 @@ class AiContextBuilder {
     } on Object {
       historicalEvidenceAvailable = false;
     }
+    final relatedMemories = await _withUserProfileMemory(
+      await _memoryRepository.findRelatedWithReasons(
+        entry: entry,
+        limit: _todayMemoryLimit,
+        include: earlierMemory,
+        matchingDiaryIds:
+            historicalEvidence.map((item) => item.entryId).where(earlierSource),
+      ),
+      includeProfile: (profile) =>
+          profile.allSourceEntryIds.isNotEmpty &&
+          profile.allSourceEntryIds.every(earlierSource),
+    );
     final calendarMatches = await _calendarMatches(entry);
     final userCorrections = await _userCorrections({
       ...recentEntries.map((item) => item.id),
@@ -275,11 +277,15 @@ class AiContextBuilder {
       temperature: null,
       updatedAt: now,
     );
-    final relatedMemories = await _withUserProfileMemory(
-      await _memoryRepository.findRelatedWithReasons(entry: entry, limit: 12),
-    );
     final searchResponse = await _searchService.searchWithDiagnostics(query);
     final searchMatches = searchResponse.matches;
+    final relatedMemories = await _withUserProfileMemory(
+      await _memoryRepository.findRelatedWithReasons(
+        entry: entry,
+        limit: 12,
+        matchingDiaryIds: searchMatches.map((item) => item.entryId),
+      ),
+    );
     final searchMemoryIds = searchMatches
         .where((match) => match.sourceType == 'memory')
         .map((match) => match.sourceId)

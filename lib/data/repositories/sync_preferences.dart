@@ -25,6 +25,7 @@ bool isCloudDataKey(String key) => [
       'ai.feedback.',
       'diary.trash.',
       'diary.recovery.',
+      narrativeArchivePrefix,
     ].any(key.startsWith);
 
 String cloudKey(String key) => base64Url.encode(utf8.encode(key));
@@ -38,6 +39,7 @@ class SharedPreferences implements raw.SharedPreferences {
   static raw.SharedPreferences? _owner;
   static Future<void>? _hydrating;
   static final _databaseValues = <String, Object>{};
+  static const _embeddingIndexReady = 'ai.embeddingEntryIndex.v1.ready';
   @visibleForTesting
   static bool useDatabaseForTesting = false;
   static bool _databaseKey(String key) =>
@@ -124,13 +126,156 @@ class SharedPreferences implements raw.SharedPreferences {
 
   static Future<void> _tail = Future.value();
   static Future<void> flush() => _tail;
+
+  // Queue records are device-local. Keep the index and the affected records in
+  // one transaction on IndexedDB, and retain row-before-index writes on native.
+  Future<void> writeLocalAnalysisJobs(
+      Map<String, String?> jobs, List<String> index) async {
+    const prefix = 'ai.analysis.jobs.';
+    const indexKey = '${prefix}index';
+    if (_databaseKey(indexKey)) {
+      final store = await const DiaryRepository().synchronizationStorage();
+      await store.write({
+        for (final job in jobs.entries)
+          'preferences.v1.${cloudKey('$prefix${job.key}')}':
+              jsonEncode(job.value),
+        'preferences.v1.${cloudKey(indexKey)}': jsonEncode(index),
+      });
+      for (final job in jobs.entries) {
+        final key = '$prefix${job.key}';
+        if (job.value case final value?) {
+          _databaseValues[key] = value;
+        } else {
+          _databaseValues.remove(key);
+        }
+      }
+      _databaseValues[indexKey] = List<String>.of(index);
+      return;
+    }
+    for (final job in jobs.entries) {
+      if (!await _writeValue('$prefix${job.key}', job.value)) {
+        throw StateError('无法保存队列任务');
+      }
+    }
+    if (!await _writeValue(indexKey, index)) {
+      throw StateError('无法保存队列索引');
+    }
+  }
+
+  // Uses the same serialization as cloud replay, so read/modify/write
+  // operations cannot lose updates to a shared index.
+  Future<T> editEmbeddingPreferences<T>(
+      Future<T> Function(EmbeddingPreferenceEdit) edit) {
+    return _enqueue(() async {
+      if (!identical(delegate, _owner)) {
+        throw StateError('本地存储已更换');
+      }
+      final transaction = EmbeddingPreferenceEdit._(this);
+      final result = await edit(transaction);
+      await _commitEmbeddingEdit(transaction);
+      return result;
+    });
+  }
+
+  Future<void> _commitEmbeddingEdit(EmbeddingPreferenceEdit edit) async {
+    bool changed(String key, Object? after) {
+      final before = get(key);
+      return before is List && after is List
+          ? !listEquals(before, after)
+          : before != after;
+    }
+
+    final values = <String, String>{
+      for (final change in edit._changes.entries)
+        if (changed(change.key, change.value))
+          change.key: jsonEncode(change.value),
+    };
+    final ready = edit.entryIndexReady;
+    final wasReady = get(_embeddingIndexReady) == true;
+    if (values.isEmpty && ready == wasReady) {
+      return;
+    }
+    final store = await const DiaryRepository().synchronizationStorage();
+    final targets = values.isEmpty
+        ? const <String>[]
+        : await store.keysWithPrefix('sync.aux.target.');
+    final journal = <String, String?>{};
+    for (final change in values.entries) {
+      _addJournalChange(journal, targets, change.key, change.value);
+    }
+    if (_databaseKey(_embeddingIndexReady)) {
+      await store.write({
+        ...journal,
+        'preferences.v1.${cloudKey(_embeddingIndexReady)}': jsonEncode(ready),
+        for (final change in values.entries)
+          'preferences.v1.${cloudKey(change.key)}': change.value,
+      });
+      _databaseValues[_embeddingIndexReady] = ready;
+      for (final key in values.keys) {
+        final value = edit._changes[key];
+        if (value == null) {
+          _databaseValues.remove(key);
+        } else {
+          _databaseValues[key] = value;
+        }
+      }
+    } else {
+      // Native preferences and the sync journal use separate stores.
+      // Leave the index untrusted if either write is interrupted.
+      final changesOwnership = values.keys.any(_affectsEmbeddingOwnership);
+      if (changesOwnership) await _invalidateEmbeddingIndex();
+      for (final key in values.keys) {
+        if (!await _writeValue(key, edit._changes[key])) {
+          throw StateError('向量保存失败');
+        }
+      }
+      await store.write(journal);
+      if (ready &&
+          (changesOwnership || !wasReady) &&
+          !await _writeValue(_embeddingIndexReady, true)) {
+        throw StateError('向量索引状态保存失败');
+      }
+    }
+    if (values.isNotEmpty) DiaryChangeBus.requestSync();
+  }
+
+  Future<void> _invalidateEmbeddingIndex() async {
+    if (get(_embeddingIndexReady) == true &&
+        !await _writeValue(_embeddingIndexReady, false)) {
+      throw StateError('向量索引状态保存失败');
+    }
+  }
+
+  static bool _affectsEmbeddingOwnership(String key) =>
+      key.startsWith('ai.embeddings.') &&
+      !key.startsWith('ai.embeddings.typeIndex.');
+
+  static void _addJournalChange(Map<String, String?> changes,
+      List<String> targets, String key, String value) {
+    final id = cloudKey(key);
+    final marker = const Uuid().v4();
+    changes['sync.aux.value.$id'] = value;
+    changes['sync.aux.pending.$id'] = marker;
+    for (final target in targets) {
+      final scope = target.substring('sync.aux.target.'.length);
+      changes['webdav.aux.$scope.pending.$id'] = marker;
+    }
+  }
+
+  static Future<T> _enqueue<T>(Future<T> Function() action) {
+    final future = _tail.then((_) => action());
+    _tail = future.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return future;
+  }
+
   static Future<void> initializeJournal({DiaryStorage? storage}) async {
     final prefs = await getInstance();
     final store =
         storage ?? await const DiaryRepository().synchronizationStorage();
     final keys = prefs.getKeys().where(isCloudDataKey).toSet();
-    for (final prefix in ['diary.trash.', 'diary.recovery.']) {
-      keys.addAll(await store.keysWithPrefix(prefix));
+    for (final prefix in nativeAuxiliaryPrefixes) {
+      keys.addAll(
+          (await store.keysWithPrefix(prefix)).where(isNativeAuxiliaryKey));
     }
     for (final id in await store.keysWithPrefix('sync.aux.value.')) {
       keys.add(cloudName(id.substring('sync.aux.value.'.length)));
@@ -139,9 +284,7 @@ class SharedPreferences implements raw.SharedPreferences {
     for (final key in keys) {
       final id = cloudKey(key);
       final value = jsonEncode(
-          key.startsWith('diary.trash.') || key.startsWith('diary.recovery.')
-              ? await store.read(key)
-              : prefs.get(key));
+          isNativeAuxiliaryKey(key) ? await store.read(key) : prefs.get(key));
       if (await store.read('sync.aux.value.$id') != value) {
         await store.write({
           'sync.aux.value.$id': value,
@@ -157,36 +300,27 @@ class SharedPreferences implements raw.SharedPreferences {
 
   Future<bool> _mutate(String key, Future<bool> Function() action) {
     if (!isCloudDataKey(key)) return action();
-    final future = _tail.then((_) async {
+    return _enqueue(() async {
       if (!identical(delegate, _owner)) return false;
       final before = jsonEncode(get(key));
+      if (_affectsEmbeddingOwnership(key)) await _invalidateEmbeddingIndex();
       final ok = await action();
       final value = jsonEncode(get(key));
       if (ok && before != value) {
-        final id = cloudKey(key);
         final store = await const DiaryRepository().synchronizationStorage();
-        final marker = const Uuid().v4();
-        await store.write({
-          'sync.aux.value.$id': value,
-          'sync.aux.pending.$id': marker,
-          for (final target in await store.keysWithPrefix('sync.aux.target.'))
-            'webdav.aux.${target.substring('sync.aux.target.'.length)}.pending.$id':
-                marker,
-        });
+        final changes = <String, String?>{};
+        _addJournalChange(changes,
+            await store.keysWithPrefix('sync.aux.target.'), key, value);
+        await store.write(changes);
         DiaryChangeBus.requestSync();
       }
       return ok;
     });
-    _tail = future.then<void>((_) {}, onError: (Object _, StackTrace __) {});
-    return future;
   }
 
   static Future<void> applyCloudValue(String key, String? encoded,
       {String? expected}) {
-    final future =
-        _tail.then((_) => _applyCloudValue(key, encoded, expected: expected));
-    _tail = future.then<void>((_) {}, onError: (Object _, StackTrace __) {});
-    return future;
+    return _enqueue(() => _applyCloudValue(key, encoded, expected: expected));
   }
 
   static Future<void> _applyCloudValue(String key, String? encoded,
@@ -203,6 +337,9 @@ class SharedPreferences implements raw.SharedPreferences {
         value is! num &&
         value is! List) {
       throw const FormatException('云端数据类型无效');
+    }
+    if (_affectsEmbeddingOwnership(key) && current != (encoded ?? 'null')) {
+      await prefs._invalidateEmbeddingIndex();
     }
     final ok = await prefs._writeValue(key, value);
     if (!ok) throw StateError('云端数据保存失败');
@@ -260,4 +397,26 @@ class SharedPreferences implements raw.SharedPreferences {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class EmbeddingPreferenceEdit {
+  EmbeddingPreferenceEdit._(this._prefs)
+      : entryIndexReady =
+            _prefs.get(SharedPreferences._embeddingIndexReady) == true;
+
+  final SharedPreferences _prefs;
+  final _changes = <String, Object?>{};
+  bool entryIndexReady;
+
+  Object? get(String key) =>
+      _changes.containsKey(key) ? _changes[key] : _prefs.get(key);
+
+  Set<String> get keys => _prefs.getKeys();
+
+  void set(String key, Object? value) {
+    if (!key.startsWith('ai.embeddings.')) {
+      throw ArgumentError.value(key, 'key');
+    }
+    _changes[key] = value;
+  }
 }

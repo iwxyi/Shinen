@@ -1,11 +1,11 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
-import '../services/diary_background.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/ai_embedding.dart';
+import '../services/diary_background.dart';
 
 class AiEmbeddingRepository {
   const AiEmbeddingRepository();
@@ -16,35 +16,54 @@ class AiEmbeddingRepository {
 
   Future<void> saveEmbedding(AiEmbedding embedding) async {
     final prefs = await SharedPreferences.getInstance();
-    final existingRaw = _safeGetString(prefs, '$_prefix${embedding.id}');
-    final existing =
-        existingRaw == null ? null : _embeddingFromRaw(existingRaw);
-    if (existing != null && existing.entryId != embedding.entryId) {
-      final oldEntryKey = '$_entryIndexPrefix${existing.entryId}';
-      final oldEntryIds = _safeGetStringList(prefs, oldEntryKey) ?? [];
-      oldEntryIds.remove(embedding.id);
-      await prefs.setStringList(oldEntryKey, oldEntryIds);
-    }
-    await prefs.setString(
-        '$_prefix${embedding.id}', jsonEncode(embedding.toJson()));
-    await _addToIndex(
-        prefs, '$_entryIndexPrefix${embedding.entryId}', embedding.id);
-    await _addToIndex(
-        prefs, '$_typeIndexPrefix${embedding.sourceType.name}', embedding.id);
+    await prefs.editEmbeddingPreferences((edit) async {
+      await _ensureEntryIndex(edit);
+      final existing = _embeddingFromRaw(edit.get('$_prefix${embedding.id}'));
+      if (existing != null && existing.entryId != embedding.entryId) {
+        _removeFromIndex(
+            edit, '$_entryIndexPrefix${existing.entryId}', {embedding.id});
+      }
+      if (existing != null && existing.sourceType != embedding.sourceType) {
+        _removeFromIndex(edit, '$_typeIndexPrefix${existing.sourceType.name}',
+            {embedding.id});
+      }
+      edit.set('$_prefix${embedding.id}', jsonEncode(embedding.toJson()));
+      _addToIndex(edit, '$_entryIndexPrefix${embedding.entryId}', embedding.id);
+      _addToIndex(
+          edit, '$_typeIndexPrefix${embedding.sourceType.name}', embedding.id);
+    });
   }
 
   Future<List<AiEmbedding>> listForEntry(String entryId) async {
     final prefs = await SharedPreferences.getInstance();
-    final key = '$_entryIndexPrefix$entryId';
-    final ids = _safeGetStringList(prefs, key) ?? [];
-    return _loadMany(prefs, ids, indexKey: key);
+    return prefs.editEmbeddingPreferences((edit) async {
+      final key = '$_entryIndexPrefix$entryId';
+      final previousIds =
+          edit.entryIndexReady ? const <String>[] : _stringList(edit.get(key));
+      await _ensureEntryIndex(edit);
+      for (final id in previousIds) {
+        final raw = edit.get('$_prefix$id');
+        if (raw is String && _embeddingFromRaw(raw) == null) {
+          edit.set('$_prefix$id', null);
+        }
+      }
+      final embeddings = [
+        for (final id in _stringList(edit.get(key)))
+          if (_embeddingFromRaw(edit.get('$_prefix$id')) case final embedding?)
+            if (embedding.entryId == entryId) embedding,
+      ]..sort((a, b) => a.sourceId.compareTo(b.sourceId));
+      return embeddings;
+    });
   }
 
   Future<List<AiEmbedding>> listByType(AiEmbeddingSourceType type) async {
     final prefs = await SharedPreferences.getInstance();
     final key = '$_typeIndexPrefix${type.name}';
     final ids = _safeGetStringList(prefs, key) ?? [];
-    return _loadMany(prefs, ids, indexKey: key);
+    final embeddings = await _loadMany(prefs, ids);
+    await _updateTypeIndex(
+        prefs, key, ids, embeddings.map((embedding) => embedding.id).toList());
+    return embeddings;
   }
 
   Stream<List<AiEmbedding>> scanByType(
@@ -53,7 +72,8 @@ class AiEmbeddingRepository {
   }) async* {
     final prefs = await SharedPreferences.getInstance();
     final key = '$_typeIndexPrefix${type.name}';
-    final ids = (_safeGetStringList(prefs, key) ?? []).toSet().toList()..sort();
+    final previousIds = _safeGetStringList(prefs, key) ?? [];
+    final ids = previousIds.toSet().toList()..sort();
     final validIds = <String>[];
     final effectivePageSize = pageSize <= 0 ? 128 : pageSize;
     for (var offset = 0; offset < ids.length; offset += effectivePageSize) {
@@ -66,7 +86,7 @@ class AiEmbeddingRepository {
       );
       if (embeddings.isNotEmpty) yield embeddings;
     }
-    await prefs.setStringList(key, validIds);
+    await _updateTypeIndex(prefs, key, previousIds, validIds);
   }
 
   Stream<List<AiEmbedding>> scanByTypes(
@@ -85,7 +105,7 @@ class AiEmbeddingRepository {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final entryIds = <String>{};
-    for (final key in _embeddingObjectKeys(prefs)) {
+    for (final key in _embeddingObjectKeys(prefs.getKeys())) {
       final raw = _safeGetString(prefs, key);
       if (raw == null) continue;
       final embedding = _embeddingFromRaw(raw);
@@ -107,17 +127,9 @@ class AiEmbeddingRepository {
     final key = '$_prefix${sourceType.name}:$sourceId';
     final raw = _safeGetString(prefs, key);
     if (raw == null) return null;
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) {
-        await prefs.remove(key);
-        return null;
-      }
-      return AiEmbedding.fromJson(decoded);
-    } on Object {
-      await prefs.remove(key);
-      return null;
-    }
+    final embedding = _embeddingFromRaw(raw);
+    if (embedding == null) await _removeInvalidRecord(prefs, key, raw);
+    return embedding;
   }
 
   Future<void> deleteBySource({
@@ -126,69 +138,57 @@ class AiEmbeddingRepository {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     final id = '${sourceType.name}:$sourceId';
-    final raw = _safeGetString(prefs, '$_prefix$id');
-    if (raw != null) {
-      final embedding = _embeddingFromRaw(raw);
+    await prefs.editEmbeddingPreferences((edit) async {
+      await _ensureEntryIndex(edit);
+      final embedding = _embeddingFromRaw(edit.get('$_prefix$id'));
       if (embedding != null) {
-        final entryKey = '$_entryIndexPrefix${embedding.entryId}';
-        final entryIds = _safeGetStringList(prefs, entryKey) ?? [];
-        entryIds.remove(id);
-        await prefs.setStringList(entryKey, entryIds);
+        _removeFromIndex(edit, '$_entryIndexPrefix${embedding.entryId}', {id});
       }
-    }
-    final typeKey = '$_typeIndexPrefix${sourceType.name}';
-    final typeIds = _safeGetStringList(prefs, typeKey) ?? [];
-    typeIds.remove(id);
-    await prefs.setStringList(typeKey, typeIds);
-    await prefs.remove('$_prefix$id');
+      _removeFromIndex(edit, '$_typeIndexPrefix${sourceType.name}', {id});
+      edit.set('$_prefix$id', null);
+    });
   }
 
   Future<void> deleteForEntry(String entryId) async {
     final prefs = await SharedPreferences.getInstance();
-    final indexedIds =
-        _safeGetStringList(prefs, '$_entryIndexPrefix$entryId') ?? [];
-    final scannedIds = <String>[];
-    final keys = _embeddingObjectKeys(prefs);
-    // Rebuilding one diary used to decode every historical vector on the UI
-    // thread. Keep orphan recovery, but parse bounded batches in a Web Worker
-    // and transfer only matching IDs back to the page.
-    for (var offset = 0; offset < keys.length; offset += 64) {
-      final end = (offset + 64).clamp(0, keys.length);
-      final records = keys
-          .sublist(offset, end)
-          .map((key) => _safeGetString(prefs, key))
-          .whereType<String>()
-          .toList();
-      if (kIsWeb) {
-        scannedIds.addAll(await findEmbeddingIdsInBackground(records, entryId));
-      } else {
-        for (final raw in records) {
-          final embedding = _embeddingFromRaw(raw);
-          if (embedding?.entryId == entryId) scannedIds.add(embedding!.id);
+    await prefs.editEmbeddingPreferences((edit) async {
+      await _ensureEntryIndex(edit);
+      final entryKey = '$_entryIndexPrefix$entryId';
+      final byType = <AiEmbeddingSourceType, Set<String>>{};
+      for (final id in _stringList(edit.get(entryKey))) {
+        final key = '$_prefix$id';
+        final embedding = _embeddingFromRaw(edit.get(key));
+        if (embedding?.entryId == entryId) {
+          byType.putIfAbsent(embedding!.sourceType, () => {}).add(id);
+          edit.set(key, null);
         }
       }
-    }
-    final ids = <String>{...indexedIds, ...scannedIds}.toList();
-    for (final id in ids) {
-      final raw = _safeGetString(prefs, '$_prefix$id');
-      if (raw != null) {
-        final embedding = _embeddingFromRaw(raw);
-        if (embedding != null) {
-          final typeKey = '$_typeIndexPrefix${embedding.sourceType.name}';
-          final typeIds = _safeGetStringList(prefs, typeKey) ?? [];
-          typeIds.remove(id);
-          await prefs.setStringList(typeKey, typeIds);
-        }
+      for (final item in byType.entries) {
+        _removeFromIndex(edit, '$_typeIndexPrefix${item.key.name}', item.value);
       }
-      await prefs.remove('$_prefix$id');
-    }
-    await prefs.remove('$_entryIndexPrefix$entryId');
+      edit.set(entryKey, null);
+    });
   }
 
   Future<AiEmbeddingIndexRepairResult> repairIndexes() async {
     final prefs = await SharedPreferences.getInstance();
-    final previousEntryIndexes = _readIndexes(prefs, _entryIndexPrefix);
-    final previousTypeIndexes = _readIndexes(prefs, _typeIndexPrefix);
+    return prefs.editEmbeddingPreferences(
+        (edit) => _repairIndexes(edit, repairTypes: true));
+  }
+
+  Future<void> _ensureEntryIndex(EmbeddingPreferenceEdit edit) async {
+    if (edit.entryIndexReady) return;
+    await _repairIndexes(edit, repairTypes: false);
+  }
+
+  Future<AiEmbeddingIndexRepairResult> _repairIndexes(
+      EmbeddingPreferenceEdit edit,
+      {required bool repairTypes}) async {
+    final keys = edit.keys;
+    final previousEntryIndexes = _readIndexes(edit, keys, _entryIndexPrefix);
+    final previousTypeIndexes = repairTypes
+        ? _readIndexes(edit, keys, _typeIndexPrefix)
+        : const <String, Set<String>>{};
     final entryIndexes = <String, List<String>>{};
     final typeIndexes = <String, List<String>>{};
     var objectCount = 0;
@@ -196,28 +196,35 @@ class AiEmbeddingRepository {
     var missingEntryReferences = 0;
     var missingTypeReferences = 0;
 
-    for (final key in _embeddingObjectKeys(prefs)) {
-      objectCount++;
-      final raw = _safeGetString(prefs, key);
-      final embedding = raw == null ? null : _embeddingFromRaw(raw);
-      if (embedding == null ||
-          embedding.id.isEmpty ||
-          embedding.entryId.isEmpty) {
-        invalidObjectCount++;
-        await prefs.remove(key);
-        continue;
-      }
-      entryIndexes.putIfAbsent(embedding.entryId, () => []).add(embedding.id);
-      typeIndexes
-          .putIfAbsent(embedding.sourceType.name, () => [])
-          .add(embedding.id);
-      if (!(previousEntryIndexes[embedding.entryId] ?? const <String>[])
-          .contains(embedding.id)) {
-        missingEntryReferences++;
-      }
-      if (!(previousTypeIndexes[embedding.sourceType.name] ?? const <String>[])
-          .contains(embedding.id)) {
-        missingTypeReferences++;
+    final recordKeys = _embeddingObjectKeys(keys);
+    for (var offset = 0; offset < recordKeys.length; offset += 64) {
+      final page =
+          recordKeys.sublist(offset, (offset + 64).clamp(0, recordKeys.length));
+      final owners = await readEmbeddingOwners([
+        for (final value in page.map(edit.get)) value is String ? value : '',
+      ]);
+      for (final (index, key) in page.indexed) {
+        objectCount++;
+        final owner = owners[index];
+        if (owner == null || '$_prefix${owner[0]}' != key || owner[1].isEmpty) {
+          invalidObjectCount++;
+          if (repairTypes) edit.set(key, null);
+          continue;
+        }
+        final id = owner[0], entryId = owner[1], sourceType = owner[2];
+        entryIndexes.putIfAbsent(entryId, () => []).add(id);
+        if (previousEntryIndexes[entryId]?.contains(id) != true) {
+          missingEntryReferences++;
+        }
+        if (repairTypes) {
+          final type = AiEmbeddingSourceType.values.firstWhere(
+              (item) => item.name == sourceType,
+              orElse: () => AiEmbeddingSourceType.entry);
+          typeIndexes.putIfAbsent(type.name, () => []).add(id);
+          if (previousTypeIndexes[type.name]?.contains(id) != true) {
+            missingTypeReferences++;
+          }
+        }
       }
     }
 
@@ -226,8 +233,12 @@ class AiEmbeddingRepository {
           entryIndexes,
         ) +
         _staleIndexReferenceCount(previousTypeIndexes, typeIndexes);
-    await _replaceIndexes(prefs, _entryIndexPrefix, entryIndexes);
-    await _replaceIndexes(prefs, _typeIndexPrefix, typeIndexes);
+    _replaceIndexes(
+        edit, _entryIndexPrefix, previousEntryIndexes, entryIndexes);
+    if (repairTypes) {
+      _replaceIndexes(edit, _typeIndexPrefix, previousTypeIndexes, typeIndexes);
+    }
+    edit.entryIndexReady = true;
     return AiEmbeddingIndexRepairResult(
       objectCount: objectCount,
       validObjectCount: objectCount - invalidObjectCount,
@@ -243,7 +254,6 @@ class AiEmbeddingRepository {
   Future<List<AiEmbedding>> _loadMany(
     SharedPreferences prefs,
     List<String> ids, {
-    String? indexKey,
     List<String>? validIds,
   }) async {
     final embeddings = <AiEmbedding>[];
@@ -257,22 +267,32 @@ class AiEmbeddingRepository {
       if (raw == null) continue;
       final embedding = _embeddingFromRaw(raw);
       if (embedding == null) {
-        await prefs.remove(key);
+        await _removeInvalidRecord(prefs, key, raw);
         continue;
       }
       embeddings.add(embedding);
       validIds?.add(embedding.id);
     }
     embeddings.sort((a, b) => a.sourceId.compareTo(b.sourceId));
-    if (indexKey != null) {
-      await prefs.setStringList(indexKey, embeddings.map((e) => e.id).toList());
-    }
     return embeddings;
   }
 
-  List<String> _embeddingObjectKeys(SharedPreferences prefs) {
-    return prefs
-        .getKeys()
+  Future<void> _removeInvalidRecord(
+          SharedPreferences prefs, String key, String raw) =>
+      prefs.editEmbeddingPreferences((edit) async {
+        if (edit.get(key) == raw) edit.set(key, null);
+      });
+
+  Future<void> _updateTypeIndex(SharedPreferences prefs, String key,
+      List<String> previous, List<String> next) async {
+    if (listEquals(previous, next)) return;
+    await prefs.editEmbeddingPreferences((edit) async {
+      if (listEquals(_stringList(edit.get(key)), previous)) edit.set(key, next);
+    });
+  }
+
+  List<String> _embeddingObjectKeys(Set<String> keys) {
+    return keys
         .where((key) =>
             key.startsWith(_prefix) &&
             !key.startsWith(_entryIndexPrefix) &&
@@ -281,35 +301,36 @@ class AiEmbeddingRepository {
       ..sort();
   }
 
-  Map<String, List<String>> _readIndexes(
-    SharedPreferences prefs,
+  Map<String, Set<String>> _readIndexes(
+    EmbeddingPreferenceEdit edit,
+    Set<String> keys,
     String prefix,
   ) {
-    final indexes = <String, List<String>>{};
-    for (final key in prefs.getKeys().where((key) => key.startsWith(prefix))) {
+    final indexes = <String, Set<String>>{};
+    for (final key in keys.where((key) => key.startsWith(prefix))) {
       indexes[key.substring(prefix.length)] =
-          _safeGetStringList(prefs, key) ?? const <String>[];
+          _stringList(edit.get(key)).toSet();
     }
     return indexes;
   }
 
-  Future<void> _replaceIndexes(
-    SharedPreferences prefs,
+  void _replaceIndexes(
+    EmbeddingPreferenceEdit edit,
     String prefix,
+    Map<String, Set<String>> previous,
     Map<String, List<String>> indexes,
-  ) async {
-    for (final key in prefs.getKeys().where((key) => key.startsWith(prefix))) {
-      await prefs.remove(key);
+  ) {
+    for (final id in previous.keys.where((id) => !indexes.containsKey(id))) {
+      edit.set('$prefix$id', null);
     }
     for (final entry in indexes.entries) {
       final ids = entry.value.toSet().toList()..sort();
-      if (ids.isEmpty) continue;
-      await prefs.setStringList('$prefix${entry.key}', ids);
+      edit.set('$prefix${entry.key}', ids);
     }
   }
 
   int _staleIndexReferenceCount(
-    Map<String, List<String>> previous,
+    Map<String, Set<String>> previous,
     Map<String, List<String>> repaired,
   ) {
     var count = 0;
@@ -320,19 +341,27 @@ class AiEmbeddingRepository {
     return count;
   }
 
-  Future<void> _addToIndex(
-    SharedPreferences prefs,
+  void _addToIndex(
+    EmbeddingPreferenceEdit edit,
     String key,
     String id,
-  ) async {
-    final ids = _safeGetStringList(prefs, key) ?? [];
+  ) {
+    final ids = _stringList(edit.get(key));
     if (!ids.contains(id)) {
       ids.add(id);
-      await prefs.setStringList(key, ids);
+      edit.set(key, ids);
     }
   }
 
-  AiEmbedding? _embeddingFromRaw(String raw) {
+  void _removeFromIndex(
+      EmbeddingPreferenceEdit edit, String key, Set<String> ids) {
+    final before = _stringList(edit.get(key));
+    final after = before.where((id) => !ids.contains(id)).toList();
+    if (after.length != before.length) edit.set(key, after);
+  }
+
+  AiEmbedding? _embeddingFromRaw(Object? raw) {
+    if (raw is! String) return null;
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return null;
@@ -341,6 +370,9 @@ class AiEmbeddingRepository {
       return null;
     }
   }
+
+  List<String> _stringList(Object? value) =>
+      value is List ? value.whereType<String>().toList() : <String>[];
 
   String? _safeGetString(SharedPreferences prefs, String key) {
     try {

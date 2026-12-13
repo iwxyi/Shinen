@@ -7,6 +7,8 @@ import '../models/diary_entry.dart';
 import '../models/diary_insight.dart';
 import '../models/entry_summary.dart';
 import '../models/memory_entry.dart';
+import '../models/narrative_proposal.dart';
+import '../models/narrative_thread.dart';
 import '../models/period_summary.dart';
 import '../repositories/diary_repository.dart';
 import '../repositories/ai_feedback_repository.dart';
@@ -18,6 +20,9 @@ import '../repositories/period_summary_repository.dart';
 import 'ai_client_service.dart';
 import 'ai_queue_storage.dart';
 import 'profile_projection_service.dart';
+import 'narrative_grounding.dart';
+import 'narrative_evidence_service.dart';
+import 'narrative_schema.dart';
 
 class AiUserProfileService {
   const AiUserProfileService({
@@ -44,6 +49,7 @@ class AiUserProfileService {
 
   static const profileMemoryId = 'ai-user-profile';
   static const _recentEvidenceDays = 12;
+  static const _portraitLimit = 5;
 
   final AiClientService _client;
   final DiaryRepository _diaryRepository;
@@ -59,13 +65,25 @@ class AiUserProfileService {
     final profile = state.profile;
     if (profile == null) return null;
     if (profile.profileObservations.isEmpty) {
-      return state.staleSourceIds.isEmpty ? profile : null;
+      return state.staleSourceIds.isEmpty && !state.affirmationNeedsReview
+          ? profile
+          : null;
     }
+    final changedVerdicts = await _memoryRepository
+        .threads(diaries: _diaryRepository)
+        .proposalsRequiringVerdictReview(
+            profile.profileObservations.map((item) => item.proposal).nonNulls);
     final observations = profile.profileObservations
-        .where((item) => !item.sourceIds.any(state.staleSourceIds.contains))
+        .where((item) =>
+            !state.needsReview(item) &&
+            !changedVerdicts.contains(item.proposal?.id))
         .toList();
     if (observations.isEmpty) return null;
     final sources = observations.expand((item) => item.sourceIds).toSet();
+    if (profile.profileAffirmation case final affirmation?
+        when !state.affirmationNeedsReview) {
+      sources.add(affirmation.entryId);
+    }
     return profile.copyWith(
       summary: observations.map((item) {
         if (!state.needsRecentEvidence(item)) return item.text;
@@ -74,6 +92,7 @@ class AiUserProfileService {
       sourceEntryId: sources.first,
       evidenceEntryIds: sources.toList(),
       profileObservations: observations,
+      clearProfileAffirmation: state.affirmationNeedsReview,
       sourceVersions: {
         for (final id in sources)
           if (profile.sourceVersions[id] case final version?) id: version,
@@ -313,11 +332,32 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
     final memories = await _memoryRepository.listMemories();
     for (final memory in memories) {
       if (memory.id != profileMemoryId || memory.archived) continue;
-      final sourceIds = memory.allSourceEntryIds.toSet();
+      final affirmation = memory.profileAffirmation;
+      final sourceIds = {
+        ...memory.allSourceEntryIds,
+        for (final observation in memory.profileObservations)
+          ...observation.sourceIds,
+        if (affirmation != null) affirmation.entryId,
+      };
       final activeSourceCount = sourceIds.intersection(entryIds).length;
-      final stale =
-          (await _memoryRepository.staleSources([memory]))[memory.id]!;
-      final changedIds = <String>{...stale, ...sourceIds.difference(entryIds)};
+      final stale = {
+        ...(await _memoryRepository.staleSources([memory]))[memory.id]!,
+        ...sourceIds.difference(entryIds),
+      };
+      final proposals = memory.profileObservations
+          .map((item) => item.proposal)
+          .nonNulls
+          .toList();
+      final cited = await _diaryRepository.getEntriesByIds({
+        for (final proposal in proposals)
+          for (final source in proposal.sources) source.entryId,
+        if (affirmation != null) affirmation.entryId,
+      });
+      final byId = {for (final entry in cited) entry.id: entry};
+      final replacedProposals = await _memoryRepository
+          .threads(diaries: _diaryRepository)
+          .proposalsWithReplacedEvidence(proposals, asOf: DateTime.now());
+      final changedIds = <String>{...stale};
       if (includeCorpusChanges) {
         final baseline = memory.profileDiaryVersions;
         if (baseline != null) {
@@ -347,6 +387,16 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
         sourceEntryCount: activeSourceCount,
         changedEntryCount: changedIds.length,
         staleSourceIds: stale,
+        replacedProposalIds: replacedProposals,
+        staleProposalIds: {
+          for (final proposal in proposals)
+            if (proposal.sources
+                .any((source) => !source.matches(byId[source.entryId])))
+              proposal.id,
+        },
+        affirmationNeedsReview: affirmation != null &&
+            (stale.contains(affirmation.entryId) ||
+                !affirmation.matches(byId[affirmation.entryId])),
         recentEvidenceSince: recordedDays.length > _recentEvidenceDays
             ? recordedDays[recordedDays.length - _recentEvidenceDays]
             : null,
@@ -384,6 +434,9 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
     final entries = await _diaryRepository.listEntries();
     entries.sort((a, b) => b.date.compareTo(a.date));
     final entriesById = {for (final entry in entries) entry.id: entry};
+    final archivedThreads = await const MemoryRepository()
+        .threads(diaries: _diaryRepository)
+        .archive(asOf: startedAt);
     final summaries = <EntrySummary>[];
     for (final entry in _sampleAcross(entries, 100)) {
       final summary = await _summaryRepository.getSummary(entry.id);
@@ -416,7 +469,51 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
         ? await _planEvidence(
             entries, summaries, insights, periods, relationships)
         : (excerpts: <String, String>{}, notes: <String>[]);
+    final names = archivedThreads
+            .any((item) => item.type == NarrativeThreadType.relationship)
+        ? await NarrativeRelationshipNames.read()
+        : const NarrativeRelationshipNames();
+    final grounding = _portraitGrounding(
+        archivedThreads.where(names.isVisible), planned.excerpts);
+    final stageExamples = [
+      for (final thread in grounding.threads.values)
+        if (grounding.stagePair(thread.id,
+                accepts: (first, second) =>
+                    first.quote != second.quote &&
+                    first.date.difference(second.date).inDays.abs() >= 14)
+            case final pair?)
+          {
+            'thread_ids': [thread.id],
+            'evidence_ids': pair
+          },
+    ];
+    final sourceOptions = {
+      for (final (index, option) in stageExamples.indexed)
+        'S${index + 1}': option,
+    };
+    final byReference = {
+      for (final row in grounding.promptCatalog) row['evidence_id']: row,
+    };
+    final portraitChoices = {
+      for (final choice in sourceOptions.entries)
+        choice.key: {
+          'thread_name': grounding
+              .threads[(choice.value['thread_ids'] as List).single]!.name,
+          'originals': [
+            for (final id in choice.value['evidence_ids'] as List)
+              if (byReference[id] case final row?)
+                {'ref': id, 'date': row['date'], 'quote': row['quote']},
+          ],
+        },
+    };
     final rawExcerpts = <String, String>{...planned.excerpts};
+    for (final anchor in grounding.evidence) {
+      rawExcerpts.update(
+          anchor.entryId,
+          (text) =>
+              text.contains(anchor.quote) ? text : '$text\n${anchor.quote}',
+          ifAbsent: () => anchor.quote);
+    }
     for (final entry
         in _sampleAcross(entries, planned.excerpts.isEmpty ? 20 : 8)) {
       rawExcerpts.putIfAbsent(entry.id, () => _originalExcerpt(entry.content));
@@ -432,33 +529,115 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
         '若材料中出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，只能作为需要温柔支持和现实安全资源的信号处理，不能写成性格特征或成长素材。'
         '语气温暖、克制、具体、不施压。输出必须是 JSON。';
     final userPrompt = _buildPrompt(
-      originalEvidence: [
-        for (final entry in rawEvidence.values)
-          '${entry.id}｜${_dateLabel(entry.date)}｜${rawExcerpts[entry.id]}',
-      ],
-      summaries: summaries,
-      insights: insights,
-      memories: memories,
-      corrections: corrections.take(24),
-      periods: periods,
-      relationships: relationships,
-      evidenceNotes: planned.notes,
-    );
-    final jsonText = await _client.completeJson(
-      systemPrompt: systemPrompt,
-      userPrompt: userPrompt,
-      maxTokens: deepReview ? 4096 : 2400,
-      retryTransientFailures: false,
-    );
-    final parsed = _mapValue(jsonDecode(jsonText));
+          useThreadProposals: grounding.threads.isNotEmpty,
+          originalEvidence: [
+            for (final entry in rawEvidence.values)
+              '${entry.id}｜${_dateLabel(entry.date)}｜${rawExcerpts[entry.id]}',
+          ],
+          summaries: summaries,
+          insights: insights,
+          memories: memories,
+          corrections: corrections.take(24),
+          periods: periods,
+          relationships: relationships,
+          evidenceNotes: planned.notes,
+        ) +
+        (grounding.threads.isEmpty
+            ? ''
+            : '''
+
+输出一个 JSON 对象，主字段是 observations。每项含 text（第二人称的一段观察）、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。材料支持时写三至五条；证据较少时可以少写。沿用已知的 hypothesis_key；新观察可由程序按场景与反例派生。不要写 sourceIds。每个场景必须对应证据档案原文，代价须具体。已否认的提案不得重提；如果上次说重了，必须改写并写出「你上次说这条说重了」，接上用户的具体补充。若目录有用户明确写出自己力量或选择的原话，可另返回 user_affirmation（entry_id、quote）。
+线索与裁决：${const NarrativeEvidenceService().promptContext(grounding.threads.values)}
+${NarrativeProposal.verdictPrompt}
+优先填写 source_option 选择一组能表达真实张力的原文，选择后省略 thread_ids 和 evidence_ids。portrait.quoteSourceId 和 portrait.counterSourceId 分别选具体 E 编号，不能相同。省略 quote 和 counterQuote，由程序逐字填入。text 请直接叙述，不使用引号，逐字引语由证据字段展示。counterpoint 和 counterCondition 说清反例中的哪个具体动作与提案不同。portrait.question 须恰好一个问句，至少七个字，只在末尾写一个问号。不使用选项时，evidence_ids 直接选证据目录中的 E 编号。候选原文组合：${jsonEncode(portraitChoices)}。
+原文证据：${jsonEncode(grounding.promptCatalog)}
+''');
+    final schema =
+        grounding.threads.isEmpty ? null : await NarrativeSchema.load();
+    final contract = schema?.promptContract('portrait', optionFields: {
+      if (sourceOptions.isNotEmpty) '': ['thread_ids', 'evidence_ids'],
+    }, derivedFields: {
+      '': ['hypothesis_key'],
+      'properties.portrait': ['quote', 'counterQuote'],
+    });
+    final problems = <String>{};
+    final recordedSilences = {
+      for (final period in periods)
+        for (final line in period.quietThreads.take(2)) _clip(line, 110),
+    };
+    Future<Map<String, dynamic>> generate([String repair = '']) async {
+      final jsonText = await _client.completeJson(
+        systemPrompt:
+            '$systemPrompt${contract == null ? '' : '\nobservations 的每一项须符合此 JSON Schema：$contract'}$repair',
+        userPrompt: userPrompt,
+        maxTokens: deepReview ? 8192 : 4096,
+        retryTransientFailures: false,
+      );
+      return _mapValue(jsonDecode(jsonText));
+    }
+
+    List<ProfileObservation> verified(Map<String, dynamic> parsed) {
+      problems.clear();
+      return _profileObservations(parsed['observations'], rawEvidence,
+          verifiedExcerpts: deepReview || schema != null ? rawExcerpts : null,
+          grounding: schema == null ? null : grounding,
+          schema: schema,
+          sourceOptions: sourceOptions,
+          problems: problems,
+          recordedSilences: recordedSilences);
+    }
+
+    var parsed = await generate();
+    var generated = verified(parsed);
+    if (schema != null && generated.isEmpty) {
+      final feedback = problems.take(4).join('；');
+      parsed = await generate(
+          '\n上一轮没有通过校验的画像。${feedback.isEmpty ? '请返回有证据的 observations。' : '请修复：$feedback。'}仅使用原文证据目录。');
+      generated = verified(parsed);
+    }
+    final affirmationData = _mapValue(parsed['user_affirmation']);
+    final affirmationEntry = rawEvidence[affirmationData['entry_id']];
+    final affirmationQuote = _stringValue(affirmationData['quote']).trim();
+    final affirmation = affirmationEntry != null &&
+            affirmationQuote.runes.length >= 4 &&
+            rawExcerpts[affirmationEntry.id]!.contains(affirmationQuote) &&
+            affirmationEntry.content.contains(affirmationQuote)
+        ? ThreadEvidence.anchor(affirmationEntry, affirmationQuote,
+            ThreadIncrement.none, '你曾写下的话', startedAt)
+        : null;
     final sections = _stringList(parsed['sections']);
-    final generated = _profileObservations(parsed['observations'], rawEvidence,
-        verifiedExcerpts: deepReview ? rawExcerpts : null,
-        recordedSilences: {
-          for (final period in periods)
-            for (final line in period.quietThreads.take(2)) _clip(line, 110),
-        });
     return AiQueueStorage.run(() async {
+      final archive = _memoryRepository.threads(diaries: _diaryRepository);
+      final changedVerdicts = await archive.proposalsRequiringVerdictReview(
+          generated.map((item) => item.proposal).nonNulls);
+      final accepted = generated
+          .where((item) => !changedVerdicts.contains(item.proposal?.id))
+          .toList();
+      if (accepted.isEmpty && changedVerdicts.isNotEmpty) {
+        throw const AiClientException('画像生成期间收到了新的裁决，待重新生成', retryable: true);
+      }
+      final citedIds = {
+        if (accepted.isEmpty) ...rawEvidence.keys,
+        for (final item in accepted) ...item.sourceIds,
+        if (affirmation != null) affirmation.entryId,
+      };
+      final currentEvidence = await _diaryRepository.getEntriesByIds(citedIds);
+      final changedSources = currentEvidence.length != citedIds.length ||
+          currentEvidence.any((current) {
+            final original = rawEvidence[current.id];
+            return original == null ||
+                !original.updatedAt.isAtSameMomentAs(current.updatedAt) ||
+                !original.date.isAtSameMomentAs(current.date) ||
+                original.content != current.content;
+          });
+      if (changedSources ||
+          (await archive.proposalsWithReplacedEvidence(
+                  accepted.map((item) => item.proposal).nonNulls,
+                  asOf: DateTime.now()))
+              .isNotEmpty) {
+        throw const AiClientException('画像生成期间引用的原文或线索已有变化，待重新生成',
+            retryable: true);
+      }
       final previous = (await _memoryRepository.listMemories())
           .where((memory) => memory.id == profileMemoryId)
           .firstOrNull;
@@ -467,14 +646,23 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
               .toList() ??
           const <ProfileObservation>[];
       final retainedSources = revised.expand((item) => item.sourceIds).toSet();
+      final remainingPortraits = _portraitLimit -
+          revised.where((item) => item.portrait != null).length;
+      final usable = accepted
+          .where((item) => !item.sourceIds.any(retainedSources.contains));
       final observations = [
         ...revised,
-        ...generated
-            .where((item) => !item.sourceIds.any(retainedSources.contains)),
+        if (grounding.threads.isEmpty)
+          ...usable
+        else
+          ...usable.take(remainingPortraits.clamp(0, _portraitLimit)),
       ];
-      if (deepReview && generated.isEmpty) {
-        throw const AiClientException('这次画像没有生成可定位到原文的观察',
-            retryable: false, kind: AiClientErrorKind.responseFormat);
+      if ((deepReview || grounding.threads.isNotEmpty) && generated.isEmpty) {
+        final reason = problems.take(4).join('；');
+        throw AiClientException(
+            '这次画像没有生成可定位到原文的观察${reason.isEmpty ? '' : '：$reason'}',
+            retryable: false,
+            kind: AiClientErrorKind.responseFormat);
       }
       final summary = observations.isEmpty
           ? _summaryText(parsed, sections)
@@ -482,6 +670,7 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
       final sourceIds = rawEvidence.keys.toList(growable: false);
       final observationSources =
           observations.expand((item) => item.sourceIds).toSet();
+      if (affirmation != null) observationSources.add(affirmation.entryId);
       final profile = MemoryEntry(
         id: profileMemoryId,
         sourceEntryId:
@@ -513,6 +702,7 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
               id: version,
         },
         profileObservations: observations,
+        profileAffirmation: affirmation,
         profileDiaryVersions: {
           for (final entry in entries) entry.id: entry.updatedAt,
         },
@@ -526,7 +716,49 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
     });
   }
 
+  NarrativeGrounding _portraitGrounding(
+      Iterable<NarrativeThread> archive, Map<String, String> plannedExcerpts) {
+    final candidates = <NarrativeThread>[];
+    final preferred = <String, Set<String>>{};
+    for (final thread in archive) {
+      final sources = thread.chain
+          .where((certificate) => certificate.supportsProposal)
+          .map((certificate) => certificate.evidence)
+          .toList();
+      if (sources.map((source) => source.entryId).toSet().length < 2) continue;
+      candidates.add(thread);
+      preferred[thread.id] = {
+        for (final source in sources)
+          if (plannedExcerpts[source.entryId]?.contains(source.quote) == true)
+            source.id,
+      };
+    }
+    candidates.sort((a, b) {
+      final byPrompt =
+          preferred[b.id]!.length.compareTo(preferred[a.id]!.length);
+      if (byPrompt != 0) return byPrompt;
+      final byVerdicts = b.verdicts.length.compareTo(a.verdicts.length);
+      if (byVerdicts != 0) return byVerdicts;
+      final byDate = b.lastSeen.compareTo(a.lastSeen);
+      return byDate == 0 ? a.id.compareTo(b.id) : byDate;
+    });
+    final longest = candidates.toList()
+      ..sort((a, b) => b.lastSeen
+          .difference(b.firstSeen)
+          .compareTo(a.lastSeen.difference(a.firstSeen)));
+    final includedTypes = <NarrativeThreadType>{};
+    final selected = {
+      ...candidates.where((thread) => thread.verdicts.isNotEmpty).take(2),
+      ...candidates.where((thread) => includedTypes.add(thread.type)),
+      ...longest.take(1),
+      ...candidates,
+    };
+    return NarrativeGrounding(selected.take(8),
+        perThread: 6, preferredEvidence: preferred);
+  }
+
   String _buildPrompt({
+    required bool useThreadProposals,
     required List<String> originalEvidence,
     required List<EntrySummary> summaries,
     required List<DiaryInsight> insights,
@@ -538,20 +770,21 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
   }) {
     return '''请生成一份直接写给日记作者的长期画像。结合具体记录，和对方一起看见这些年来在意的事情、反复出现的处境、已经发生的变化，以及什么样的支持曾经有用。
 
-输出 JSON：
+${useThreadProposals ? '下文的线索档案和原文用于写有反例的候选肖像，较早摘要只用于定位背景。' : '''输出 JSON：
 {
   "overview": "直接写给日记作者的总体观察，用第二人称，150字以内",
   "sections": [
     "一个维度一段。可以覆盖经历脉络、当前处境、内在模式、关系模式、压力与恢复、力量之源、模式陷阱、突破时刻、价值偏好、回答注意等。每段都要具体、有依据、能指导后续回答。"
   ],
   "observations": [
-    {"text":"直接对用户说的一条观察，用第二人称", "kind":"stablePreference|recentNeed|contextChoice|hypothesis", "sourceIds":["一到三条原文记录的 ID"], "portrait":{"emotion":"日记可见的感受", "need":"这件事在守护的需要或价值", "fear":"本人表达的担心，没有就留空", "scene":"有时间和动作的具体场景", "meaning":"把感受、需要和守护的东西自然写给你，保留未知", "tension":"有证据的保护和代价", "counterpoint":"真实例外或转折，在哪个处境不一样", "question":"一个允许你不同意的开放问句", "quote":"一句逐字原话", "quoteSourceId":"原话日记 ID", "counterQuote":"反例原文中的逐字片段", "counterSourceId":"反例的另一篇日记 ID", "stage":"萌芽|活跃|转折|沉寂|回响，可留空", "currentPhase":false}}
+    {"text":"直接对用户说的一条观察，用第二人称", "kind":"stablePreference|recentNeed|contextChoice|hypothesis", "sourceIds":["一到三条原文记录的 ID"], "possible_cost":"这个做法可能让你付出的具体代价", "portrait":{"emotion":"日记可见的感受", "need":"这件事在守护的需要或价值", "possibleProtection":"这个做法可能替你守住什么", "counterCondition":"在哪一种具体处境下这个解释不成立", "fear":"本人表达的担心，没有就留空", "scene":"有时间和动作的具体场景", "meaning":"把感受、需要和守护的东西自然写给你，保留未知", "tension":"这个处境里的两难", "counterpoint":"真实例外或转折，在哪个处境不一样", "question":"一个允许你不同意的开放问句", "quote":"一句逐字原话", "quoteSourceId":"原话日记 ID", "counterQuote":"反例原文中的逐字片段", "counterSourceId":"反例的另一篇日记 ID", "stage":"萌芽|活跃|转折|沉寂|回响，可留空", "currentPhase":false}}
   ],
+  "user_affirmation": {"entry_id": "原文 ID", "quote": "用户亲自写过的一句关于自己力量或选择的原话，找不到则留空"},
   "keywords": ["后续检索可用关键词"],
   "people": ["重要人物"],
   "tone": "适合与用户交流的语气/注意点",
   "confidence": 0.72
-}
+}'''}
 
 要求：
 1. 这是“认识一个人”的画像，不是性格测试报告；不要输出 MBTI 式、模板式、空泛的性格判断；
@@ -567,8 +800,8 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
 11. 不要过度心理诊断，不要给用户贴病理化标签，不要使用未经专业评估的结论；
 12. 每段尽量写成“观察 + 证据条件 + 对后续帮助方式”的结构；
 13. 如果材料出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，不要把它写成固定人格或成长成绩；只能写成“后续回答需要优先关怀、降低压力、鼓励现实支持”的注意事项；
-14. 不要出现内部 ID、字段名、JSON 外文本或调试说明；
-15. sections 控制在 7-10 段，每段 60-140 字。
+14. 内部 ID 仅填写在 JSON 的证据和来源字段中，叙事正文不要显示 ID 或字段名。只返回 JSON 对象；
+15. sections 选最能说明跨度的 3–5 段，每段 60–100 字。observations 最多五条，portrait 中除原话外各字段用一个短句。把主要篇幅留给有证据的候选解释。
 16. 结合有日期的原话和生活记录。近期处境可解释当前状态，长期经历、关系、价值、偏好和持续变化可影响画像。用跨时间的证据区分当时与现在，记录改变及适用条件。
 17. 如果用户纠正与旧画像、记忆或洞察冲突，以其明确纠正的范围为准。不要延续被纠正的推测。
 18. 优先填写 observations。只有可从下方带编号的原文找到支持的判断才填写，注明稳定偏好、近期需要、情境选择或推测。稳定偏好至少引用两个不同日期；找不到相隔足够的材料时用较有限的类型。sourceIds 填编号字段的值；正文不露出编号。
@@ -627,21 +860,111 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
   List<ProfileObservation> _profileObservations(
       Object? value, Map<String, DiaryEntry> visibleEntries,
       {Map<String, String>? verifiedExcerpts,
+      NarrativeGrounding? grounding,
+      NarrativeSchema? schema,
+      required Map<String, Map<String, Object?>> sourceOptions,
+      required Set<String> problems,
       Set<String> recordedSilences = const {}}) {
-    if (value is! List) return const [];
+    if (value is! List || value.isEmpty) {
+      problems.add('observations 须提供有证据的候选叙事');
+      return const [];
+    }
     final results = <ProfileObservation>[];
-    for (final item in value.take(10)) {
-      if (item is! Map) continue;
+    final identities = <String>{};
+    for (final raw in value.take(10)) {
+      if (raw is! Map<String, dynamic>) continue;
+      final item = NarrativeGrounding.expandSourceOption(raw, sourceOptions);
+      if (item == null) {
+        problems.add('source_option 无效，或与另行指定的证据编号冲突');
+        continue;
+      }
       final text = _stringValue(item['text']).trim();
       final kind = ProfileObservationKind.values
           .where((kind) => kind.name == item['kind'])
           .firstOrNull;
-      final rawIds = _stringList(item['sourceIds']).toSet().toList();
+      final suppliedIds = _stringList(item['sourceIds']).toSet();
+      final related = _stringList(item['thread_ids']).toSet();
+      List<ThreadEvidence>? evidence;
+      if (grounding != null) {
+        final refs = _stringList(item['evidence_ids'])
+            .map(grounding.canonicalEvidenceId)
+            .toList();
+        evidence = grounding.resolve(refs, related, deep: true);
+        if (evidence == null) {
+          problems.add('证据须跨日期、跨阶段并覆盖 thread_ids；使用目录中的短编号');
+          continue;
+        }
+        final portrait = _mapValue(item['portrait']);
+        for (final (sourceField, quoteField) in [
+          ('quoteSourceId', 'quote'),
+          ('counterSourceId', 'counterQuote'),
+        ]) {
+          if (portrait.containsKey(quoteField) ||
+              portrait[sourceField] is! String) continue;
+          final ref = portrait[sourceField] as String;
+          final id = grounding.canonicalEvidenceId(ref);
+          final matches = evidence
+              .where((source) => source.id == id || source.entryId == ref)
+              .toList();
+          if (matches.length == 1) {
+            portrait[quoteField] = matches.single.quote;
+            portrait[sourceField] = matches.single.id;
+          }
+        }
+        if (item['portrait'] is Map) item['portrait'] = portrait;
+        if (!item.containsKey('hypothesis_key')) {
+          final support = portrait['quoteSourceId'];
+          final counter = portrait['counterSourceId'];
+          if (support is String && counter is String) {
+            final supportId = grounding.canonicalEvidenceId(support);
+            final counterId = grounding.canonicalEvidenceId(counter);
+            final scene =
+                evidence.where((source) => source.id == supportId).firstOrNull;
+            final exception =
+                evidence.where((source) => source.id == counterId).firstOrNull;
+            if (scene != null &&
+                exception != null &&
+                scene.entryId != exception.entryId) {
+              item['hypothesis_key'] =
+                  '场景 ${scene.entryId} 反例 ${exception.entryId}';
+            }
+          }
+        }
+        final cost = item['possible_cost'];
+        final nested = _mapValue(item['portrait'])['possibleCost'];
+        if (nested is String && nested.trim().isNotEmpty) {
+          if (!item.containsKey('possible_cost') ||
+              (cost is String && cost.trim().isEmpty)) {
+            item['possible_cost'] = nested.trim();
+          } else if (cost is String && cost.trim() != nested.trim()) {
+            problems
+                .add('possible_cost 与 portrait.possibleCost 表达了不同代价，请只填写一处');
+            continue;
+          }
+        }
+        final violation = schema!.firstViolation('portrait', item);
+        if (violation != null) {
+          problems.add(violation);
+          continue;
+        }
+      }
+      final sourceIds =
+          evidence?.map((source) => source.entryId).toSet() ?? suppliedIds;
+      if (suppliedIds.isNotEmpty &&
+          (suppliedIds.length != sourceIds.length ||
+              !suppliedIds.containsAll(sourceIds))) {
+        problems.add('sourceIds 与已选证据的日记编号不符；省略 sourceIds 由程序还原');
+        continue;
+      }
+      final rawIds = sourceIds.toList();
       if (text.isEmpty ||
           kind == null ||
           rawIds.isEmpty ||
           rawIds.length > 3 ||
-          rawIds.any((id) => !visibleEntries.containsKey(id))) continue;
+          rawIds.any((id) => !visibleEntries.containsKey(id))) {
+        problems.add('观察需要 text、有效 kind 和一到三篇目录中的 sourceIds');
+        continue;
+      }
       final sources = rawIds.map((id) => visibleEntries[id]!).toList()
         ..sort((a, b) => a.date.compareTo(b.date));
       if (kind == ProfileObservationKind.stablePreference &&
@@ -649,6 +972,7 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
               (verifiedExcerpts != null &&
                   sources.last.date.difference(sources.first.date).inDays <
                       14))) {
+        problems.add('稳定偏好须引用相隔至少两周的日记');
         continue;
       }
       if (verifiedExcerpts != null) {
@@ -658,9 +982,26 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
           return !rawIds.any((id) => verifiedExcerpts[id]!
               .replaceAll(RegExp(r'\s+'), ' ')
               .contains(quote));
-        })) continue;
+        })) {
+          problems.add('正文中有引号的文字须逐字对应 sourceIds 的原文');
+          continue;
+        }
       }
       final portraitData = _mapValue(item['portrait']);
+      if (evidence != null) {
+        portraitData['possibleCost'] =
+            _stringValue(item['possible_cost']).trim();
+        final selectedIds = {
+          for (final source in evidence) source.id: source.entryId
+        };
+        for (final key in ['quoteSourceId', 'counterSourceId']) {
+          if (portraitData[key] case final String reference) {
+            final id = grounding!.canonicalEvidenceId(reference);
+            if (selectedIds[id] case final entryId?)
+              portraitData[key] = entryId;
+          }
+        }
+      }
       if (portraitData['stage'] == '沉寂' &&
           !recordedSilences.contains(portraitData['quietEvidence'])) {
         portraitData['stage'] = '';
@@ -675,6 +1016,7 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
           rawIds.contains(candidate.counterSourceId) &&
           visibleEntries[candidate.quoteSourceId]!.dayKey !=
               visibleEntries[candidate.counterSourceId]!.dayKey &&
+          candidate.quote.trim() != candidate.counterQuote.trim() &&
           verifiedExcerpts[candidate.quoteSourceId]!
               .contains(candidate.quote) &&
           verifiedExcerpts[candidate.counterSourceId]!
@@ -682,13 +1024,48 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
           RegExp(r'[？?]$').hasMatch(candidate.question)) {
         portrait = candidate;
       }
+      NarrativeProposal? proposal;
+      if (evidence != null) {
+        if (portrait == null ||
+            _stringValue(item['possible_cost']).trim().isEmpty) {
+          problems.add('场景和反例须是不同日期的真实引文，并写明可能的代价');
+          continue;
+        }
+        if (!evidence.any((anchor) =>
+                anchor.entryId == portrait!.quoteSourceId &&
+                anchor.quote.contains(portrait.quote)) ||
+            !evidence.any((anchor) =>
+                anchor.entryId == portrait!.counterSourceId &&
+                anchor.quote.contains(portrait.counterQuote))) {
+          problems
+              .add('引文和反例须逐字出现在已选的 evidence_ids 中，证据须跨日期和阶段，且覆盖 thread_ids');
+          continue;
+        }
+        proposal = grounding!.proposal(
+            scope: 'profile',
+            key: _stringValue(item['hypothesis_key']).trim(),
+            claim:
+                '$text\n${portrait.possibleProtection}\n${portrait.possibleCost}',
+            question: portrait.question,
+            related: related,
+            sources: evidence,
+            counterEvidenceIds: evidence
+                .where((source) => source.entryId == portrait!.counterSourceId)
+                .map((source) => source.id)
+                .toSet());
+        if (proposal == null || !identities.add(proposal.id)) {
+          problems.add('提案须有唯一编号、可裁决问句，且符合已有用户裁决');
+          continue;
+        }
+      }
       results.add(ProfileObservation(
           text: text,
           kind: kind,
           sourceIds: rawIds,
           from: sources.first.date,
           through: sources.last.date,
-          portrait: portrait));
+          portrait: portrait,
+          proposal: proposal));
     }
     return results;
   }
@@ -740,7 +1117,11 @@ class AiUserProfileState {
     required this.changedEntryCount,
     required this.freshness,
     this.staleSourceIds = const {},
+    this.replacedProposalIds = const {},
+    this.staleProposalIds = const {},
+    this.affirmationNeedsReview = false,
     this.recentEvidenceSince,
+    this.evidenceAsOf,
   });
 
   final MemoryEntry? profile;
@@ -749,9 +1130,27 @@ class AiUserProfileState {
   final int changedEntryCount;
   final AiUserProfileFreshness freshness;
   final Set<String> staleSourceIds;
+  final Set<String> replacedProposalIds;
+  final Set<String> staleProposalIds;
+  final bool affirmationNeedsReview;
   final String? recentEvidenceSince;
+  final DateTime? evidenceAsOf;
+
+  bool needsReview(ProfileObservation observation) =>
+      observation.sourceIds.any(staleSourceIds.contains) ||
+      replacedProposalIds.contains(observation.proposal?.id) ||
+      staleProposalIds.contains(observation.proposal?.id);
 
   bool needsRecentEvidence(ProfileObservation observation) {
+    final recentSupport = observation.lastSupportingDate;
+    if (recentSupport != null) {
+      final asOf = evidenceAsOf ?? DateTime.now();
+      final elapsedMonths = (asOf.year - recentSupport.year) * 12 +
+          asOf.month -
+          recentSupport.month -
+          (asOf.day < recentSupport.day ? 1 : 0);
+      return elapsedMonths > 3;
+    }
     final since = recentEvidenceSince;
     if (since == null ||
         observation.kind == ProfileObservationKind.stablePreference) {

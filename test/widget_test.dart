@@ -26,6 +26,8 @@ import 'package:trace_stone/data/models/ai_research_session.dart';
 import 'package:trace_stone/data/models/app_auth_session.dart';
 import 'package:trace_stone/data/models/app_lock_settings.dart';
 import 'package:trace_stone/data/models/companion_answer.dart';
+import 'package:trace_stone/data/models/narrative_proposal.dart';
+import 'package:trace_stone/data/models/narrative_thread.dart';
 import 'package:trace_stone/data/models/memory_entry.dart';
 import 'package:trace_stone/data/models/period_summary.dart';
 import 'package:trace_stone/data/models/stone_task.dart';
@@ -56,6 +58,7 @@ import 'package:trace_stone/data/services/period_summary_service.dart';
 import 'package:trace_stone/features/auth/presentation/account_page.dart';
 import 'package:trace_stone/features/ai_insight/presentation/ai_feedback_bar.dart';
 import 'package:trace_stone/features/ai_insight/presentation/insight_page.dart';
+import 'package:trace_stone/features/ai_insight/presentation/narrative_verdict_actions.dart';
 import 'package:trace_stone/features/companion/presentation/companion_page.dart';
 import 'package:trace_stone/features/diary/presentation/diary_edit_page.dart';
 import 'package:trace_stone/features/diary/presentation/diary_preview_dialog.dart';
@@ -471,6 +474,8 @@ void main() {
   testWidgets('companion developer copy matches each answer to its question',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(900, 1300));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     String? copied;
@@ -482,7 +487,41 @@ void main() {
     });
     addTearDown(() =>
         messenger.setMockMethodCallHandler(SystemChannels.platform, null));
-    final service = _ControllableCompanionAnswerService();
+    final date = DateTime(2026, 7, 3);
+    DiaryEntry source(String content, DateTime version) => DiaryEntry(
+          id: 'companion-diary-source',
+          date: date,
+          createdAt: date,
+          updatedAt: version,
+          content: content,
+          location: '',
+          weather: '',
+          temperature: null,
+        );
+    const diaries = DiaryRepository();
+    await tester
+        .runAsync(() => diaries.saveEntry(source('那天我把工作时段和休息分开。', date)));
+    final proposal = NarrativeProposal.create(
+      scope: 'hollow',
+      hypothesis: '休息前的界线',
+      claim: '分开时段可能让你的休息更完整。',
+      question: '你那天分开这两段时间是为了休息吗？',
+      threadIds: {'rest'},
+      noCounterFound: true,
+      evidenceBoundary: '依据是 7 月的记录。8 月没有日记。',
+      sources: [
+        ThreadEvidence(
+            id: 'rest-source',
+            entryId: 'companion-diary-source',
+            date: date,
+            quote: '那天我把工作时段和休息分开。',
+            increment: ThreadIncrement.newEvidence,
+            context: '工作与休息',
+            version: date.microsecondsSinceEpoch,
+            recordedAt: date)
+      ],
+    );
+    final service = _ControllableCompanionAnswerService(proposals: [proposal]);
     await tester.pumpWidget(MaterialApp(
       home: CompanionPage(
         answerService: service,
@@ -502,17 +541,31 @@ void main() {
     await tester.tap(find.byTooltip('发送'));
     await _settle(tester);
 
-    final firstCopy = find.widgetWithText(TextButton, '复制问答').first;
+    final copyButtons = find.widgetWithText(TextButton, '复制问答');
+    expect(copyButtons, findsNWidgets(2));
+    final firstCopy = copyButtons.first;
     await tester.ensureVisible(firstCopy);
     await tester.tap(firstCopy);
     await tester.pump();
     expect(copied, startsWith('问题\n最近我写过哪些睡眠变化？'));
     expect(copied, contains('回答\n你最近反复提到睡眠和工作节奏'));
+    expect(copied, contains(proposal.claim));
+    expect(copied, contains(proposal.counterSearchNote));
+    expect(copied, contains(proposal.evidenceBoundary));
     expect(copied, contains('追问\n要不要继续看看这些担心最早从什么时候开始？'));
     expect(
         copied, contains('7月3日日记 · 2026-07-03（entry:companion-diary-source）'));
     expect(copied, contains('日记原文片段\n\n````\n那天我把工作时段和休息分开。\n```\n````'));
+    expect(copied, contains('```json narrative-evidence\n{\n  "question":'));
+    expect(copied, contains('"proposals": ['));
     expect(copied, isNot(contains('这些变化是什么时候开始的？')));
+
+    expect(find.text('这说的是我'), findsWidgets);
+    await tester.runAsync(() => diaries
+        .saveEntry(source('那天工作结束后我继续开会。', date.add(const Duration(days: 1)))));
+    await _settle(tester);
+    expect(find.text('原文有变化，这条读法待复核'), findsWidgets);
+    expect(find.text('这说的是我'), findsNothing);
   });
 
   testWidgets('review page ignores invalid stored tab preference',
@@ -751,6 +804,22 @@ void main() {
         temperature: '',
       );
       await const DiaryRepository().saveEntry(entry);
+      final proposal = NarrativeProposal.create(
+        scope: '${type.name}:copy-period',
+        hypothesis: '留下一段原文',
+        claim: '留下原始日记可能有助于回看。',
+        question: '这篇记录对你有这个用处吗？',
+        threadIds: {'review-period-source-thread'},
+        sources: [
+          ThreadEvidence.anchor(
+              entry, '原始日记', ThreadIncrement.newEvidence, '回看时的依据', date),
+        ],
+      );
+      final archive = const MemoryRepository().threads();
+      final endingThread = proposal.threadIds.single;
+      if (type == PeriodSummaryType.month) {
+        await archive.markEnded(endingThread, date);
+      }
       await const PeriodSummaryRepository().saveSummary(PeriodSummary(
         id: type == PeriodSummaryType.month
             ? PeriodSummaryRepository.monthId(date)
@@ -768,6 +837,37 @@ void main() {
         emotions: const [],
         representativeEntryIds: [entry.id],
         growthHighlights: const ['开始给爱好留时间。'],
+        passages: [
+          PeriodPassage(
+            text: proposal.claim,
+            entryIds: [entry.id],
+            proposal: proposal,
+            userEndings: {
+              if (type == PeriodSummaryType.month) endingThread: date,
+            },
+          ),
+        ],
+        annualContinuations: [
+          if (type == PeriodSummaryType.year)
+            AnnualThreadContinuation(
+              threadId: 'review-period-source-thread',
+              threadName: '留下原文',
+              firstSeen: '2025-01-01',
+              lastSeen: entry.dayKey,
+              priorQuote: '去年想留下一段原文。',
+              fate: AnnualThreadFate.continued,
+              note: '这一年继续留下了一段原文。',
+              entryIds: [entry.id],
+              proposal: NarrativeProposal.create(
+                scope: 'year:copy-period',
+                hypothesis: '上年前情延续',
+                claim: '这一年继续留下了一段原文。',
+                question: '你记得是这样延续的吗？',
+                threadIds: {'review-period-source-thread'},
+                sources: proposal.sources,
+              ),
+            ),
+        ],
         generator: 'test',
       ));
 
@@ -784,7 +884,29 @@ void main() {
       expect(copied, contains('$label正文。'));
       expect(copied, contains('成长线索\n- 开始给爱好留时间。'));
       expect(copied, contains('entry:copy-period-entry'));
+      expect(
+          copied, contains('```json narrative-evidence\n{\n  "${type.name}":'));
       expect(copied, isNot(contains(entry.content)));
+
+      final proposalCount = type == PeriodSummaryType.year ? 2 : 1;
+      expect(find.text('这说的是我'), findsNWidgets(proposalCount));
+      if (type == PeriodSummaryType.month) {
+        await _withBackgroundWork(
+            tester, () => archive.clearEnding(endingThread));
+      } else {
+        await _withBackgroundWork(
+            tester,
+            () => const DiaryRepository().saveEntry(DiaryEntry.fromJson({
+                  ...entry.toJson(),
+                  'updatedAt':
+                      date.add(const Duration(hours: 1)).toIso8601String(),
+                  'content': '这篇日记后来补记了别的事。',
+                })));
+      }
+      await _settle(tester);
+      expect(find.text('证据有变化，这条读法待复核'), findsNWidgets(proposalCount));
+      expect(find.text('这说的是我'), findsNothing);
+      expect(find.text(proposal.claim), findsOneWidget);
     });
   }
 
@@ -960,6 +1082,22 @@ void main() {
     final from = DateTime(2026, 7, 1);
     final through = DateTime(2026, 7, 3);
     const observationText = '你几次写到散步有助于恢复。';
+    await const DiaryRepository().saveImportedEntries([
+      for (final (id, date, content) in [
+        ('profile-entry-one', from, '我晚饭后出门走了一会儿。'),
+        ('profile-entry-two', through, '今天留在家看书。'),
+      ])
+        DiaryEntry(
+          id: id,
+          date: date,
+          createdAt: date,
+          updatedAt: date,
+          content: content,
+          location: '',
+          weather: '',
+          temperature: null,
+        ),
+    ]);
     await const MemoryRepository().saveMemory(MemoryEntry(
       id: 'ai-user-profile',
       sourceEntryId: 'profile-entry-one',
@@ -988,6 +1126,9 @@ void main() {
             quoteSourceId: 'profile-entry-one',
             counterQuote: '今天留在家',
             counterSourceId: 'profile-entry-two',
+            possibleProtection: '你可能在守住能喘口气的时间。',
+            possibleCost: '你可能因此少了一些一起吃饭的机会。',
+            counterCondition: '你想和家人坐一会儿的时候，也会留下。',
             stage: '回响',
           ),
         ),
@@ -999,6 +1140,9 @@ void main() {
     await tester.tap(find.text('我'));
     await _settle(tester);
     expect(find.text('那天晚饭后，你出了门。'), findsOneWidget);
+    expect(find.text('你可能在守住能喘口气的时间。'), findsOneWidget);
+    expect(find.text('你可能因此少了一些一起吃饭的机会。'), findsOneWidget);
+    expect(find.text('你想和家人坐一会儿的时候，也会留下。'), findsOneWidget);
     expect(find.text('查看观察依据与原文'), findsOneWidget);
     expect(find.textContaining('持续偏好 ·'), findsNothing);
     final copy = find.byTooltip('复制画像');
@@ -1013,6 +1157,7 @@ void main() {
     expect(copied, contains('entry:profile-entry-one、entry:profile-entry-two'));
     expect(copied, contains('可信度 0.72'));
     expect(copied, contains('线索阶段 回响'));
+    expect(copied, contains('```json narrative-evidence\n{\n  "profile":'));
   });
 
   testWidgets('profile tab no longer renders old profile candidates',
@@ -1949,7 +2094,7 @@ void main() {
     await tester.pump(const Duration(seconds: 2));
 
     expect(find.text('AI 整理进度'), findsOneWidget);
-    expect(find.text('AI 记忆'), findsOneWidget);
+    expect(find.text('线索档案'), findsOneWidget);
     expect(find.text('纪念日'), findsNothing);
 
     await tester.tap(find.byTooltip('设置'));
@@ -1968,7 +2113,7 @@ void main() {
     await _settle(tester);
     expect(find.text('选择文件'), findsOneWidget);
     expect(find.text('导出'), findsWidgets);
-    expect(find.text('AI 记忆'), findsNothing);
+    expect(find.text('线索档案'), findsNothing);
     expect(find.text('纪念日'), findsNothing);
   });
 
@@ -2774,7 +2919,12 @@ void main() {
     );
     final summaryService = const EntrySummaryService();
     final segments = summaryService.buildSegments(entry);
-    final summary = summaryService.buildSummary(entry, segments);
+    await const DiaryRepository().saveEntry(entry);
+    final summary = summaryService.buildSummary(entry, segments).copyWith(
+      dayNarrative: '没有证据的旧分析',
+      keyPoints: const ['旧关键词切片'],
+      importantQuotes: const ['日记里面没有这一句'],
+    );
     await const EntrySummaryRepository().saveSummary(summary);
     await const InsightRepository().saveInsight(DiaryInsight(
       entryId: entry.id,
@@ -2795,6 +2945,12 @@ void main() {
     await _settle(tester);
 
     expect(find.text('日记摘要'), findsOneWidget);
+    expect(find.text('日总结待复核'), findsOneWidget);
+    expect(find.text('原文节选 · 2026-07-03'), findsOneWidget);
+    expect(find.text(entry.content), findsOneWidget);
+    expect(find.text('没有证据的旧分析'), findsNothing);
+    expect(find.textContaining('旧关键词切片'), findsNothing);
+    expect(find.textContaining('日记里面没有这一句'), findsNothing);
     await tester.tap(find.byTooltip('修正摘要'));
     await _settle(tester);
     await tester.enterText(
@@ -2837,6 +2993,47 @@ void main() {
     expect(copiedText, contains('currentRevision=2'));
     expect(copiedText, contains('previousBrief='));
     expect(copiedText, contains('updatedBrief=晚上散步后，焦虑感有所下降，也简单安排了明天。'));
+  });
+
+  testWidgets('verdict stays visible across matching proposals and a reopen',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    NarrativeProposal reading(String id) => NarrativeProposal(
+          id: id,
+          claim: '散步可能给你留出了写下来之前的停顿。',
+          question: '这接近你当时想留出的时间吗？',
+          threadIds: const ['walk'],
+          sources: const [],
+          hypothesisKey: 'time-to-pause',
+        );
+    Widget page() => MaterialApp(
+          home: Scaffold(
+            body: Column(children: [
+              NarrativeVerdictActions(proposal: reading('day:walk')),
+              NarrativeVerdictActions(proposal: reading('profile:walk')),
+            ]),
+          ),
+        );
+    await tester.pumpWidget(page());
+    await _settle(tester);
+    expect(find.text('想试一试'), findsNWidgets(2));
+
+    await tester.tap(find.text('完全不对').first);
+    await _settle(tester);
+    expect(find.text('你已否定这条读法。'), findsNWidgets(2));
+    expect(find.text('想试一试'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _settle(tester);
+    await tester.pumpWidget(page());
+    await _settle(tester);
+    expect(find.text('你已否定这条读法。'), findsNWidgets(2));
+    await tester.tap(find.text('这说的是我').last);
+    await _settle(tester);
+    expect(find.text('你已认同这条读法。'), findsNWidgets(2));
+    expect(find.text('想试一试'), findsNWidgets(2));
+    expect(await const MemoryRepository().threads().verdictHistory(),
+        hasLength(2));
   });
 
   testWidgets('insight feedback dialog keeps debug copy developer-only',
@@ -3623,6 +3820,169 @@ void main() {
     expect(copied, contains('历史日记的摘要。'));
     expect(copied, contains('日记引文\n- 今天开始画画。'));
     expect(copied, contains('entry:copy-historical-summary'));
+    expect(copied, contains('```json narrative-evidence\n{\n  "day":'));
+  });
+
+  testWidgets(
+      'diary reader suspends verdicts when another diary corrects the evidence',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final now = DateTime.now();
+    final day = DateTime(now.year, now.month, now.day);
+    DiaryEntry entry(String id, DateTime date, String content) => DiaryEntry(
+        id: id,
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        content: content,
+        location: '',
+        weather: '',
+        temperature: null);
+    final source = entry('day-replaced-evidence',
+        day.subtract(const Duration(days: 1)), '我记得是当面问清楚的。');
+    const diaries = DiaryRepository();
+    await diaries.saveEntry(source);
+    const type = NarrativeThreadType.pattern;
+    const name = '核对事情经过';
+    final threadId = ThreadObservation.idFor(type, name);
+    final archive = const MemoryRepository().threads();
+    final original = ThreadEvidence.anchor(source, source.content,
+        ThreadIncrement.newEvidence, '当面询问', source.date);
+    await archive.replaceObservations(source, [
+      ThreadObservation(threadId, type, name, original),
+    ]);
+    final proposal = NarrativeProposal.create(
+      scope: 'day:${source.id}',
+      hypothesis: '当面问清楚',
+      claim: '当面问清可能让事情有了着落。',
+      question: '你当时在意的是这件事吗？',
+      threadIds: {threadId},
+      sources: [original],
+    );
+    await const EntrySummaryRepository().saveSummary(
+        const EntrySummaryService().buildSummary(source, []).copyWith(
+      dayTitle: '当面问过的一件事',
+      dayNarrative: '你在日记里记下一次谈话。',
+      dayAnchor: original.quote,
+      dayProposal: proposal,
+    ));
+    await tester
+        .pumpWidget(MaterialApp(home: DiaryEditPage(entryId: source.id)));
+    await _settle(tester);
+    expect(find.text('这说的是我'), findsOneWidget);
+
+    final correction =
+        entry('day-corrected-evidence', day, '回看消息，原来那次是在电话里问的。');
+    await _withBackgroundWork(tester, () async {
+      await diaries.saveEntry(correction);
+      await archive.replaceObservations(correction, [
+        ThreadObservation(
+            threadId,
+            type,
+            name,
+            ThreadEvidence.anchor(correction, correction.content,
+                ThreadIncrement.counterExample, '更正询问方式', day),
+            supersedesEvidenceId: original.id),
+      ]);
+    });
+    await _settle(tester);
+    expect(find.text('后来有记录更正了这条证据，待复核'), findsOneWidget);
+    expect(find.text(proposal.claim), findsOneWidget);
+    expect(find.text('这说的是我'), findsNothing);
+  });
+
+  testWidgets(
+      'diary recalls take the user wording from a matching thread without a day proposal',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final date = DateTime.now().add(const Duration(days: 2));
+    final source = DiaryEntry(
+        id: 'intent-recall',
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        content: '她来拿书时，我当面问清了那件事。',
+        location: '',
+        weather: '',
+        temperature: null);
+    await const DiaryRepository().saveEntry(source);
+    const type = NarrativeThreadType.pattern;
+    const name = '当面核对';
+    final threadId = ThreadObservation.idFor(type, name);
+    final archive = const MemoryRepository().threads();
+    await archive.replaceObservations(source, [
+      ThreadObservation(
+          threadId,
+          type,
+          name,
+          ThreadEvidence.anchor(source, source.content,
+              ThreadIncrement.newEvidence, '当面问清', date))
+    ]);
+    await archive.rememberIntent('test-thread-proposal', [threadId], '见面时再问一句',
+        hypothesisKey: '把要问的事留到见面');
+    await tester
+        .pumpWidget(MaterialApp(home: DiaryEditPage(entryId: source.id)));
+    await _settle(tester);
+    expect(find.textContaining('你写下想试试「见面时再问一句」'), findsOneWidget);
+
+    await archive.recordVerdict(
+      proposalId: 'profile-thread-proposal',
+      threadIds: [threadId],
+      proposition: '你可能习惯把要问的事留到见面。',
+      verdict: ProposalVerdict.wrong,
+      hypothesisKey: '把要问的事留到见面',
+    );
+    await _settle(tester);
+    expect(find.textContaining('你写下想试试「见面时再问一句」'), findsNothing);
+  });
+
+  testWidgets(
+      'diary hides stale interpretations while keeping the user’s own line',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final date = DateTime(2026, 7, 3);
+    final original = DiaryEntry(
+        id: 'stale-day-proposal',
+        date: date,
+        createdAt: date,
+        updatedAt: date,
+        content: '我在纸上写下要说的话。',
+        location: '',
+        weather: '',
+        temperature: null);
+    final revised = DiaryEntry.fromJson({
+      ...original.toJson(),
+      'content': '后来只在心里想了一遍。',
+      'updatedAt': date.add(const Duration(minutes: 1)).toIso8601String()
+    });
+    await const DiaryRepository().saveEntry(revised);
+    const preparation = EntrySummaryService();
+    final summary =
+        preparation.buildSummary(original, preparation.buildSegments(original));
+    final proposal = NarrativeProposal.create(
+        scope: 'day:${original.id}',
+        hypothesis: '写下才说得清楚',
+        claim: '写在纸上，可能让你先找到一句有把握的话。',
+        question: '当时你想过给自己一点时间吗？',
+        threadIds: {
+          'notes'
+        },
+        sources: [
+          ThreadEvidence.anchor(original, original.content,
+              ThreadIncrement.newEvidence, '先写下', date)
+        ]);
+    await const EntrySummaryRepository().saveSummary(summary.copyWith(
+        dayTitle: '早先的分析标题',
+        dayNarrative: '你把话留在纸上。',
+        dayAnchor: original.content,
+        dayProposal: proposal,
+        dayUserLine: '我当时只是怕忘记。'));
+    await tester
+        .pumpWidget(MaterialApp(home: DiaryEditPage(entryId: revised.id)));
+    await _settle(tester);
+    expect(find.text('早先的分析标题'), findsNothing);
+    expect(find.text(proposal.question), findsNothing);
+    expect(find.textContaining('我当时只是怕忘记。'), findsOneWidget);
   });
 
   testWidgets('diary reader selects text, pages, and edits at the tapped caret',
@@ -3691,7 +4051,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(paragraph(firstLine).selections, isNotEmpty);
     expect(find.byType(TextField), findsNothing);
-    tester.state<SelectableRegionState>(find.byType(SelectableRegion))
+    tester
+        .state<SelectableRegionState>(find.byType(SelectableRegion))
         .clearSelection();
     await tester.pumpAndSettle();
 
@@ -3879,6 +4240,7 @@ void main() {
         tester, () => const DiaryRepository().listEntries());
 
     expect(entries.single.content, '今天散步后状态恢复。');
+    expect(entries.single.firstSavedAt, isNotNull);
     expect(entries.single.location, '未选择地点');
     expect(jobs.single.entryId, entries.single.id);
     expect(jobs.single.canRun, isTrue);
@@ -5580,8 +5942,10 @@ void main() {
 }
 
 class _ControllableCompanionAnswerService extends CompanionAnswerService {
-  _ControllableCompanionAnswerService({this.interpretations = const []});
+  _ControllableCompanionAnswerService(
+      {this.interpretations = const [], this.proposals = const []});
   final List<String> interpretations;
+  final List<NarrativeProposal> proposals;
   int requests = 0;
 
   final Completer<void> _completer = Completer<void>();
@@ -5607,6 +5971,7 @@ class _ControllableCompanionAnswerService extends CompanionAnswerService {
       followUp: '要不要继续看看这些担心最早从什么时候开始？',
       usedFallback: false,
       interpretations: interpretations,
+      proposals: proposals,
       sources: const [
         CompanionAnswerSource(
           title: '7月3日日记',

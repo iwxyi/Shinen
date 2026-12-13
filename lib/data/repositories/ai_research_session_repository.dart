@@ -90,11 +90,9 @@ class AiResearchSessionRepository {
 
   List<String> _safeStringList(SharedPreferences prefs, String key) {
     try {
-      final value = prefs.get(key);
-      if (value is List<String>) return value;
+      return prefs.getStringList(key) ?? const [];
     } catch (_) {
       return const [];
     }
-    return const [];
   }
 }

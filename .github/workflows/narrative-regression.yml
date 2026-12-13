@@ -1,0 +1,17 @@
+name: Narrative regression
+
+on:
+  pull_request:
+  push:
+
+jobs:
+  flutter-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+      - run: flutter pub get
+      - run: flutter test --no-pub
+      - run: python -m unittest discover -s tool -p test_narrative_quality.py

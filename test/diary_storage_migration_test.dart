@@ -4,25 +4,34 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:trace_stone/data/models/ai_embedding.dart';
+import 'package:trace_stone/data/models/ai_research_session.dart';
 import 'package:trace_stone/data/models/diary_entry.dart';
+import 'package:trace_stone/data/repositories/ai_embedding_repository.dart';
+import 'package:trace_stone/data/repositories/ai_research_session_repository.dart';
 import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/data/repositories/diary_storage.dart';
 import 'package:trace_stone/data/repositories/diary_storage_io.dart';
 import 'package:trace_stone/data/repositories/diary_storage_migration.dart';
+import 'package:trace_stone/data/repositories/sync_preferences.dart'
+    as sync_preferences;
 
 class InterruptedStorage implements DiaryStorage {
   InterruptedStorage(this.delegate);
   final DiaryStorage delegate;
   var batches = 0;
   var reads = 0;
+  var readCalls = 0;
   @override
   Future<String?> read(String key) {
+    readCalls++;
     reads++;
     return delegate.read(key);
   }
 
   @override
   Future<Map<String, String>> readMany(Iterable<String> keys) {
+    readCalls++;
     final requested = keys.toList();
     reads += requested.length;
     return delegate.readMany(requested);
@@ -48,6 +57,123 @@ class InterruptedStorage implements DiaryStorage {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('an initialized snapshot without migration markers preserves diaries',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    const repository = DiaryRepository();
+    final storage = await repository.synchronizationStorage();
+    final date = DateTime(2026, 12, 2);
+    final entry = DiaryEntry(
+      id: 'sample-original',
+      date: date,
+      createdAt: date,
+      updatedAt: date,
+      content: '快照中的日记原文',
+      location: '',
+      weather: '',
+      temperature: null,
+    );
+    await storage.write({
+      'migration.preferences.v2.complete': null,
+      'migration.preferences.cleanup.v1.complete': null,
+      'diary.entries.${entry.id}': jsonEncode(entry.toJson()),
+    });
+    DiaryRepository.useStorageForTesting(storage, alreadyMigrated: true);
+
+    final restored = await repository.listEntriesForMonth(date);
+    expect(restored.single.toJson(), entry.toJson());
+    expect(await storage.read('migration.preferences.v2.complete'), isNull);
+  });
+
+  test('companion history reads session ids after database hydration',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    sync_preferences.SharedPreferences.useDatabaseForTesting = true;
+    addTearDown(
+        () => sync_preferences.SharedPreferences.useDatabaseForTesting = false);
+    const sessions = AiResearchSessionRepository();
+    final started = DateTime.utc(2026, 1, 2);
+    await sessions.saveSession(AiResearchSession(
+      id: 'rehydrated-companion-history',
+      question: '我记下了什么？',
+      startedAt: started,
+      updatedAt: started,
+      state: AiResearchSessionState.completed,
+    ));
+    await sync_preferences.SharedPreferences.flush();
+    SharedPreferences.setMockInitialValues({});
+
+    expect((await sessions.listRecentSessions()).map((session) => session.id),
+        contains('rehydrated-companion-history'));
+  });
+
+  test('startup trash cleanup reads 129 valid records in three batches',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = await const DiaryRepository().synchronizationStorage();
+    final now = DateTime.now();
+    final entry = DiaryEntry(
+      id: 'trash',
+      date: now,
+      createdAt: now,
+      updatedAt: now,
+      content: '保留日记',
+      location: '',
+      weather: '',
+      temperature: null,
+    );
+    final record =
+        jsonEncode({'entry': entry, 'deletedAt': now.toIso8601String()});
+    await storage
+        .write({for (var i = 0; i < 129; i++) 'diary.trash.$i': record});
+    final counted = InterruptedStorage(storage);
+
+    await DiaryRepository(storage: counted).purgeExpiredTrash();
+
+    expect(counted.readCalls, 3);
+    expect(counted.reads, 129);
+    expect(await storage.keysWithPrefix('diary.trash.'), hasLength(129));
+  });
+
+  test('retries vector ownership repair after an interrupted commit', () async {
+    const diaries = DiaryRepository();
+    const embeddings = AiEmbeddingRepository();
+    sync_preferences.SharedPreferences.useDatabaseForTesting = true;
+    addTearDown(
+        () => sync_preferences.SharedPreferences.useDatabaseForTesting = false);
+    const key = 'ai.embeddings.summary:legacy';
+    final record = AiEmbedding(
+      id: 'summary:legacy',
+      entryId: 'legacy',
+      sourceType: AiEmbeddingSourceType.summary,
+      sourceId: 'legacy',
+      modelId: 'test',
+      modelVersion: '1',
+      dimensions: 1,
+      vector: const [0.5],
+      generatedAt: DateTime.utc(2026),
+      textHash: 'original',
+    );
+    SharedPreferences.setMockInitialValues({key: jsonEncode(record.toJson())});
+    final prefs = await sync_preferences.SharedPreferences.getInstance();
+    final storage = await diaries.synchronizationStorage();
+    final interrupted = InterruptedStorage(storage);
+    DiaryRepository.useStorageForTesting(interrupted);
+    await diaries.synchronizationStorage();
+    interrupted.batches = 2;
+
+    await expectLater(embeddings.deleteForEntry('legacy'), throwsStateError);
+    expect(prefs.getString(key), isNotNull);
+    expect(prefs.getBool('ai.embeddingEntryIndex.v1.ready'), isNull);
+
+    await embeddings.deleteForEntry('legacy');
+    expect(prefs.getString(key), isNull);
+    expect(prefs.getBool('ai.embeddingEntryIndex.v1.ready'), isTrue);
+    expect(
+        await storage.read('sync.aux.value.${sync_preferences.cloudKey(key)}'),
+        'null');
+  });
+
   test('archives damaged trash before cleanup without blocking healthy diaries',
       () async {
     final entry = DiaryEntry(
@@ -194,6 +320,20 @@ void main() {
       expect(
           (await repository.getEntryById(entry.id))!.toJson(), entry.toJson());
     }
+    final expectedRows = {
+      for (final entry in entries)
+        'diary.entries.${entry.id}':
+            legacy['diary.entries.${entry.id}'] as String?,
+      'cas.missing': null,
+    };
+    expect(
+        await storage.compareAndWrite(
+            {...expectedRows, 'cas.missing': 'unexpected'},
+            {'cas.probe': 'inconsistent'}),
+        isFalse);
+    expect(await storage.read('cas.probe'), isNull);
+    expect(await storage.compareAndWrite(expectedRows, {'cas.probe': 'ok'}),
+        isTrue);
     expect(await repository.getRecoverySnapshot('draft.with.dots'), isNotNull);
     expect((await repository.listTrashEntries()).single.entry.id, 'old-trash');
     final changed = DiaryEntry.fromJson({

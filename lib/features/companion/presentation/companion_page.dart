@@ -12,11 +12,17 @@ import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/companion_answer.dart';
+import '../../../data/models/diary_entry.dart';
+import '../../../data/models/narrative_proposal.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
+import '../../../data/repositories/diary_change_bus.dart';
+import '../../../data/repositories/diary_repository.dart';
+import '../../../data/repositories/memory_repository.dart';
 import '../../../data/services/companion_answer_service.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
+import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 
 class CompanionPage extends StatefulWidget {
   const CompanionPage({
@@ -48,6 +54,7 @@ class _CompanionPageState extends State<CompanionPage> {
   late final Future<bool> _developerModeFuture = widget.developerModeFuture ??
       const DeveloperSettingsRepository().isDeveloperModeEnabled();
   final _messages = <_ChatMessage>[];
+  Future<Set<String>>? _evidenceReview;
   final _messageKeys = <GlobalKey>[];
   final _arrivingMessages = <GlobalKey>{};
   bool _isSending = false;
@@ -61,6 +68,36 @@ class _CompanionPageState extends State<CompanionPage> {
   List<String> _draftDiaryIds = const [];
   bool _isContextualDraft = false;
   String? _lastStarter;
+
+  void _reviewSavedEvidence() {
+    final proposals = _messages.expand((message) => message.proposals).toList();
+    if (proposals.isEmpty && _evidenceReview == null) return;
+    setState(() {
+      _evidenceReview =
+          proposals.isEmpty ? null : _findStaleProposals(proposals);
+    });
+  }
+
+  Future<Set<String>> _findStaleProposals(
+      List<NarrativeProposal> proposals) async {
+    const diaries = DiaryRepository();
+    final ids = proposals
+        .expand((item) => item.sources.map((source) => source.entryId))
+        .toSet();
+    final entries = {
+      for (final entry in await diaries.getEntriesByIds(ids)) entry.id: entry,
+    };
+    final replaced = await const MemoryRepository()
+        .threads()
+        .proposalsWithReplacedEvidence(proposals, asOf: DateTime.now());
+    return {
+      ...replaced,
+      for (final item in proposals)
+        if (item.sources
+            .any((source) => !source.matches(entries[source.entryId])))
+          item.id,
+    };
+  }
 
   Future<void> _saveChat() async {
     final id = _chatId;
@@ -130,6 +167,7 @@ class _CompanionPageState extends State<CompanionPage> {
       _isUserScrolling = false;
       _autoScrollCancelledByUser = false;
     });
+    _reviewSavedEvidence();
     _scrollWithUserAnchor(userIndex: _messages.length - 1, force: true);
   }
 
@@ -257,6 +295,7 @@ class _CompanionPageState extends State<CompanionPage> {
   @override
   void initState() {
     super.initState();
+    DiaryChangeBus.syncVersion.addListener(_reviewSavedEvidence);
     _addMessage(const _ChatMessage.assistant(
       text: '',
     ));
@@ -289,6 +328,7 @@ class _CompanionPageState extends State<CompanionPage> {
 
   @override
   void dispose() {
+    DiaryChangeBus.syncVersion.removeListener(_reviewSavedEvidence);
     _controller.dispose();
     _composerFocus.dispose();
     _scrollController.dispose();
@@ -347,6 +387,13 @@ class _CompanionPageState extends State<CompanionPage> {
           : await _service.answerInConversation(
               text,
               startingDiaryIds: diaryIds,
+              priorThreadIds: userIndex > 1 &&
+                      !_messages[userIndex - 1].isUser &&
+                      !_messages[userIndex - 1].isError
+                  ? _messages[userIndex - 1].verifiedThreadIds
+                  : const [],
+              priorThreadContext:
+                  userIndex > 1 ? _messages[userIndex - 1].threadContext : null,
               history: [
                 for (final message in _messages.getRange(1, userIndex))
                   if (!message.isError)
@@ -364,10 +411,14 @@ class _CompanionPageState extends State<CompanionPage> {
           followUp: answer.followUp,
           sources: answer.sources,
           interpretations: answer.interpretations,
+          proposals: answer.proposals,
+          threadIds: answer.threadIds,
+          threadContext: answer.threadContext,
           usedFallback: answer.usedFallback,
           researchSteps: answer.researchSteps,
         );
       });
+      _reviewSavedEvidence();
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
@@ -599,6 +650,7 @@ class _CompanionPageState extends State<CompanionPage> {
                                 ? _messages[index - 1].text
                                 : null,
                             developerMode: developerMode,
+                            evidenceReview: _evidenceReview,
                             onInterpretationReply:
                                 _isSending ? null : _startDraft,
                           ),
@@ -661,10 +713,16 @@ class _ChatMessage {
               'type': source.sourceType,
               'id': source.sourceId,
               if (source.diaryDate != null) 'date': source.diaryDate,
-              if (source.originalExcerpt != null) 'excerpt': source.originalExcerpt,
+              if (source.originalExcerpt != null)
+                'excerpt': source.originalExcerpt,
             },
         ],
         if (interpretations.isNotEmpty) 'interpretations': interpretations,
+        if (proposals.isNotEmpty)
+          'proposals': proposals.map((item) => item.toJson()).toList(),
+        if (threadIds.isNotEmpty) 'threadIds': threadIds,
+        if (threadContext case final context?)
+          'threadContext': context.toJson(),
       };
 
   factory _ChatMessage.fromJson(Map<String, dynamic> data) => _ChatMessage(
@@ -693,6 +751,13 @@ class _ChatMessage {
         interpretations: data['interpretations'] is List
             ? (data['interpretations'] as List).whereType<String>().toList()
             : const [],
+        proposals: (data['proposals'] as List? ?? [])
+            .map(NarrativeProposal.tryFromJson)
+            .whereType<NarrativeProposal>()
+            .toList(),
+        threadIds:
+            (data['threadIds'] as List? ?? []).whereType<String>().toList(),
+        threadContext: CompanionThreadContext.fromJson(data['threadContext']),
       );
   const _ChatMessage({
     required this.text,
@@ -700,6 +765,9 @@ class _ChatMessage {
     this.followUp = '',
     this.sources = const [],
     this.interpretations = const [],
+    this.proposals = const [],
+    this.threadIds = const [],
+    this.threadContext,
     this.usedFallback = false,
     this.researchSteps = const [],
     this.thinkingHints = const [],
@@ -715,6 +783,9 @@ class _ChatMessage {
     String followUp = '',
     List<CompanionAnswerSource> sources = const [],
     List<String> interpretations = const [],
+    List<NarrativeProposal> proposals = const [],
+    List<String> threadIds = const [],
+    CompanionThreadContext? threadContext,
     bool usedFallback = false,
     List<CompanionResearchStep> researchSteps = const [],
     List<String> thinkingHints = const [],
@@ -726,6 +797,9 @@ class _ChatMessage {
           followUp: followUp,
           sources: sources,
           interpretations: interpretations,
+          proposals: proposals,
+          threadIds: threadIds,
+          threadContext: threadContext,
           usedFallback: usedFallback,
           researchSteps: researchSteps,
           thinkingHints: thinkingHints,
@@ -738,6 +812,12 @@ class _ChatMessage {
   final String followUp;
   final List<CompanionAnswerSource> sources;
   final List<String> interpretations;
+  final List<NarrativeProposal> proposals;
+  final List<String> threadIds;
+  final CompanionThreadContext? threadContext;
+  List<String> get verifiedThreadIds => threadIds.isNotEmpty
+      ? threadIds
+      : proposals.expand((item) => item.threadIds).toSet().toList();
   final bool usedFallback;
   final List<CompanionResearchStep> researchSteps;
   final List<String> thinkingHints;
@@ -782,12 +862,14 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.question,
     required this.developerMode,
+    required this.evidenceReview,
     this.onInterpretationReply,
   });
 
   final _ChatMessage message;
   final String? question;
   final bool developerMode;
+  final Future<Set<String>>? evidenceReview;
   final ValueChanged<String>? onInterpretationReply;
 
   @override
@@ -917,6 +999,7 @@ class _MessageBubble extends StatelessWidget {
                       message: message,
                       question: question,
                       developerMode: developerMode,
+                      evidenceReview: evidenceReview,
                     ),
             ),
           ),
@@ -932,22 +1015,26 @@ class _MessageContent extends StatelessWidget {
     required this.message,
     required this.question,
     required this.developerMode,
+    required this.evidenceReview,
   });
 
   final _ChatMessage message;
   final String? question;
   final bool developerMode;
+  final Future<Set<String>>? evidenceReview;
 
   Future<void> _copyAnswer(BuildContext context) async {
     final excerpts = {
       for (final step in message.researchSteps)
         for (final item in step.evidence)
           if (item.sourceId != null && item.summary.trim().isNotEmpty)
-            formatAiSourceId(item.sourceType ?? '', item.sourceId!): item.summary,
+            formatAiSourceId(item.sourceType ?? '', item.sourceId!):
+                item.summary,
     };
     final citations = <String>[];
     for (final source in message.sources) {
-      final id = formatAiSourceId(source.sourceType ?? '', source.sourceId ?? '');
+      final id =
+          formatAiSourceId(source.sourceType ?? '', source.sourceId ?? '');
       final date = source.diaryDate;
       final title = '- ${source.title}'
           '${date == null || source.title.contains(date) ? '' : ' · $date'}'
@@ -975,16 +1062,43 @@ class _MessageContent extends StatelessWidget {
         .map((step) => step.developerDetail.trim())
         .where((detail) => detail.isNotEmpty)
         .join('\n');
+    final structured = <String, Map<String, dynamic>>{};
+    for (final step in message.researchSteps) {
+      try {
+        final value = jsonDecode(step.developerDetail);
+        if (value is Map<String, dynamic> && value['route'] is String) {
+          structured[value['route'] == 'threadState'
+              ? 'thread_state'
+              : 'trace'] = value;
+        }
+      } on FormatException {
+        // Plain text diagnostics are already included in the readable copy.
+      }
+    }
     final sections = [
       if (question != null) '问题\n$question',
       '回答\n${message.text}',
+      for (final proposal in message.proposals)
+        [
+          proposal.claim,
+          if (proposal.counterSearchNote case final note?) note,
+          if (proposal.evidenceBoundary case final boundary?) boundary,
+          proposal.question
+        ].join('\n'),
       if (message.followUp.isNotEmpty) '追问\n${message.followUp}',
       if (message.usedFallback) '本地检索回答',
       if (message.interpretations.isNotEmpty)
         '可回应的解释\n${message.interpretations.map((text) => '- $text').join('\n')}',
       if (citations.isNotEmpty) '引用来源\n\n${citations.join('\n\n')}',
-      if (message.usedFallback && diagnostics.isNotEmpty)
-        '检索诊断\n$diagnostics',
+      if (diagnostics.isNotEmpty) '检索诊断\n$diagnostics',
+      narrativeEvidenceCopyBlock({
+        if (question != null) 'question': question,
+        'answer': message.text,
+        'follow_up': message.followUp,
+        'used_fallback': message.usedFallback,
+        'proposals': message.proposals.map((item) => item.toJson()).toList(),
+        ...structured,
+      }),
     ];
     var status = '已复制问答';
     try {
@@ -1003,6 +1117,39 @@ class _MessageContent extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SimpleMarkdownText(text: message.text),
+        for (final proposal in message.proposals) ...[
+          const SizedBox(height: 14),
+          Text(proposal.claim),
+          for (final anchor in proposal.sources)
+            ListTile(
+              dense: true,
+              title: DiaryPreviewLink(
+                  entryId: anchor.entryId, title: '「${anchor.quote}」'),
+              subtitle: Text(proposal.counterEvidenceIds.contains(anchor.id)
+                  ? '反例 · ${DiaryEntry.dateKey(anchor.date)}'
+                  : '支持线索 · ${DiaryEntry.dateKey(anchor.date)}'),
+            ),
+          if (proposal.counterSearchNote case final note?)
+            Text(note, style: theme.textTheme.bodySmall),
+          if (proposal.evidenceBoundary case final boundary?)
+            Text(boundary, style: theme.textTheme.bodySmall),
+          Text(proposal.question),
+          FutureBuilder<Set<String>>(
+            future: evidenceReview,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) return const Text('暂时无法核对这一读法的原文');
+              if (snapshot.connectionState != ConnectionState.done ||
+                  !snapshot.hasData) return const SizedBox.shrink();
+              if (snapshot.data!.contains(proposal.id)) {
+                return Text('原文有变化，这条读法待复核', style: theme.textTheme.bodySmall);
+              }
+              return NarrativeVerdictActions(
+                key: ValueKey(proposal.id),
+                proposal: proposal,
+              );
+            },
+          ),
+        ],
         if (message.followUp.isNotEmpty) ...[
           const SizedBox(height: 10),
           SimpleMarkdownText(text: '**${message.followUp}**'),

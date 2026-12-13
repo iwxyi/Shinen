@@ -10,11 +10,13 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../ai_insight/presentation/summary_copy_button.dart';
+import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 import '../../diary/presentation/diary_edit_page.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_entry.dart';
+import '../../../data/models/narrative_proposal.dart';
 import '../../../data/models/period_summary.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
@@ -1634,11 +1636,13 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     super.initState();
     _future = _load();
     AiAnalysisQueueBus.version.addListener(_refreshFromQueue);
+    DiaryChangeBus.syncVersion.addListener(_refreshFromQueue);
   }
 
   @override
   void dispose() {
     AiAnalysisQueueBus.version.removeListener(_refreshFromQueue);
+    DiaryChangeBus.syncVersion.removeListener(_refreshFromQueue);
     super.dispose();
   }
 
@@ -1661,20 +1665,54 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
             .getUserCorrection('period:${summary.id}');
     final versions =
         summary?.passageSourceVersions ?? const <String, DateTime>{};
-    final current = {
-      if (versions.isNotEmpty)
-        for (final entry
-            in await const DiaryRepository().getEntriesByIds(versions.keys))
-          entry.id: entry.updatedAt,
+    final proposals = summary?.narrativeProposals.toList() ?? const [];
+    final sourceIds = {
+      ...versions.keys,
+      for (final proposal in proposals)
+        for (final source in proposal.sources) source.entryId,
     };
+    final current = {
+      if (sourceIds.isNotEmpty)
+        for (final entry
+            in await const DiaryRepository().getEntriesByIds(sourceIds))
+          entry.id: entry,
+    };
+    final evidenceByThread = summary?.crossingEvidenceByThread;
+    if (evidenceByThread != null) {
+      for (final proposal in proposals) {
+        for (final id in proposal.threadIds) {
+          evidenceByThread.putIfAbsent(id, () => []).addAll(proposal.sources);
+        }
+      }
+    }
+    final archive = const MemoryRepository().threads();
+    final replaced = evidenceByThread == null
+        ? const <String, Set<String>>{}
+        : await archive.replacedEvidenceByThread(evidenceByThread,
+            asOf: DateTime.now());
+    final changedEndings = summary == null
+        ? const <String>{}
+        : await archive.proposalsWithChangedEndings(summary.proposalUserEndings,
+            asOf: summary.endDate);
     return _PeriodSummaryCardData(
       summary: summary,
       status: status,
       job: job,
       userNote: note?.summary ?? '',
+      replacedEvidence: replaced,
+      staleProposals: {
+        ...changedEndings,
+        for (final proposal in proposals)
+          if (proposal.sources.any((source) =>
+              !source.matches(current[source.entryId]) ||
+              proposal.threadIds
+                  .any((id) => replaced[id]?.contains(source.id) == true)))
+            proposal.id,
+      },
       staleSources: versions.entries
           .where((entry) =>
-              current[entry.key]?.isAtSameMomentAs(entry.value) != true)
+              current[entry.key]?.updatedAt.isAtSameMomentAs(entry.value) !=
+              true)
           .map((entry) => entry.key)
           .toSet(),
     );
@@ -1801,6 +1839,15 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
       builder: (context, snapshot) {
         final data = snapshot.data;
         final summary = data?.summary;
+        List<Widget> verdictActions(NarrativeProposal proposal) => [
+              Text(proposal.question),
+              if (data?.staleProposals.contains(proposal.id) == true)
+                Text('证据有变化，这条读法待复核',
+                    style: Theme.of(context).textTheme.bodySmall)
+              else if (snapshot.connectionState == ConnectionState.done)
+                NarrativeVerdictActions(
+                    key: ValueKey(proposal.id), proposal: proposal),
+            ];
         if (summary == null) {
           final title =
               widget.type == PeriodSummaryType.month ? '月度总结' : '年度总结';
@@ -1864,7 +1911,8 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                             style: _quietIconButtonStyle(context),
                             buildText: () => periodSummaryCopyText(summary,
                                 update: updateMessage,
-                                userNote: data?.userNote ?? ''),
+                                userNote: data?.userNote ?? '',
+                                status: data?.status),
                           ),
                         IconButton(
                           tooltip: '重新生成$title',
@@ -1900,11 +1948,44 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                       ),
                     if (!_collapsed) ...[
                       const SizedBox(height: 12),
+                      if (summary.generator.startsWith('local-fallback'))
+                        Text(
+                            summary.generator == 'local-fallback-evidence-v2'
+                                ? '快速整理（等待跨期线索）'
+                                : '快速整理（AI 精读暂不可用）',
+                            style: Theme.of(context).textTheme.titleSmall),
+                      for (final line in summary.previousContext)
+                        Text('上一次回望留下一句：「$line」'),
+                      for (final continuation
+                          in summary.annualContinuations) ...[
+                        Text(continuation.text),
+                        Text(
+                            '${continuation.firstSeen} 至 ${continuation.lastSeen}',
+                            style: Theme.of(context).textTheme.bodySmall),
+                        if (continuation.proposal case final proposal?)
+                          ...verdictActions(proposal),
+                        Wrap(spacing: 8, children: [
+                          for (final (index, id)
+                              in continuation.entryIds.indexed)
+                            DiaryPreviewLink(
+                                entryId: id,
+                                title: data?.staleSources.contains(id) == true
+                                    ? '待复核 · 前情原文 ${index + 1}'
+                                    : '前情原文 ${index + 1}'),
+                        ]),
+                        const SizedBox(height: 8),
+                      ],
                       if (summary.passages.isEmpty)
                         Text(summary.brief)
                       else
-                        for (final passage in summary.passages) ...[
+                        for (final passage in summary.visiblePassages) ...[
                           Text(passage.text),
+                          if (passage.evidenceLevel.isNotEmpty)
+                            Text(passage.evidenceLevel == 'direct'
+                                ? '原文支持'
+                                : '候选推测'),
+                          if (passage.proposal case final proposal?)
+                            ...verdictActions(proposal),
                           Wrap(spacing: 8, children: [
                             for (final (index, id) in passage.entryIds.indexed)
                               DiaryPreviewLink(
@@ -1990,6 +2071,24 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                             child: Text(line),
                           ),
                       ],
+                      if (summary.threadCrossings.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Text('线索交叉',
+                            style: Theme.of(context).textTheme.titleSmall),
+                        for (final crossing in summary.threadCrossings) ...[
+                          const SizedBox(height: 6),
+                          Text(crossing.text),
+                          Wrap(spacing: 8, children: [
+                            for (final id in crossing.entryIds)
+                              DiaryPreviewLink(
+                                entryId: id,
+                                title:
+                                    '${data?.crossingNeedsReview(crossing, id) == true ? '待复核 · ' : ''}'
+                                    '${DiaryEntry.dateKey(crossing.evidence.firstWhere((item) => item.entryId == id).date)}',
+                              ),
+                          ]),
+                        ],
+                      ],
                       if (summary.stoneHighlights.isNotEmpty) ...[
                         const SizedBox(height: 12),
                         Text('成长线索',
@@ -2003,11 +2102,16 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                       ],
                       if (summary.outlook.isNotEmpty) ...[
                         const SizedBox(height: 12),
-                        Text('接下来',
+                        Text(
+                            summary.generator == 'ai-thread-v2'
+                                ? '留一个问题'
+                                : '接下来',
                             style: Theme.of(context).textTheme.titleSmall),
                         const SizedBox(height: 6),
                         Text(summary.outlook),
                       ],
+                      if (summary.evidenceBoundary.isNotEmpty)
+                        Text(summary.evidenceBoundary),
                       if (data?.userNote.isNotEmpty == true) ...[
                         const SizedBox(height: 12),
                         Text(data!.userNote),
@@ -2063,6 +2167,8 @@ class _PeriodSummaryCardData {
     this.status,
     this.job,
     this.staleSources = const {},
+    this.replacedEvidence = const {},
+    this.staleProposals = const {},
     this.userNote = '',
   });
 
@@ -2070,7 +2176,13 @@ class _PeriodSummaryCardData {
   final PeriodSummaryStatus? status;
   final AiAnalysisJob? job;
   final Set<String> staleSources;
+  final Map<String, Set<String>> replacedEvidence;
+  final Set<String> staleProposals;
   final String userNote;
+
+  bool crossingNeedsReview(PeriodThreadCrossing crossing, String entryId) =>
+      staleSources.contains(entryId) ||
+      crossing.replacedEntryIds(replacedEvidence).contains(entryId);
 
   bool get isActive =>
       job != null &&

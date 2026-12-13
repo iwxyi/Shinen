@@ -7,9 +7,12 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart' as journal;
 import 'package:image_picker/image_picker.dart';
 import 'package:trace_stone/data/models/diary_attachment.dart';
 import 'package:trace_stone/data/models/diary_entry.dart';
+import 'package:trace_stone/data/models/narrative_thread.dart';
 import 'package:trace_stone/data/models/webdav_config.dart';
 import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/data/repositories/diary_media_store.dart';
+import 'package:trace_stone/data/repositories/diary_storage_backend.dart';
+import 'package:trace_stone/data/repositories/memory_repository.dart';
 import 'package:trace_stone/data/repositories/webdav_config_repository.dart';
 import 'package:trace_stone/data/services/webdav_client_port.dart';
 import 'package:trace_stone/data/services/webdav_sync_service.dart';
@@ -20,6 +23,35 @@ import 'package:trace_stone/data/repositories/diary_storage_io.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('import and incremental bootstrap each read 129 bodies in three calls',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = _DiaryReadCounts(
+        await const DiaryRepository().synchronizationStorage());
+    final diary = DiaryRepository(storage: storage);
+    final remote = _ConditionalFake();
+    final config =
+        WebDavConfigRepository(secretStore: _MemoryWebDavSecretStore());
+    await config.saveConfig(_config());
+    final sync = WebDavSyncService(
+      diaryRepository: diary,
+      configRepository: config,
+      mediaRepository: _FakeDiaryMediaStore(),
+      clientFactory: _FakeWebDavClientFactory(remote),
+    );
+    await diary.saveImportedEntries(List.generate(
+        129,
+        (index) => _entry(
+            id: 'boot-$index',
+            content: '首次同步 $index',
+            updatedAt: DateTime.utc(2026))));
+    expect(storage.entryReads, [64, 64, 1]);
+    storage.entryReads.clear();
+
+    expect(await sync.synchronize(), isEmpty);
+    expect(storage.entryReads, [64, 64, 1]);
+  });
+
   test(
       'auxiliary sync batches, resumes, deletes, rejects conflicts and downloads without uploading',
       () async {
@@ -73,6 +105,28 @@ void main() {
     await DiaryRepository(storage: a).saveImportedEntries([
       _entry(id: 'entry', content: 'diary', updatedAt: DateTime(2026, 1, 1))
     ]);
+    final diariesA = DiaryRepository(storage: a);
+    final archiveA = const MemoryRepository().threads(diaries: diariesA);
+    final source = (await diariesA.getEntryById('entry'))!;
+    const theme = '写作记录';
+    final threadId = ThreadObservation.idFor(NarrativeThreadType.event, theme);
+    final evidence = ThreadEvidence.anchor(
+        source, 'diary', ThreadIncrement.newEvidence, '原文', source.date);
+    expect(
+        await archiveA.replaceObservations(source, [
+          ThreadObservation(
+              threadId, NarrativeThreadType.event, theme, evidence),
+        ]),
+        isTrue);
+    final verdict = await archiveA.recordVerdict(
+        proposalId: 'proposal',
+        threadIds: [threadId],
+        proposition: '先留下写作片段可能对你有帮助。',
+        verdict: ProposalVerdict.overstated,
+        hypothesisKey: '留住写作片段的理由',
+        note: '这只是偶尔记录。');
+    await archiveA.rememberIntent('proposal', [threadId], '想先保留草稿',
+        hypothesisKey: '留住写作片段的理由');
     var prefs = await journal.SharedPreferences.getInstance();
     for (var i = 0; i < 75; i++) {
       await prefs.setString('ai.entrySummaries.$i', 'summary-$i');
@@ -126,7 +180,7 @@ void main() {
     expect(inspection.first.items, contains(('摘要与总结', '75 / 75 项')));
     expect(inspection.first.items, contains(('搜索数据', '1 / 1 项')));
     expect(inspection.first.items, contains(('纪念日', '1 / 1 项')));
-    expect(inspection.first.items, contains(('记忆', '1 / 1 项')));
+    expect(inspection.first.items, contains(('记忆', '4 / 4 项')));
     expect(remote.files, beforeInspection);
     expect(remote.reads.any((path) => path.contains("/objects/")), isFalse);
 
@@ -141,6 +195,24 @@ void main() {
     expect(prefs.getStringList('calendar.memories.index'), ['birthday']);
     expect(prefs.getString('ai.embeddings.vector'), contains('dimensions'));
     expect(prefs.getString('memory.entries.memory'), 'remember');
+    final diariesB = DiaryRepository(storage: b);
+    final archiveB = const MemoryRepository().threads(diaries: diariesB);
+    final recovered =
+        (await archiveB.archive(asOf: DateTime(2026, 1, 2))).single;
+    expect(recovered.chain.single.evidence.id, evidence.id);
+    expect(recovered.verdicts.single.id, verdict.id);
+    expect(recovered.verdicts.single.note, '这只是偶尔记录。');
+    expect(recovered.verdicts.single.hypothesisKey, '留住写作片段的理由');
+    final intents =
+        await archiveB.relatedIntents({threadId}, before: DateTime(2100));
+    expect(intents.single.text, '想先保留草稿');
+    expect(intents.single.hypothesisKey, '留住写作片段的理由');
+    final snapshot = await diariesB.exportAuxiliaryRecords();
+    expect(snapshot.keys.where((key) => key.startsWith(narrativeArchivePrefix)),
+        hasLength(3));
+    await diariesB.restoreAuxiliaryRecords(const {}, replaceExisting: true);
+    expect((await diariesB.exportAuxiliaryRecords()).keys,
+        containsAll(snapshot.keys));
     await activate('a', a);
     prefs = await journal.SharedPreferences.getInstance();
     await prefs.setString('ai.entrySummaries.0', 'changed-A');
@@ -154,7 +226,7 @@ void main() {
     await second.synchronize();
     inspection = await second.inspectBackup();
     expect(inspection.first.items, contains(('摘要与总结', '75 / 75 项')));
-    expect(inspection.first.items.any((row) => row.$1 == '记忆'), isFalse);
+    expect(inspection.first.items, contains(('记忆', '3 / 3 项')));
 
     prefs = await journal.SharedPreferences.getInstance();
     expect(prefs.getString('ai.entrySummaries.0'), 'changed-A');
@@ -179,6 +251,41 @@ void main() {
     await second.synchronize();
     expect(remote.files.map((key, value) => MapEntry(key, base64Encode(value))),
         before);
+
+    // Simulate upgrading a device which wrote archive rows before they were journaled.
+    await activate('a', a);
+    final endingKey = '${narrativeArchivePrefix}endings.v2.$threadId';
+    await a.database.insert('records', {
+      'key': endingKey,
+      'value': DateTime(2026, 1, 2).toIso8601String(),
+    });
+    await a.write({'sync.aux.threadArchive.v2.initialized': null});
+    await first.synchronize();
+    await activate('b', b);
+    await second.synchronize();
+    final afterUpgrade =
+        (await archiveB.archive(asOf: DateTime(2026, 1, 3))).single;
+    expect(afterUpgrade.manuallyEnded, isTrue);
+
+    await activate('a', a);
+    final corrected = _entry(
+        id: 'correction',
+        content: '此前记错了，草稿已经找到了。',
+        updatedAt: DateTime(2026, 1, 4));
+    await diariesA.saveImportedEntries([corrected]);
+    final newEvidence = ThreadEvidence.anchor(corrected, corrected.content,
+        ThreadIncrement.stateChange, '纠正草稿状态', corrected.date);
+    await archiveA.replaceObservations(corrected, [
+      ThreadObservation(threadId, NarrativeThreadType.event, theme, newEvidence,
+          supersedesEvidenceId: evidence.id),
+    ]);
+    await first.synchronize();
+    await activate('b', b);
+    await second.synchronize();
+    final afterCorrection =
+        (await archiveB.archive(asOf: DateTime(2026, 1, 5))).single;
+    expect(afterCorrection.chain.first.validity, EvidenceValidity.superseded);
+    expect(afterCorrection.chain.first.supersededBy, newEvidence.id);
   });
 
   test(
@@ -366,6 +473,44 @@ void main() {
     });
     expect(await b.getEntryById('shared'), isNull);
   });
+}
+
+class _DiaryReadCounts implements DiaryStorage {
+  _DiaryReadCounts(this.delegate);
+
+  final DiaryStorage delegate;
+  final entryReads = <int>[];
+
+  @override
+  Future<String?> read(String key) {
+    if (key.startsWith('diary.entries.')) entryReads.add(1);
+    return delegate.read(key);
+  }
+
+  @override
+  Future<Map<String, String>> readMany(Iterable<String> keys) {
+    final page = keys.toList(growable: false);
+    final entries =
+        page.where((key) => key.startsWith('diary.entries.')).length;
+    if (entries != 0) entryReads.add(entries);
+    return delegate.readMany(page);
+  }
+
+  @override
+  Future<List<String>> keysWithPrefix(String prefix) =>
+      delegate.keysWithPrefix(prefix);
+
+  @override
+  Future<Map<String, String>> dates(String start, String end) =>
+      delegate.dates(start, end);
+
+  @override
+  Future<bool> compareAndWrite(
+          Map<String, String?> expected, Map<String, String?> changes) =>
+      delegate.compareAndWrite(expected, changes);
+
+  @override
+  Future<void> write(Map<String, String?> changes) => delegate.write(changes);
 }
 
 WebDavConfig _config() => const WebDavConfig(

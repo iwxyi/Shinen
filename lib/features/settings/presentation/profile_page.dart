@@ -22,6 +22,7 @@ import '../../../data/services/ai_user_profile_service.dart';
 import '../../../data/models/memory_entry.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
+import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 import '../../../data/services/webdav_auto_sync.dart';
 import '../../../data/services/webdav_sync_service.dart';
 
@@ -57,6 +58,7 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     widget.activity?.addListener(_activityChanged);
     AiAnalysisQueueBus.version.addListener(_scheduleDynamicRefresh);
     DiaryChangeBus.version.addListener(_scheduleDynamicRefresh);
+    DiaryChangeBus.syncVersion.addListener(_scheduleDynamicRefresh);
     _refreshNow();
   }
 
@@ -89,6 +91,7 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     _refreshDebounce?.cancel();
     AiAnalysisQueueBus.version.removeListener(_scheduleDynamicRefresh);
     DiaryChangeBus.version.removeListener(_scheduleDynamicRefresh);
+    DiaryChangeBus.syncVersion.removeListener(_scheduleDynamicRefresh);
     if (_routeSubscribed) appRouteObserver.unsubscribe(this);
     super.dispose();
   }
@@ -436,7 +439,7 @@ class _ProfileAiToolsCard extends StatelessWidget {
           const Divider(height: 1, indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.psychology_alt_outlined),
-            title: const Text('AI 记忆'),
+            title: const Text('线索档案'),
             trailing: Row(mainAxisSize: MainAxisSize.min, children: [
               if (memoryCount != null) ...[
                 Text('$memoryCount 条',
@@ -527,8 +530,12 @@ class _UserProfileCard extends StatelessWidget {
         _dateLabel(observation.from),
         if (observation.from != observation.through)
           _dateLabel(observation.through),
-        if (observation.sourceIds
-            .any((id) => state?.staleSourceIds.contains(id) == true))
+        if (observation.lastSupportingDate case final date?)
+          '最后印证 ${_dateLabel(date)}',
+        if (state?.replacedProposalIds.contains(observation.proposal?.id) ==
+            true)
+          '后来的日记纠正了这条证据，待复核'
+        else if (state?.needsReview(observation) == true)
           '来源有变化，待复核'
         else if (state?.needsRecentEvidence(observation) == true)
           '缺少近期印证',
@@ -564,6 +571,16 @@ class _UserProfileCard extends StatelessWidget {
           '${observation.text}\n'
               '${_observationDetails(observation, state).join(' · ')}\n'
               '来源日记 ${sourceIds(observation.sourceIds)}',
+      narrativeEvidenceCopyBlock({
+        'profile': {
+          'created_at': profile.createdAt.toIso8601String(),
+          'updated_at': profile.updatedAt.toIso8601String(),
+          'observations':
+              profile.profileObservations.map((item) => item.toJson()).toList(),
+          if (profile.profileAffirmation case final value?)
+            'affirmation': value.toJson(),
+        },
+      }),
     ].where((line) => line.isNotEmpty).join('\n\n');
 
     var status = '已复制用户画像';
@@ -583,8 +600,7 @@ class _UserProfileCard extends StatelessWidget {
       profile.profileObservations
           .where((observation) =>
               observation.portrait != null &&
-              !observation.sourceIds
-                  .any((id) => state?.staleSourceIds.contains(id) == true))
+              state?.needsReview(observation) != true)
           .take(5)
           .toList();
 
@@ -595,9 +611,16 @@ class _UserProfileCard extends StatelessWidget {
   List<String> _portraitParagraphs(ProfilePortrait portrait) => [
         portrait.scene,
         '“${portrait.quote}”',
-        portrait.meaning,
-        portrait.tension,
+        portrait.possibleProtection.isEmpty
+            ? portrait.meaning
+            : portrait.possibleProtection,
+        portrait.possibleCost.isEmpty
+            ? portrait.tension
+            : portrait.possibleCost,
         portrait.counterpoint,
+        if (portrait.counterCondition.isNotEmpty &&
+            portrait.counterCondition != portrait.counterpoint)
+          portrait.counterCondition,
         portrait.question,
       ];
 
@@ -669,10 +692,11 @@ class _UserProfileCard extends StatelessWidget {
               else ...[
                 if (portraits.isEmpty)
                   for (final observation in profile.profileObservations)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Text(observation.text),
-                    ),
+                    if (state?.needsReview(observation) != true)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: Text(observation.text),
+                      ),
                 for (final current in [false, true])
                   if (portraits
                       .any((item) => _isCurrentPhase(item) == current)) ...[
@@ -691,27 +715,39 @@ class _UserProfileCard extends StatelessWidget {
                                 padding: const EdgeInsets.only(bottom: 8),
                                 child: Text(paragraph),
                               ),
-                            PopupMenuButton<String>(
-                              tooltip: '回应这段侧面像',
-                              onSelected: (choice) {
-                                if (choice == 'confirm') {
-                                  onConfirmObservation(observation);
-                                } else {
-                                  onReviseObservation(observation);
-                                }
-                              },
-                              itemBuilder: (_) => const [
-                                PopupMenuItem(
-                                    value: 'confirm', child: Text('说得对')),
-                                PopupMenuItem(
-                                    value: 'disagree', child: Text('不太对')),
-                                PopupMenuItem(value: 'add', child: Text('补充')),
-                              ],
-                            ),
+                            if (state?.needsRecentEvidence(observation) == true)
+                              const Text('这条最近没有新的证据'),
+                            if (observation.proposal case final proposal?)
+                              NarrativeVerdictActions(proposal: proposal)
+                            else
+                              PopupMenuButton<String>(
+                                tooltip: '回应这段侧面像',
+                                onSelected: (choice) {
+                                  if (choice == 'confirm') {
+                                    onConfirmObservation(observation);
+                                  } else {
+                                    onReviseObservation(observation);
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                      value: 'confirm', child: Text('说得对')),
+                                  PopupMenuItem(
+                                      value: 'disagree', child: Text('不太对')),
+                                  PopupMenuItem(
+                                      value: 'add', child: Text('补充')),
+                                ],
+                              ),
                           ],
                         ),
                       ),
                   ],
+                if (profile.profileAffirmation case final source?
+                    when state?.affirmationNeedsReview != true)
+                  DiaryPreviewLink(
+                    title: '你曾写下「${source.quote}」',
+                    entryId: source.entryId,
+                  ),
                 ExpansionTile(
                   title: const Text('查看观察依据与原文'),
                   tilePadding: EdgeInsets.zero,

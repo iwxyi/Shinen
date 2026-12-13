@@ -1,3 +1,6 @@
+import 'narrative_proposal.dart';
+import 'narrative_thread.dart';
+
 enum MemorySourceStatus { current, unverified, needsReview }
 
 enum ProfileObservationKind {
@@ -18,6 +21,7 @@ class ProfileObservation {
     this.userConfirmed = false,
     this.correctionId,
     this.portrait,
+    this.proposal,
   });
 
   final String text;
@@ -29,6 +33,18 @@ class ProfileObservation {
   final bool userConfirmed;
   final String? correctionId;
   final ProfilePortrait? portrait;
+  final NarrativeProposal? proposal;
+
+  DateTime? get lastSupportingDate {
+    final candidate = proposal;
+    if (candidate == null) return null;
+    DateTime? latest;
+    for (final source in candidate.sources) {
+      if (candidate.counterEvidenceIds.contains(source.id)) continue;
+      if (latest == null || source.date.isAfter(latest)) latest = source.date;
+    }
+    return latest;
+  }
 
   Map<String, dynamic> toJson() => {
         'text': text,
@@ -40,6 +56,7 @@ class ProfileObservation {
         if (userConfirmed) 'userConfirmed': true,
         if (correctionId != null) 'correctionId': correctionId,
         if (portrait != null) 'portrait': portrait!.toJson(),
+        if (proposal case final candidate?) 'proposal': candidate.toJson(),
       };
 
   static ProfileObservation? fromJson(Object? value) {
@@ -76,7 +93,8 @@ class ProfileObservation {
         correctionId: value['correctionId'] is String
             ? value['correctionId'] as String
             : null,
-        portrait: ProfilePortrait.fromJson(value['portrait']));
+        portrait: ProfilePortrait.fromJson(value['portrait']),
+        proposal: NarrativeProposal.tryFromJson(value['proposal']));
   }
 }
 
@@ -91,6 +109,11 @@ class ProfilePortrait {
     required this.quoteSourceId,
     required this.counterQuote,
     required this.counterSourceId,
+    this.emotion = '',
+    this.need = '',
+    this.possibleProtection = '',
+    this.possibleCost = '',
+    this.counterCondition = '',
     this.stage = '',
     this.currentPhase = false,
   });
@@ -104,6 +127,11 @@ class ProfilePortrait {
   final String quoteSourceId;
   final String counterQuote;
   final String counterSourceId;
+  final String emotion;
+  final String need;
+  final String possibleProtection;
+  final String possibleCost;
+  final String counterCondition;
   final String stage;
   final bool currentPhase;
 
@@ -117,6 +145,12 @@ class ProfilePortrait {
         'quoteSourceId': quoteSourceId,
         'counterQuote': counterQuote,
         'counterSourceId': counterSourceId,
+        if (emotion.isNotEmpty) 'emotion': emotion,
+        if (need.isNotEmpty) 'need': need,
+        if (possibleProtection.isNotEmpty)
+          'possibleProtection': possibleProtection,
+        if (possibleCost.isNotEmpty) 'possibleCost': possibleCost,
+        if (counterCondition.isNotEmpty) 'counterCondition': counterCondition,
         'stage': stage,
         'currentPhase': currentPhase,
       };
@@ -148,6 +182,11 @@ class ProfilePortrait {
       quoteSourceId: text('quoteSourceId'),
       counterQuote: text('counterQuote'),
       counterSourceId: text('counterSourceId'),
+      emotion: text('emotion'),
+      need: text('need'),
+      possibleProtection: text('possibleProtection'),
+      possibleCost: text('possibleCost'),
+      counterCondition: text('counterCondition'),
       stage: const {'萌芽', '活跃', '转折', '沉寂', '回响'}.contains(stage) ? stage : '',
       currentPhase: value['currentPhase'] == true,
     );
@@ -172,6 +211,7 @@ class MemoryEntry {
     this.correctionVersions = const {},
     this.profileObservations = const [],
     this.profileDiaryVersions,
+    this.profileAffirmation,
     this.conflictSources = const {},
     this.mergedMemoryIds = const [],
     this.importance = 0.56,
@@ -199,6 +239,7 @@ class MemoryEntry {
   final Map<String, DateTime> correctionVersions;
   final List<ProfileObservation> profileObservations;
   final Map<String, DateTime>? profileDiaryVersions;
+  final ThreadEvidence? profileAffirmation;
   final Map<String, ({DateTime diaryVersion, DateTime memoryVersion})>
       conflictSources;
   // An in-memory projection. The underlying memory records are stored separately.
@@ -252,6 +293,8 @@ class MemoryEntry {
           'profileDiaryVersions': versions.map(
             (id, version) => MapEntry(id, version.toIso8601String()),
           ),
+        if (profileAffirmation case final source?)
+          'profile_affirmation': source.toJson(),
         if (conflictSources.isNotEmpty)
           'conflictSources': conflictSources.map(
             (id, link) => MapEntry(id, [
@@ -304,6 +347,7 @@ class MemoryEntry {
       profileDiaryVersions: json['profileDiaryVersions'] is Map
           ? _sourceVersions(json['profileDiaryVersions'])
           : null,
+      profileAffirmation: _decodeAffirmation(json['profile_affirmation']),
       conflictSources: _conflictSources(json['conflictSources']),
       importance: _doubleValue(json['importance'], fallback: 0.56),
       confidence: _doubleValue(json['confidence'], fallback: 0.58),
@@ -329,6 +373,7 @@ class MemoryEntry {
     Map<String, DateTime>? sourceVersions,
     Map<String, DateTime>? correctionVersions,
     List<ProfileObservation>? profileObservations,
+    bool clearProfileAffirmation = false,
     Map<String, ({DateTime diaryVersion, DateTime memoryVersion})>?
         conflictSources,
   }) {
@@ -349,6 +394,7 @@ class MemoryEntry {
       correctionVersions: correctionVersions ?? this.correctionVersions,
       profileObservations: profileObservations ?? this.profileObservations,
       profileDiaryVersions: profileDiaryVersions,
+      profileAffirmation: clearProfileAffirmation ? null : profileAffirmation,
       conflictSources: conflictSources ?? this.conflictSources,
       importance: importance ?? this.importance,
       confidence: confidence ?? this.confidence,
@@ -357,6 +403,15 @@ class MemoryEntry {
       archived: archived ?? this.archived,
       userImportant: userImportant ?? this.userImportant,
     );
+  }
+
+  static ThreadEvidence? _decodeAffirmation(Object? data) {
+    if (data is! Map<String, dynamic>) return null;
+    try {
+      return ThreadEvidence.fromJson(data);
+    } on Object {
+      return null;
+    }
   }
 
   static String _stringValue(Object? value) =>

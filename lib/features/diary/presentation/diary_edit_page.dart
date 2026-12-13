@@ -21,6 +21,7 @@ import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/entry_summary.dart';
+import '../../../data/models/narrative_thread.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_media_repository.dart';
 import '../../../data/repositories/diary_repository.dart';
@@ -34,6 +35,7 @@ import '../../../data/services/ai_repair_service.dart';
 import '../../../data/services/location_weather_service.dart';
 import '../../ai_insight/presentation/ai_feedback_bar.dart';
 import '../../ai_insight/presentation/summary_copy_button.dart';
+import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 import 'map_picker_page.dart';
 
 class DiaryEditPage extends StatefulWidget {
@@ -101,11 +103,13 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   String? _analysisSourceSignature;
   Future<_ReadInsightData>? _insightFuture;
   Timer? _insightPollTimer;
+  Timer? _evidenceRefreshTimer;
   Timer? _autoSaveTimer;
   Future<void> _autoSaveTail = Future.value();
 
   String _entryId = const Uuid().v4();
   DateTime _createdAt = DateTime.now();
+  DateTime? _firstSavedAt;
   DateTime _selectedDate = DateTime.now();
   String _selectedLocation = '定位中';
   String _weather = '';
@@ -123,6 +127,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   @override
   void initState() {
     super.initState();
+    DiaryChangeBus.syncVersion.addListener(_scheduleEvidenceRefresh);
     _controller.addListener(_onTextChanged);
     _loadEditorPreferences();
   }
@@ -147,6 +152,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   @override
   void dispose() {
+    DiaryChangeBus.syncVersion.removeListener(_scheduleEvidenceRefresh);
+    _evidenceRefreshTimer?.cancel();
     if (_hasUnpublishedSave) scheduleMicrotask(DiaryChangeBus.refreshPages);
     _insightPollTimer?.cancel();
     _autoSaveTimer?.cancel();
@@ -182,6 +189,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     setState(() {
       _entryId = const Uuid().v4();
       _createdAt = DateTime.now();
+      _firstSavedAt = null;
       _selectedDate = DateTime.now();
       _selectedLocation = '定位中';
       _weather = '';
@@ -220,6 +228,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     setState(() {
       _entryId = resolvedEntry.id;
       _createdAt = resolvedEntry.createdAt;
+      _firstSavedAt = resolvedEntry.firstSavedAt;
       _selectedDate = resolvedEntry.date;
       _selectedLocation = resolvedEntry.location;
       _weather = resolvedEntry.weather;
@@ -251,6 +260,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       id: _entryId,
       date: _selectedDate,
       createdAt: _createdAt,
+      firstSavedAt: _firstSavedAt,
       content: _controller.text,
       title: _titleController.text.trim().isEmpty
           ? null
@@ -271,8 +281,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   }
 
   Future<DiaryEntry?> _saveEntry({bool notify = true}) async {
+    if (_controller.text.trim().isEmpty && _titleController.text.trim().isEmpty)
+      return null;
+    if (!_isExistingEntry) _firstSavedAt ??= DateTime.now();
     final entry = _currentEntry();
-    if (entry.content.trim().isEmpty && entry.title == null) return null;
     final signature = _persistenceSignature(entry);
     if (signature == _lastPersistedSignature) {
       _hasUnsavedChanges = false;
@@ -320,16 +332,39 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     final insight = await _insightRepository.getInsight(entryId);
     final status = await _insightRepository.getStatus(entryId);
     final developerMode = await _developerMode;
-    final summary = developerMode || insight != null
-        ? await const EntrySummaryRepository().getSummary(entryId)
-        : null;
+    final summary = await const EntrySummaryRepository().getSummary(entryId);
+    final source = await _repository.getEntryById(entryId);
+    final proposal = summary?.dayProposal;
+    final summaryCurrent = source != null &&
+        summary != null &&
+        summary.entryUpdatedAt.isAtSameMomentAs(source.updatedAt);
+    final proposalAnchored = summary?.hasVerifiedDayNarrative(source) ?? false;
+    final archive = const MemoryRepository().threads(diaries: _repository);
+    final proposalReplaced = proposalAnchored &&
+        (await archive.proposalsWithReplacedEvidence([proposal!],
+                asOf: DateTime.now()))
+            .isNotEmpty;
+    final priorIntent =
+        source == null ? null : await archive.priorIntentFor(source);
     final data = _ReadInsightData(
         insight: insight,
         status: status,
         summary: summary,
+        priorIntent: priorIntent,
+        proposalAnchored: proposalAnchored,
+        proposalReplaced: proposalReplaced,
+        summaryCurrent: summaryCurrent,
         developerMode: developerMode);
     _scheduleInsightPollIfNeeded(entryId, data);
     return data;
+  }
+
+  void _scheduleEvidenceRefresh() {
+    if (_insightFuture == null || _isEditing) return;
+    _evidenceRefreshTimer?.cancel();
+    _evidenceRefreshTimer = Timer(const Duration(milliseconds: 180), () {
+      if (!_isEditing) _reloadInsightStatus(_entryId);
+    });
   }
 
   void _reloadInsightStatus(String entryId) {
@@ -2887,7 +2922,9 @@ class _ReadInsightSection extends StatelessWidget {
           if (summary != null && data?.developerMode == true)
             SummaryCopyButton(
               title: '日记摘要',
-              buildText: () => diarySummaryCopyText(summary),
+              buildText: () => diarySummaryCopyText(summary,
+                  narrativeVerified: data?.proposalAnchored == true &&
+                      data?.proposalReplaced != true),
               style: IconButton.styleFrom(iconSize: 17),
             ),
           IconButton(
@@ -2919,13 +2956,14 @@ class _ReadInsightSection extends StatelessWidget {
                         onRegenerationQueued: onRegenerationQueued,
                       ),
               };
+        final showDayNarrative = summary != null &&
+            summary.dayNarrative.isNotEmpty &&
+            data?.proposalAnchored == true &&
+            (status == null || status.state == DiaryAnalysisState.completed);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (summary != null &&
-                summary.dayNarrative.isNotEmpty &&
-                (status == null ||
-                    status.state == DiaryAnalysisState.completed))
+            if (showDayNarrative)
               ExpansionTile(
                 key: PageStorageKey('day-narrative-${summary.entryId}'),
                 initiallyExpanded: true,
@@ -2936,12 +2974,39 @@ class _ReadInsightSection extends StatelessWidget {
                   SimpleMarkdownText(text: summary.dayNarrative),
                   if (summary.dayQuote.isNotEmpty)
                     Text('“${summary.dayQuote}”'),
+                  if (summary.dayProposal case final proposal?) ...[
+                    const SizedBox(height: 10),
+                    Text(proposal.claim),
+                    if (data?.proposalReplaced == true)
+                      Text('后来有记录更正了这条证据，待复核',
+                          style: Theme.of(context).textTheme.bodySmall)
+                    else if (snapshot.connectionState ==
+                        ConnectionState.done) ...[
+                      Text(proposal.question),
+                      NarrativeVerdictActions(proposal: proposal),
+                    ],
+                  ],
                   if (summary.dayUserLine.isNotEmpty)
                     Text('你留下的一句话\n${summary.dayUserLine}'),
                   TextButton(
                       onPressed: () => _editDayLine(context, summary),
                       child: const Text('今天的一句话')),
                 ],
+              ),
+            if (!showDayNarrative && summary?.dayUserLine.isNotEmpty == true)
+              if (data?.summaryCurrent == true)
+                TextButton(
+                    onPressed: () => _editDayLine(context, summary!),
+                    child: Text('你留下的一句话\n${summary!.dayUserLine}'))
+              else
+                Text('你留下的一句话\n${summary!.dayUserLine}'),
+            if (data?.priorIntent case final intent? when !busy)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  '${DiaryEntry.dateKey(intent.createdAt.toLocal())}，你写下想试试「${intent.text}」。这次后来怎么样了？',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
               ),
             content,
             if (!showFeedback)
@@ -3074,12 +3139,20 @@ class _ReadInsightData {
     required this.status,
     required this.summary,
     required this.developerMode,
+    this.priorIntent,
+    this.proposalAnchored = false,
+    this.proposalReplaced = false,
+    this.summaryCurrent = false,
   });
 
   final DiaryInsight? insight;
   final DiaryAnalysisStatus? status;
   final EntrySummary? summary;
   final bool developerMode;
+  final NarrativeIntent? priorIntent;
+  final bool proposalAnchored;
+  final bool proposalReplaced;
+  final bool summaryCurrent;
 }
 
 class _InsightResultBlock extends StatelessWidget {
