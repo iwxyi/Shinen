@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 
 import '../../../core/routing/app_routes.dart';
@@ -15,6 +15,7 @@ import '../../../data/repositories/entry_summary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
 import '../../../data/repositories/memory_repository.dart';
 import 'diary_edit_page.dart';
+import 'diary_surface_transition.dart';
 
 String? diaryTemperatureLabel(String? value) {
   final trimmed = value?.trim();
@@ -115,23 +116,21 @@ Future<void> showDiaryTimelinePreview({
       final order = (rank[b] ?? -1).compareTo(rank[a] ?? -1);
       return order == 0 ? a.compareTo(b) : order;
     });
-  if (!navigator.mounted || source?.isCurrent == false) return;
+  if (!context.mounted || !navigator.mounted || source?.isCurrent == false) {
+    return;
+  }
   await showDiaryPreview(
-    context: navigator.context,
+    context: context,
     entryIds: previewIds,
     initialIndex: previewIds.indexOf(entryId),
     origin: origin,
-    onOpenEntry: (id) {
-      if (source?.isCurrent == false) return;
+    readerSequence: (id) {
       final readerIds = dates.keys.toList()
         ..sort((a, b) {
           final day = dates[b]!.compareTo(dates[a]!);
           return day == 0 ? a.compareTo(b) : day;
         });
-      navigator.pushNamed(
-        AppRoutes.diaryEditPath(id),
-        arguments: DiaryReadingSequence(id, readerIds),
-      );
+      return DiaryReadingSequence(id, readerIds);
     },
   );
 }
@@ -140,34 +139,53 @@ Future<void> showDiaryTimelinePreview({
 Future<void> showDiaryPreview({
   required BuildContext context,
   required List<String> entryIds,
-  required ValueChanged<String> onOpenEntry,
+  required DiaryReadingSequence? Function(String) readerSequence,
   required BuildContext? Function() origin,
   int initialIndex = 0,
 }) async {
   final navigator = Navigator.of(context, rootNavigator: true);
-  final presentation = _PreviewPresentation(origin);
+  final reduced = MediaQuery.disableAnimationsOf(context);
+  final motion = DiarySurfaceMotion(origin, reduced: reduced);
+  final paperKey = GlobalKey();
   final route = _DiaryPreviewRoute(
-    reduced: MediaQuery.disableAnimationsOf(context),
+    reduced: reduced,
     label: MaterialLocalizations.of(context).modalBarrierDismissLabel,
     pageBuilder: (dialogContext, animation, _) => SafeArea(
       child: DiaryPreviewDialog._animated(
         entryIds: entryIds,
         initialIndex: initialIndex,
         animation: animation,
-        presentation: presentation,
+        motion: motion,
+        paperKey: paperKey,
         onOpenEntry: (id) {
-          presentation.openingReader = true;
-          Navigator.of(dialogContext).pop(id);
+          final reading = readerSequence(id);
+          final navigator = Navigator.of(dialogContext);
+          if (reading == null) {
+            navigator.pop();
+            return;
+          }
+          final readerMotion = DiarySurfaceMotion.fromBounds(
+            DiarySurfaceMotion.visibleBounds(paperKey.currentContext),
+            returnTo: origin,
+            reduced: MediaQuery.disableAnimationsOf(dialogContext),
+          );
+          // Keep the preview beneath the reader until the expansion completes.
+          navigator.pushReplacementNamed(
+            AppRoutes.diaryEditPath(id),
+            arguments: DiaryRouteArguments(
+              reading: reading,
+              motion: readerMotion,
+            ),
+          );
         },
       ),
     ),
   );
-  final selected = await navigator.push(route);
+  await navigator.push(route);
   await route.completed;
-  if (selected != null && navigator.mounted) onOpenEntry(selected);
 }
 
-class _DiaryPreviewRoute extends RawDialogRoute<String> {
+class _DiaryPreviewRoute extends RawDialogRoute<void> {
   _DiaryPreviewRoute({
     required super.pageBuilder,
     required this.reduced,
@@ -186,44 +204,6 @@ class _DiaryPreviewRoute extends RawDialogRoute<String> {
       reduced ? Duration.zero : AppMotion.collapse;
 }
 
-class _PreviewPresentation {
-  _PreviewPresentation(this.origin) : openedFrom = _visibleOrigin(origin());
-
-  final BuildContext? Function() origin;
-  final Rect? openedFrom;
-  bool openingReader = false;
-  bool _hasReturnTarget = false;
-  Rect? _returnTarget;
-
-  Rect? anchor(AnimationStatus status) {
-    if (openingReader) return null;
-    if (status != AnimationStatus.reverse) return openedFrom;
-    if (!_hasReturnTarget) {
-      _returnTarget = _visibleOrigin(origin());
-      _hasReturnTarget = true;
-    }
-    return _returnTarget;
-  }
-
-  static Rect? _visibleOrigin(BuildContext? context) {
-    if (context == null || !context.mounted) return null;
-    final box = context.findRenderObject();
-    final bounds = _globalBounds(box);
-    if (bounds == null) return null;
-    final viewport = _globalBounds(RenderAbstractViewport.maybeOf(box));
-    var visible = bounds.intersect(Offset.zero & MediaQuery.sizeOf(context));
-    if (viewport != null) visible = visible.intersect(viewport);
-    return visible.width >= 8 && visible.height >= 8 ? visible : null;
-  }
-}
-
-Rect? _globalBounds(RenderObject? object) {
-  if (object is! RenderBox || !object.attached || !object.hasSize) return null;
-  final bounds = MatrixUtils.transformRect(
-      object.getTransformTo(null), Offset.zero & object.size);
-  return bounds.isFinite && !bounds.isEmpty ? bounds : null;
-}
-
 class DiaryPreviewDialog extends StatefulWidget {
   const DiaryPreviewDialog({
     super.key,
@@ -231,22 +211,26 @@ class DiaryPreviewDialog extends StatefulWidget {
     required this.onOpenEntry,
     this.initialIndex = 0,
   })  : _animation = null,
-        _presentation = null;
+        _motion = null,
+        _paperKey = null;
 
   const DiaryPreviewDialog._animated({
     required this.entryIds,
     required this.initialIndex,
     required this.onOpenEntry,
     required Animation<double> animation,
-    required _PreviewPresentation presentation,
+    required DiarySurfaceMotion motion,
+    required GlobalKey paperKey,
   })  : _animation = animation,
-        _presentation = presentation;
+        _motion = motion,
+        _paperKey = paperKey;
 
   final List<String> entryIds;
   final int initialIndex;
   final ValueChanged<String> onOpenEntry;
   final Animation<double>? _animation;
-  final _PreviewPresentation? _presentation;
+  final DiarySurfaceMotion? _motion;
+  final GlobalKey? _paperKey;
 
   @override
   State<DiaryPreviewDialog> createState() => _DiaryPreviewDialogState();
@@ -260,9 +244,41 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
   late final FocusNode _focusNode;
   late int _page;
   late int _settledPage;
+  int _navigationRequest = 0;
   bool _leaving = false;
   final _entries = <String, Future<DiaryEntry?>>{};
   final _analyses = <String, Future<_PreviewAnalysis>>{};
+
+  Future<DiaryEntry?> _entry(String id) =>
+      _cachedLoad(_entries, id, () => const DiaryRepository().getEntryById(id));
+
+  Future<_PreviewAnalysis> _analysis(DiaryEntry entry) =>
+      _cachedLoad(_analyses, entry.id, () => _loadAnalysis(entry));
+
+  Future<T> _cachedLoad<T>(
+    Map<String, Future<T>> cache,
+    String id,
+    Future<T> Function() load,
+  ) {
+    return cache.putIfAbsent(id, () {
+      final pending = load();
+      pending.then<void>((value) {
+        // A recreated page can paint cached content on its first frame.
+        cache[id] = SynchronousFuture(value);
+      }).ignore();
+      return pending;
+    });
+  }
+
+  void _preloadNearby(int page) {
+    final first = math.max(1, page - 1);
+    final last = math.min(widget.entryIds.length, page + 1);
+    for (var nearby = first; nearby <= last; nearby++) {
+      _entry(widget.entryIds[nearby - 1]).then<void>((entry) {
+        if (mounted && entry != null) _analysis(entry);
+      }).ignore();
+    }
+  }
 
   Future<_PreviewAnalysis> _loadAnalysis(DiaryEntry entry) async {
     final status = await _insightRepository.getStatus(entry.id);
@@ -299,6 +315,7 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
     _settledPage = _page;
     _pageController = PageController(initialPage: _page);
     _focusNode = FocusNode();
+    _preloadNearby(_page);
   }
 
   @override
@@ -308,13 +325,29 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
     super.dispose();
   }
 
-  void _go(int delta) {
+  Future<void> _go(int delta) async {
     if (!_pageController.hasClients || _leaving) return;
     final next = _page + delta;
     if (next < 0 || next > widget.entryIds.length) return;
+    final request = ++_navigationRequest;
+    if (next > 0) {
+      final from = _pageController.page;
+      try {
+        await _entry(widget.entryIds[next - 1]);
+      } catch (_) {
+        // Let the destination page show the read error.
+      }
+      if (!mounted ||
+          _leaving ||
+          request != _navigationRequest ||
+          !_pageController.hasClients ||
+          from != _pageController.page) {
+        return;
+      }
+    }
     if (MediaQuery.disableAnimationsOf(context)) {
       _pageController.jumpToPage(next);
-      if (next == 0) _close();
+      if (next == 0) _close(fromPageEdge: true);
       return;
     }
     _pageController.animateToPage(
@@ -324,15 +357,16 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
     );
   }
 
-  void _close() {
+  void _close({bool fromPageEdge = false}) {
     if (_leaving) return;
     _leaving = true;
+    if (fromPageEdge) widget._motion?.dismissedByPaging = true;
     Navigator.of(context).pop();
   }
 
   void _openFullEntry(String id) {
-    if (_leaving) return;
-    if (widget._presentation == null) {
+    if (_leaving || widget._animation?.isCompleted == false) return;
+    if (widget._motion == null) {
       _close();
     } else {
       _leaving = true;
@@ -352,11 +386,10 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
         const SizedBox(width: 10),
         Flexible(
           child: FutureBuilder<DiaryEntry?>(
-            future: _entries.putIfAbsent(
-                activeId, () => const DiaryRepository().getEntryById(activeId)),
+            future: _entry(activeId),
             builder: (context, snapshot) => FilledButton.icon(
               style: FilledButton.styleFrom(elevation: 3),
-              onPressed: _page > 0 && snapshot.hasData
+              onPressed: _page > 0 && snapshot.data?.id == activeId
                   ? () => _openFullEntry(activeId)
                   : null,
               icon: const Icon(Icons.open_in_new),
@@ -411,7 +444,7 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
         return;
       }
       if (settled == 0) {
-        _close();
+        _close(fromPageEdge: true);
       } else if (_settledPage != settled) {
         setState(() => _settledPage = settled);
       }
@@ -419,6 +452,23 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
     // Releasing at the edge may leave no frame scheduled to dismiss the route.
     binding.ensureVisualUpdate();
     return false;
+  }
+
+  Widget _animatePaper(BuildContext context, Widget child) {
+    final animation = widget._animation;
+    final motion = widget._motion;
+    if (animation == null || motion == null) return child;
+    final theme = Theme.of(context);
+    return DiarySurfaceTransition(
+      animation: animation,
+      motion: motion,
+      paperKey: const ValueKey('diary-preview-expanding-paper'),
+      paperColor: theme.colorScheme.surface,
+      paperRadius: theme.shinenColors.cardRadius,
+      paperInsets: const EdgeInsets.symmetric(
+          horizontal: _paperInset, vertical: 12),
+      child: child,
+    );
   }
 
   @override
@@ -444,12 +494,9 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
           child: Column(
             children: [
               Expanded(
-                child: _PreviewExpansion(
-                  animation: widget._animation,
-                  presentation: widget._presentation,
-                  paperInsets: const EdgeInsets.symmetric(
-                      horizontal: _paperInset, vertical: 12),
-                  child: Stack(
+                child: _animatePaper(
+                  context,
+                  Stack(
                     alignment: Alignment.center,
                     children: [
                       Positioned.fill(
@@ -479,6 +526,7 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
                         padding: const EdgeInsets.symmetric(
                             horizontal: _paperInset, vertical: 12),
                         child: ClipRRect(
+                          key: widget._paperKey,
                           borderRadius: BorderRadius.circular(12),
                           child: NotificationListener<ScrollEndNotification>(
                             onNotification: _handlePageScrollEnd,
@@ -486,17 +534,16 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
                               controller: _pageController,
                               scrollBehavior: diaryPageScrollBehavior(context),
                               itemCount: widget.entryIds.length + 1,
-                              onPageChanged: (value) =>
-                                  setState(() => _page = value),
+                              onPageChanged: (value) {
+                                setState(() => _page = value);
+                                _preloadNearby(value);
+                              },
                               itemBuilder: (context, page) {
                                 if (page == 0) return const SizedBox.expand();
                                 final index = page - 1;
                                 final id = widget.entryIds[index];
                                 return FutureBuilder<DiaryEntry?>(
-                                  future: _entries.putIfAbsent(
-                                      id,
-                                      () => const DiaryRepository()
-                                          .getEntryById(id)),
+                                  future: _entry(id),
                                   builder: (context, value) {
                                     final entry = value.data;
                                     if (entry == null) {
@@ -513,8 +560,7 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
                                       entry: entry,
                                       positionLabel:
                                           '${index + 1}/${widget.entryIds.length}',
-                                      analysisFuture: _analyses.putIfAbsent(
-                                          id, () => _loadAnalysis(entry)),
+                                      analysisFuture: _analysis(entry),
                                       onClose: _close,
                                     );
                                   },
@@ -536,127 +582,6 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
       ),
     );
   }
-}
-
-class _PreviewExpansion extends StatefulWidget {
-  const _PreviewExpansion({
-    required this.animation,
-    required this.presentation,
-    required this.paperInsets,
-    required this.child,
-  });
-
-  final Animation<double>? animation;
-  final _PreviewPresentation? presentation;
-  final EdgeInsets paperInsets;
-  final Widget child;
-
-  @override
-  State<_PreviewExpansion> createState() => _PreviewExpansionState();
-}
-
-class _PreviewExpansionState extends State<_PreviewExpansion> {
-  final _frameKey = GlobalKey();
-
-  @override
-  Widget build(BuildContext context) {
-    final animation = widget.animation;
-    final presentation = widget.presentation;
-    if (animation == null || presentation == null) return widget.child;
-    final theme = Theme.of(context);
-    return SizedBox.expand(
-      key: _frameKey,
-      child: AnimatedBuilder(
-        animation: animation,
-        child: widget.child,
-        builder: (context, child) {
-          final time = animation.value;
-          var contentOpacity = time;
-          var offset = Offset.zero;
-          Rect? clip;
-          Rect? movingPaper;
-          var paperOpacity = 0.0;
-          var radius = theme.shinenColors.cardRadius;
-          if (!animation.isCompleted) {
-            final frame =
-                _globalBounds(_frameKey.currentContext?.findRenderObject());
-            final source = presentation.anchor(animation.status);
-            if (frame != null && source != null) {
-              final viewport = Offset.zero & frame.size;
-              final paper = widget.paperInsets.deflateRect(viewport);
-              final progress = AppMotion.transform.transform(time);
-              final current =
-                  Rect.lerp(source.shift(-frame.topLeft), paper, progress)!;
-              final reveal = Rect.fromCenter(
-                center: paper.center,
-                width: current.width,
-                height: current.height,
-              );
-              clip = Rect.lerp(
-                reveal,
-                viewport,
-                const Interval(0.72, 1).transform(time),
-              );
-              movingPaper = current;
-              paperOpacity = const Interval(0, 0.12).transform(time) *
-                  (1 - const Interval(0.72, 1).transform(time));
-              radius = 6 + (radius - 6) * progress;
-              offset = current.center - paper.center;
-              contentOpacity = const Interval(0.32, 0.84).transform(time);
-            }
-          }
-
-          return IgnorePointer(
-            ignoring: !animation.isCompleted,
-            child: Stack(
-              clipBehavior: Clip.none,
-              fit: StackFit.expand,
-              children: [
-                if (movingPaper != null && paperOpacity > 0)
-                  Positioned.fromRect(
-                    rect: movingPaper,
-                    child: Opacity(
-                      opacity: paperOpacity,
-                      child: DecoratedBox(
-                        key: const ValueKey('diary-preview-expanding-paper'),
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.surface,
-                          borderRadius: BorderRadius.circular(radius),
-                          border: Border.all(
-                              color: theme.colorScheme.outlineVariant),
-                        ),
-                      ),
-                    ),
-                  ),
-                Positioned.fill(
-                  key: const ValueKey('diary-preview-content'),
-                  child: Transform.translate(
-                    offset: offset,
-                    child: ClipRect(
-                      clipper: clip == null ? null : _PreviewClip(clip),
-                      child: Opacity(opacity: contentOpacity, child: child),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _PreviewClip extends CustomClipper<Rect> {
-  const _PreviewClip(this.bounds);
-
-  final Rect bounds;
-
-  @override
-  Rect getClip(Size size) => bounds;
-
-  @override
-  bool shouldReclip(_PreviewClip oldClipper) => bounds != oldClipper.bounds;
 }
 
 class _PaperLayers extends StatelessWidget {

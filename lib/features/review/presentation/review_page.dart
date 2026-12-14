@@ -12,6 +12,7 @@ import '../../../core/theme/app_motion.dart';
 import '../../ai_insight/presentation/summary_copy_button.dart';
 import '../../diary/presentation/diary_edit_page.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
+import '../../diary/presentation/diary_surface_transition.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_entry.dart';
@@ -162,19 +163,31 @@ class _ReviewPageState extends State<ReviewPage> {
     _loadEntries();
   }
 
-  void _openEntry(String id) {
+  DiaryReadingSequence? _readerSequence(String id) {
     if (_isSelectionMode) {
       _toggleSelection(id);
-      return;
+      return null;
     }
-    Navigator.of(context).pushNamed(AppRoutes.diaryEditPath(id),
-        arguments: DiaryReadingSequence(id, [
-          for (final item in _entryDates.entries)
-            if (_selectedIndex != 0 ||
-                item.value.startsWith('$_selectedYear-') ||
-                item.key == id)
-              item.key,
-        ]));
+    return DiaryReadingSequence(id, [
+      for (final item in _entryDates.entries)
+        if (_selectedIndex != 0 ||
+            item.value.startsWith('$_selectedYear-') ||
+            item.key == id)
+          item.key,
+    ]);
+  }
+
+  void _openEntry(String id, BuildContext origin) {
+    final reading = _readerSequence(id);
+    if (reading == null) return;
+    Navigator.of(context).pushNamed(
+      AppRoutes.diaryEditPath(id),
+      arguments: DiaryRouteArguments(
+        reading: reading,
+        motion: DiarySurfaceMotion(() => origin,
+            reduced: MediaQuery.disableAnimationsOf(origin)),
+      ),
+    );
   }
 
   void _startSelection(String id) => _toggleSelection(id);
@@ -358,7 +371,7 @@ class _ReviewPageState extends State<ReviewPage> {
                     selectedYear: _selectedYear!,
                     onSelectYear: (year) =>
                         setState(() => _selectedYear = year),
-                    onOpenEntry: _openEntry,
+                    readerSequence: _readerSequence,
                     onLongSelectEntry: _startSelection,
                     selectedIds: {
                       for (final id in _selectedIds)
@@ -607,14 +620,14 @@ class _YearList extends StatefulWidget {
       {required this.dayCounts,
       required this.selectedYear,
       required this.onSelectYear,
-      required this.onOpenEntry,
+      required this.readerSequence,
       required this.onLongSelectEntry,
       required this.selectedIds});
 
   final Map<String, int> dayCounts;
   final int selectedYear;
   final ValueChanged<int> onSelectYear;
-  final ValueChanged<String> onOpenEntry;
+  final DiaryReadingSequence? Function(String) readerSequence;
   final ValueChanged<String> onLongSelectEntry;
   final Set<String> selectedIds;
 
@@ -633,7 +646,7 @@ class _YearListState extends State<_YearList> {
       entryIds: entries.reversed.map((entry) => entry.id).toList(),
       initialIndex: entries.length - 1,
       origin: () => cell,
-      onOpenEntry: widget.onOpenEntry,
+      readerSequence: widget.readerSequence,
     );
   }
 
@@ -1297,7 +1310,7 @@ class _MonthCalendar extends StatelessWidget {
   final DateTime selectedDay;
   final ValueChanged<DateTime> onChangeMonth;
   final ValueChanged<DateTime> onSelectDay;
-  final ValueChanged<String> onOpenEntry;
+  final void Function(String, BuildContext) onOpenEntry;
   final ValueChanged<String> onLongSelectEntry;
   final Set<String> selectedIds;
 
@@ -1403,9 +1416,10 @@ class _MonthCalendar extends StatelessWidget {
             children: [
               for (final entry in dayEntries) ...[
                 _ReviewEntryCard(
+                  key: ValueKey(entry.id),
                   entry: entry,
                   selected: selectedIds.contains(entry.id),
-                  onTap: () => onOpenEntry(entry.id),
+                  onTap: (card) => onOpenEntry(entry.id, card),
                   onLongPress: () => onLongSelectEntry(entry.id),
                 ),
                 const SizedBox(height: 10),
@@ -1448,6 +1462,7 @@ class _MonthCalendar extends StatelessWidget {
 
 class _ReviewEntryCard extends StatelessWidget {
   const _ReviewEntryCard({
+    super.key,
     required this.entry,
     required this.selected,
     required this.onTap,
@@ -1456,7 +1471,7 @@ class _ReviewEntryCard extends StatelessWidget {
 
   final DiaryEntry entry;
   final bool selected;
-  final VoidCallback onTap;
+  final ValueChanged<BuildContext> onTap;
   final VoidCallback onLongPress;
 
   @override
@@ -1467,7 +1482,7 @@ class _ReviewEntryCard extends StatelessWidget {
       elevation: 0,
       clipBehavior: Clip.antiAlias,
       child: InkWell(
-        onTap: onTap,
+        onTap: () => onTap(context),
         onLongPress: onLongPress,
         child: AnimatedContainer(
           duration: AppMotion.duration(context, AppMotion.response),
@@ -2056,7 +2071,7 @@ class _DayTimeline extends StatefulWidget {
 
   final List<DiaryEntry> entries;
   final VoidCallback onLoadMore;
-  final ValueChanged<String> onOpenEntry;
+  final void Function(String, BuildContext) onOpenEntry;
   final ValueChanged<String> onLongSelectEntry;
   final Set<String> selectedIds;
 
@@ -2556,7 +2571,7 @@ class _TimelineDayGroup extends StatelessWidget {
   final _TimelineDayBucket day;
   final bool hasLineBefore;
   final bool hasLineAfter;
-  final ValueChanged<String> onOpenEntry;
+  final void Function(String, BuildContext) onOpenEntry;
   final ValueChanged<String> onLongSelectEntry;
   final Set<String> selectedIds;
 
@@ -2614,6 +2629,7 @@ class _TimelineDayGroup extends StatelessWidget {
                 children: [
                   for (var index = 0; index < day.entries.length; index++) ...[
                     _TimelineEntry(
+                      key: ValueKey(day.entries[index].id),
                       entry: day.entries[index],
                       onOpenEntry: onOpenEntry,
                       onLongSelectEntry: onLongSelectEntry,
@@ -2719,13 +2735,14 @@ class _TimelineDateBadge extends StatelessWidget {
 
 class _TimelineEntry extends StatelessWidget {
   const _TimelineEntry(
-      {required this.entry,
+      {super.key,
+      required this.entry,
       required this.onOpenEntry,
       required this.onLongSelectEntry,
       required this.selected});
 
   final DiaryEntry entry;
-  final ValueChanged<String> onOpenEntry;
+  final void Function(String, BuildContext) onOpenEntry;
   final ValueChanged<String> onLongSelectEntry;
   final bool selected;
 
@@ -2764,7 +2781,7 @@ class _TimelineEntry extends StatelessWidget {
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(radius),
-        onTap: () => onOpenEntry(entry.id),
+        onTap: () => onOpenEntry(entry.id, context),
         onLongPress: () => onLongSelectEntry(entry.id),
         child: AnimatedContainer(
           duration: AppMotion.duration(context, AppMotion.response),

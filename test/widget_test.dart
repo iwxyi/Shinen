@@ -375,7 +375,17 @@ void main() {
     final open = find.widgetWithText(FilledButton, '打开完整日记');
     expect(preview, findsOneWidget);
     expect(find.text('以前把周末留给家人。', findRichText: true), findsOneWidget);
+    final previewBounds = tester.getRect(
+        find.descendant(of: preview, matching: find.byType(PageView)));
     await tester.tap(open);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    final readerPaper =
+        find.byKey(const ValueKey('diary-reader-expanding-paper'));
+    final expanding = tester.getRect(readerPaper);
+    expect(expanding.width, greaterThan(previewBounds.width));
+    expect((expanding.center - previewBounds.center).distance, lessThan(24));
+    expect(preview, findsOneWidget);
     await _settle(tester);
     expect(preview, findsNothing);
     final pastReader = find.byWidgetPredicate((widget) =>
@@ -1754,10 +1764,25 @@ void main() {
     expect((expanding.center - origin.center).distance, lessThan(50));
     await _settle(tester);
     expect(paper, findsNothing);
-    await tester.tap(find.descendant(
-        of: dialog, matching: find.byIcon(Icons.chevron_right)));
+    Future<void> turnPage(IconData arrow, int index) async {
+      await tester.tap(
+          find.descendant(of: dialog, matching: find.byIcon(arrow)));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(find.text('预览正文 $index', findRichText: true), findsOneWidget);
+      expect(
+        find.descendant(
+            of: dialog, matching: find.byType(CircularProgressIndicator)),
+        findsNothing,
+      );
+    }
+
+    await turnPage(Icons.chevron_right, 1);
     await _settle(tester);
     expect(find.text('2/2'), findsOneWidget);
+    await turnPage(Icons.chevron_left, 0);
+    await _settle(tester);
+    expect(find.text('1/2'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 165));
@@ -2068,12 +2093,59 @@ void main() {
       temperature: '26',
     ));
 
-    await tester.pumpWidget(const MaterialApp(home: TodayPage()));
+    await tester.pumpWidget(const MaterialApp(
+      home: TodayPage(),
+      onGenerateRoute: AppRoutes.onGenerateRoute,
+    ));
     await _settle(tester);
 
-    expect(find.text('晨间片段'), findsOneWidget);
+    final title = find.text('晨间片段');
+    expect(title, findsOneWidget);
     expect(find.text('有标题日记的内容。'), findsOneWidget);
     expect(find.text('没有标题日记的内容。'), findsOneWidget);
+
+    final card = find.ancestor(of: title, matching: find.byType(Card)).first;
+    final origin = tester.getRect(card);
+    final paper = find.byKey(const ValueKey('diary-reader-expanding-paper'));
+    await tester.tap(title);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    final early = tester.getRect(paper);
+    await tester.pump(const Duration(milliseconds: 60));
+    final middle = tester.getRect(paper);
+    expect(early.width, greaterThan(origin.width));
+    expect(middle.width - early.width, greaterThan(early.width - origin.width));
+    await _settle(tester);
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 165));
+    final closing = tester.getRect(paper);
+    expect((closing.center - origin.center).distance, lessThan(50));
+    await _settle(tester);
+    expect(find.byType(DiaryReader), findsNothing);
+    expect(title.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('diary composer honors reduced motion', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await tester.pumpWidget(MaterialApp(
+      home: const TodayPage(),
+      onGenerateRoute: AppRoutes.onGenerateRoute,
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(disableAnimations: true),
+        child: child!,
+      ),
+    ));
+    await _settle(tester);
+    await tester.tap(find.byType(FloatingActionButton));
+    await _settle(tester);
+    final editor = find.byType(DiaryEditPage);
+    expect(editor, findsOneWidget);
+    final route = ModalRoute.of(tester.element(editor))!;
+    expect(route.transitionDuration, Duration.zero);
+    expect(route.reverseTransitionDuration, Duration.zero);
+    expect(
+        find.byKey(const ValueKey('diary-reader-expanding-paper')), findsNothing);
   });
 
   testWidgets(
@@ -4043,16 +4115,30 @@ void main() {
         onGenerateRoute: AppRoutes.onGenerateRoute,
         home: DiaryEditPage(entryId: current.id)));
     await _settle(tester);
-    expect(find.text('关联日记'), findsOneWidget);
-    expect(find.widgetWithText(ListTile, '以前的约定'), findsOneWidget);
-    expect(find.text('2026-07-02'), findsOneWidget);
+    final related = find.text('关联日记 1 篇');
+    expect(related, findsOneWidget);
+    await tester.ensureVisible(related);
+    await tester.tap(related);
+    await _settle(tester);
+    final link = find.byWidgetPredicate((widget) =>
+        widget is DiaryPreviewLink && widget.entryId == original.id);
+    expect(link, findsOneWidget);
+    final title = tester.widget<DiaryPreviewLink>(link).title;
+    expect(title, contains('2026-07-02'));
+    expect(title, contains('以前的约定'));
     expect(find.text('没对应原文'), findsNothing);
     expect(find.text('旧版独立建议'), findsNothing);
-    await tester.tap(find.widgetWithText(ListTile, '以前的约定'));
+    await tester.ensureVisible(link);
+    await tester.tap(link);
     await _settle(tester);
-    expect(find.text('以前的约定'), findsOneWidget);
-    expect(find.textContaining('这一篇是关联日记的完整原文。', findRichText: true),
-        findsOneWidget);
+    final preview = find.byType(DiaryPreviewDialog);
+    expect(
+      find.descendant(
+        of: preview,
+        matching: find.text('这一篇是关联日记的完整原文。', findRichText: true),
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('diary hides stale interpretations and retired extra text',
@@ -4191,8 +4277,9 @@ void main() {
     expect(titleField.controller!.selection.isCollapsed, isTrue);
     await tester.tap(find.byTooltip('返回'));
     await _settle(tester);
-    await tester.tap(open);
-    await _settle(tester);
+    expect(find.byType(DiaryReader), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('First diary').hitTestable(), findsOneWidget);
 
     await doubleTapAt(heading, 4);
     final bodyField = tester.widget<TextField>(find.byWidgetPredicate(
@@ -4200,6 +4287,76 @@ void main() {
     expect(bodyField.focusNode!.hasFocus, isTrue);
     expect(bodyField.controller!.selection.baseOffset, firstLine.length + 7);
     expect(bodyField.controller!.selection.isCollapsed, isTrue);
+  });
+
+  testWidgets('editing a diary returns to the same reading position',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'diary.autoSave': false});
+    const id = 'reading-position-after-edit';
+    final date = DateTime(2026, 7, 3);
+    const diaryRepository = DiaryRepository();
+    await diaryRepository.saveEntry(DiaryEntry(
+      id: id,
+      date: date,
+      createdAt: date,
+      updatedAt: date,
+      title: '原来的标题',
+      content: List.generate(60, (index) => '长日记第 ${index + 1} 行').join('\n'),
+      location: '家',
+      weather: '晴',
+      temperature: null,
+    ));
+    await tester.pumpWidget(MaterialApp(
+      onGenerateRoute: AppRoutes.onGenerateRoute,
+      home: Scaffold(body: Builder(builder: (context) {
+        return TextButton(
+          onPressed: () => Navigator.of(context).pushNamed(
+            AppRoutes.diaryEditPath(id),
+            arguments: const DiaryReadingSequence(id, [id]),
+          ),
+          child: const Text('阅读日记'),
+        );
+      })),
+    ));
+    final open = find.text('阅读日记');
+    await tester.tap(open);
+    await _settle(tester);
+
+    final body = find.byKey(const PageStorageKey('diary-read-$id'));
+    final scrollable = find.descendant(
+        of: body, matching: find.byType(Scrollable)).first;
+    double readOffset() =>
+        tester.state<ScrollableState>(scrollable).position.pixels;
+    await tester.drag(body, const Offset(0, -450));
+    await tester.pumpAndSettle();
+    final offset = readOffset();
+    expect(offset, greaterThan(0));
+
+    final edit = find.byType(FloatingActionButton);
+    final titleField = find.descendant(
+        of: find.byType(AppBar), matching: find.byType(TextField));
+    await tester.tap(edit);
+    await tester.pump();
+    await tester.enterText(titleField, '未保存的标题');
+    await tester.binding.handlePopRoute();
+    await _settle(tester);
+    await tester.tap(find.text('不保存'));
+    await _settle(tester);
+    expect(find.text('原来的标题'), findsOneWidget);
+    expect(readOffset(), closeTo(offset, 1));
+    expect((await diaryRepository.getEntryById(id))!.title, '原来的标题');
+
+    await tester.tap(edit);
+    await tester.pump();
+    await tester.enterText(titleField, '保存后的标题');
+    await tester.tap(find.text('完成'));
+    await _settle(tester);
+    expect(find.text('保存后的标题'), findsOneWidget);
+    expect(readOffset(), closeTo(offset, 1));
+    expect((await diaryRepository.getEntryById(id))!.title, '保存后的标题');
+    await tester.binding.handlePopRoute();
+    await _settle(tester);
+    expect(open.hitTestable(), findsOneWidget);
   });
 
   testWidgets('diary reader explains persisted AI waiting status',

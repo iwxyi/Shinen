@@ -10,6 +10,7 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import 'diary_edit_page.dart';
 import 'diary_preview_dialog.dart';
+import 'diary_surface_transition.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/animated_queue_progress.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
@@ -216,17 +217,29 @@ class _TodayPageState extends State<TodayPage> {
     return const DeveloperSettingsRepository().isDeveloperModeEnabled();
   }
 
-  Future<void> _openEditor([String? entryId]) async {
+  Future<void> _openEditor(BuildContext origin, [String? entryId]) async {
+    final source = ModalRoute.of(context);
+    final motion = DiarySurfaceMotion(() => origin,
+        reduced: MediaQuery.disableAnimationsOf(origin));
     final entries =
         entryId == null ? const <DiaryEntry>[] : await _entriesFuture;
     final preferences = entryId == null ? await _todayProgressFuture : null;
-    if (!mounted) return;
+    if (!mounted || source?.isCurrent == false) return;
     final result = await Navigator.of(context).pushNamed(
       AppRoutes.diaryEditPath(entryId),
-      arguments: entryId == null
-          ? preferences?.focusNewDiaryTitle
-          : DiaryReadingSequence(
-              entryId, entries.map((entry) => entry.id).toList()),
+      arguments: DiaryRouteArguments(
+        motion: motion,
+        reading: entryId == null
+            ? null
+            : DiaryReadingSequence(
+                entryId,
+                entries.map((entry) => entry.id).toList(),
+                onEntryEdited: () {
+                  if (mounted) unawaited(_runQueuedAnalysis());
+                },
+              ),
+        focusTitle: preferences?.focusNewDiaryTitle ?? false,
+      ),
     );
     if (!mounted) return;
     if (result is DiaryEntry) {
@@ -775,9 +788,11 @@ class _TodayPageState extends State<TodayPage> {
               ),
             ],
           ),
-          floatingActionButton: FloatingActionButton(
-            onPressed: () => _openEditor(),
-            child: const Icon(Icons.add),
+          floatingActionButton: Builder(
+            builder: (button) => FloatingActionButton(
+              onPressed: () => _openEditor(button),
+              child: const Icon(Icons.add),
+            ),
           ),
           body: ListView(
             key: const PageStorageKey('today-feed'),
@@ -786,7 +801,7 @@ class _TodayPageState extends State<TodayPage> {
               if (entries.isEmpty &&
                   snapshot.connectionState == ConnectionState.done)
                 _HomeCard(
-                  onTap: () => _openEditor(),
+                  onTap: _openEditor,
                   child: Row(
                     children: [
                       const Icon(Icons.edit_outlined),
@@ -803,8 +818,9 @@ class _TodayPageState extends State<TodayPage> {
               else
                 for (final entry in entries) ...[
                   _DiaryPreviewCard(
+                    key: ValueKey(entry.id),
                     entry: entry,
-                    onTap: () => _openEditor(entry.id),
+                    onTap: (card) => _openEditor(card, entry.id),
                   ),
                   const SizedBox(height: 10),
                 ],
@@ -1322,10 +1338,10 @@ class _TodayTitle extends StatelessWidget {
 }
 
 class _DiaryPreviewCard extends StatelessWidget {
-  const _DiaryPreviewCard({required this.entry, required this.onTap});
+  const _DiaryPreviewCard({super.key, required this.entry, required this.onTap});
 
   final DiaryEntry entry;
-  final VoidCallback onTap;
+  final ValueChanged<BuildContext> onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2048,7 +2064,7 @@ class _HomeCard extends StatelessWidget {
   const _HomeCard({required this.child, this.onTap});
 
   final Widget child;
-  final VoidCallback? onTap;
+  final ValueChanged<BuildContext>? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2065,7 +2081,7 @@ class _HomeCard extends StatelessWidget {
           ),
       child: InkWell(
         borderRadius: BorderRadius.circular(shinen.cardRadius),
-        onTap: onTap,
+        onTap: onTap == null ? null : () => onTap!(context),
         child: Padding(padding: const EdgeInsets.all(18), child: child),
       ),
     );

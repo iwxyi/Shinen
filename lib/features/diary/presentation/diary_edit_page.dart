@@ -42,6 +42,7 @@ class DiaryEditPage extends StatefulWidget {
       this.entryId,
       this.onEditingChanged,
       this.onNavigate,
+      this.onEntryEdited,
       this.focusTitle = false});
 
   final bool focusTitle;
@@ -49,6 +50,7 @@ class DiaryEditPage extends StatefulWidget {
   final String? entryId;
   final ValueChanged<bool>? onEditingChanged;
   final ValueChanged<int>? onNavigate;
+  final VoidCallback? onEntryEdited;
 
   @override
   State<DiaryEditPage> createState() => _DiaryEditPageState();
@@ -106,6 +108,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   Future<void> _autoSaveTail = Future.value();
 
   String _entryId = const Uuid().v4();
+  String? _sourceEntryId;
   DateTime _createdAt = DateTime.now();
   DateTime? _firstSavedAt;
   DateTime _selectedDate = DateTime.now();
@@ -118,9 +121,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   late final String _placeholder = _weightedPlaceholder();
 
-  bool get _isExistingEntry =>
-      widget.entryId != null ||
-      ModalRoute.of(context)?.settings.arguments is String;
+  bool get _isExistingEntry => _sourceEntryId != null;
 
   @override
   void initState() {
@@ -139,6 +140,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     final routeId = widget.entryId ?? (arguments is String ? arguments : null);
     final urlId = Uri.base.queryParameters['id'];
     final id = routeId ?? urlId;
+    _sourceEntryId = id;
     if (id == null) {
       _isEditing = true;
       _loadNewEntryState();
@@ -210,15 +212,18 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     await _loadCurrentLocationWeather();
   }
 
-  Future<void> _loadExistingEntryState(String id) async {
+  Future<bool> _loadExistingEntryState(String id) async {
     DiaryEntry? entry = await _repository.getEntryById(id);
     entry ??= await _repository.getRecoverySnapshot(id);
-    if (!mounted) return;
+    if (!mounted) return false;
     if (entry == null) {
       setState(() => _isBootstrapping = false);
-      return;
+      return false;
     }
     final resolvedEntry = entry;
+    final signature = _entrySignature(resolvedEntry);
+    final refreshInsight =
+        _insightFuture == null || _analysisSourceSignature != signature;
     _controller.removeListener(_onTextChanged);
     _controller.text = resolvedEntry.content;
     _titleController.text = resolvedEntry.title ?? '';
@@ -241,7 +246,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _hasManualWeather = resolvedEntry.weather.trim().isNotEmpty &&
           resolvedEntry.weather != '天气';
       _hasUnsavedChanges = false;
-      _analysisSourceSignature = _entrySignature(resolvedEntry);
+      _analysisSourceSignature = signature;
       _undoStack.clear();
       _redoStack.clear();
       _lastHistoryValue = resolvedEntry.content;
@@ -250,7 +255,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _lastPersistedSignature = _persistenceSignature(resolvedEntry);
       _isBootstrapping = false;
     });
-    _loadOrAnalyzeInsight(resolvedEntry);
+    if (refreshInsight) _loadOrAnalyzeInsight(resolvedEntry);
+    return true;
   }
 
   DiaryEntry _currentEntry() {
@@ -425,18 +431,22 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
     _lastObservedText = text;
     _lastObservedTitle = title;
-    if (_autoSave) {
-      _scheduleAutoSave();
-    } else if (mounted) {
+    if (!_hasUnsavedChanges) {
       setState(() => _hasUnsavedChanges = true);
     }
+    if (_autoSave) _scheduleAutoSave();
   }
 
   void _scheduleAutoSave() {
     _autoSaveTimer?.cancel();
     _autoSaveTimer = Timer(const Duration(milliseconds: 750), () {
       _autoSaveTail = _autoSaveTail.then((_) async {
-        if (mounted) await _saveEntry(notify: false);
+        if (!mounted) return;
+        try {
+          await _saveEntry(notify: false);
+        } on Exception catch (error) {
+          _showEditorMessage('自动保存失败：$error');
+        }
       });
     });
   }
@@ -730,24 +740,66 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   Future<void> _finishEditing() async {
     await _waitForPendingAutoSave();
+    if (!mounted) return;
     final entry = await _saveEntry();
-    if (entry != null) {
-      final signature = _entrySignature(entry);
-      final shouldAnalyze = !_isExistingEntry ||
-          _analysisSourceSignature == null ||
-          _analysisSourceSignature != signature;
-      if (shouldAnalyze) {
-        _analysisSourceSignature = signature;
-        await _analysisQueueRunner.enqueue(entry, start: false);
+    if (entry == null && _isExistingEntry) {
+      if (_hasUnsavedChanges) {
+        _showEditorMessage('请填写标题或正文');
+      } else {
+        _returnToReading();
       }
+      return;
     }
-    if (mounted) {
+    final signature = entry == null ? null : _entrySignature(entry);
+    final refreshInsight = signature != _analysisSourceSignature;
+    if (entry != null && refreshInsight) {
+      await _analysisQueueRunner.enqueue(entry, start: false);
+      _analysisSourceSignature = signature;
+    }
+    if (!mounted) return;
+    if (_isExistingEntry && entry != null) {
+      _returnToReading();
+      if (refreshInsight) _loadOrAnalyzeInsight(entry);
+      widget.onEntryEdited?.call();
+    } else {
       Navigator.of(context).pop(entry ?? true);
     }
   }
 
+  void _returnToReading() {
+    _focusNode.unfocus();
+    _titleFocusNode.unfocus();
+    setState(() {
+      _isEditing = false;
+      _isPreview = false;
+    });
+    widget.onEditingChanged?.call(false);
+    if (_hasUnpublishedSave) {
+      _hasUnpublishedSave = false;
+      DiaryChangeBus.refreshPages();
+    }
+  }
+
+  Future<void> _discardEditing() async {
+    await _waitForPendingAutoSave();
+    if (!mounted) return;
+    final sourceId = _sourceEntryId;
+    if (sourceId != null && await _loadExistingEntryState(sourceId)) {
+      if (mounted) _returnToReading();
+    } else if (mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  void _showEditorMessage(String message) {
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   void _enterEditMode({TextPosition? position, bool title = false}) {
-    if (_isBootstrapping || _isEditing) return;
+    if (_isBootstrapping || _isEditing || _isClosing) return;
     if (position != null) {
       final controller = title ? _titleController : _controller;
       controller.selection = TextSelection.collapsed(
@@ -763,42 +815,27 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     _restoreFocus(title ? _titleFocusNode : _focusNode);
   }
 
-  Future<void> _closeEditor() async {
+  Future<void> _closeEditor({_LeaveAction? action}) async {
     if (_isClosing) return;
-    _isClosing = true;
     if (!_isEditing) {
+      _isClosing = true;
       _cancelPendingAutoSave();
       Navigator.of(context).pop(true);
       return;
     }
+    setState(() => _isClosing = true);
     try {
-      if (_autoSave) {
+      final decision = action ?? await _confirmLeave();
+      if (!mounted || decision == _LeaveAction.cancel) return;
+      if (decision == _LeaveAction.discard) {
+        await _discardEditing();
+      } else {
         await _finishEditing();
-        return;
       }
-      final action = await _confirmLeave();
-      if (!mounted || action == _LeaveAction.cancel) return;
-      if (action == _LeaveAction.discard) {
-        _cancelPendingAutoSave();
-        Navigator.of(context).pop(true);
-        return;
-      }
-      await _finishEditing();
+    } on Exception catch (error) {
+      _showEditorMessage('无法退出编辑：$error');
     } finally {
-      if (mounted) {
-        _isClosing = false;
-      }
-    }
-  }
-
-  Future<void> _discardAndClose() async {
-    if (_isClosing) return;
-    _isClosing = true;
-    try {
-      _cancelPendingAutoSave();
-      if (mounted) Navigator.of(context).pop();
-    } finally {
-      if (mounted) _isClosing = false;
+      if (mounted) setState(() => _isClosing = false);
     }
   }
 
@@ -949,7 +986,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       case _EditorMenuAction.customAiFix:
         await _editCustomAiFixRule();
       case _EditorMenuAction.discard:
-        await _discardAndClose();
+        await _closeEditor(action: _LeaveAction.discard);
       case _EditorMenuAction.delete:
         await _deleteEntry();
     }
@@ -981,16 +1018,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         ],
       ),
     );
-    switch (action) {
-      case _LeaveAction.save:
-        await _saveEntry();
-        return _LeaveAction.save;
-      case _LeaveAction.discard:
-        return _LeaveAction.discard;
-      case _LeaveAction.cancel:
-      case null:
-        return _LeaveAction.cancel;
-    }
+    return action ?? _LeaveAction.cancel;
   }
 
   void _toggleHeading() {
@@ -1158,6 +1186,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     );
     if (value == null) return;
     await _rememberLocation(value);
+    if (!mounted) return;
     setState(() {
       _selectedLocation = value.locationName;
       _weather = value.weather;
@@ -1165,6 +1194,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _locationDetails = value.details;
       _hasManualLocation = true;
       _hasManualWeather = true;
+      _hasUnsavedChanges = true;
     });
   }
 
@@ -1272,6 +1302,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       if (!mounted) return;
       setState(() {
         _selectedDate = date;
+        _hasUnsavedChanges = true;
         if (source != null) {
           _selectedLocation = source.location;
           _weather = source.weather;
@@ -1299,10 +1330,12 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       ),
     );
     if (result == null) return;
+    if (!mounted) return;
     setState(() {
       _weather = result.weather;
       _temperature = result.temperature;
       _hasManualWeather = true;
+      _hasUnsavedChanges = true;
     });
   }
 
@@ -1385,6 +1418,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         if (!_isEditing ||
             event is! KeyDownEvent ||
             _isBootstrapping ||
+            _isClosing ||
             (_controller.value.composing.isValid &&
                 !_controller.value.composing.isCollapsed)) {
           return KeyEventResult.ignored;
@@ -1414,7 +1448,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         return KeyEventResult.ignored;
       },
       child: PopScope(
-        canPop: widget.entryId != null && !_isEditing,
+        canPop: _isExistingEntry && !_isEditing,
         onPopInvokedWithResult: (didPop, _) async {
           if (didPop) return;
           await _closeEditor();
@@ -1423,15 +1457,16 @@ class _DiaryEditPageState extends State<DiaryEditPage>
           appBar: AppBar(
             leading: IconButton(
               tooltip: '返回',
-              onPressed: _closeEditor,
+              onPressed: _isClosing ? null : _closeEditor,
               icon: const Icon(Icons.arrow_back),
             ),
             title: _isEditing
                 ? TextField(
                     controller: _titleController,
                     focusNode: _titleFocusNode,
+                    readOnly: _isClosing,
                     selectAllOnFocus: false,
-                    autofocus: widget.entryId == null && widget.focusTitle,
+                    autofocus: !_isExistingEntry && widget.focusTitle,
                     onChanged: (_) => _onTextChanged(),
                     style: Theme.of(context).textTheme.titleLarge,
                     decoration: InputDecoration(
@@ -1473,15 +1508,17 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                   icon: const Icon(Icons.chevron_right),
                 ),
               ],
-              if (_isEditing && !_autoSave)
+              if (_isEditing)
                 TextButton(
-                  onPressed: _isBootstrapping ? null : _saveEntry,
-                  child: const Text('保存'),
+                  onPressed: _isBootstrapping || _isClosing
+                      ? null
+                      : () => _closeEditor(action: _LeaveAction.save),
+                  child: const Text('完成'),
                 ),
               if (_isEditing)
                 IconButton(
                   tooltip: '更多',
-                  onPressed: _openEditorMenu,
+                  onPressed: _isClosing ? null : _openEditorMenu,
                   icon: const Icon(Icons.more_vert),
                 ),
               if (!_isEditing && _isExistingEntry && !_isBootstrapping)
@@ -1531,8 +1568,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                                   child: TextField(
                                     controller: _controller,
                                     focusNode: _focusNode,
-                                    autofocus: widget.entryId == null &&
-                                        !widget.focusTitle,
+                                    readOnly: _isClosing,
+                                    autofocus:
+                                        !_isExistingEntry && !widget.focusTitle,
                                     expands: true,
                                     maxLines: null,
                                     minLines: null,
@@ -1556,6 +1594,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                                 ),
                               ))
                         : _DiaryReadView(
+                            scrollKey: PageStorageKey('diary-read-$_entryId'),
                             text: _controller.text,
                             onEdit: (position) =>
                                 _enterEditMode(position: position),
@@ -1642,10 +1681,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         if (await _saveEntry() == null) return;
       }
       if (!mounted) return;
-      setState(() => _isEditing = false);
-      _focusNode.unfocus();
-      _titleFocusNode.unfocus();
-      widget.onEditingChanged?.call(false);
+      _returnToReading();
       widget.onNavigate?.call(direction);
     } on Exception catch (error) {
       if (mounted) {
@@ -1659,10 +1695,11 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 }
 
 class DiaryReadingSequence {
-  const DiaryReadingSequence(this.id, this.ids);
+  const DiaryReadingSequence(this.id, this.ids, {this.onEntryEdited});
 
   final String id;
   final List<String> ids;
+  final VoidCallback? onEntryEdited;
 }
 
 ScrollBehavior diaryPageScrollBehavior(BuildContext context) {
@@ -1675,9 +1712,14 @@ ScrollBehavior diaryPageScrollBehavior(BuildContext context) {
 }
 
 class DiaryReader extends StatefulWidget {
-  const DiaryReader({super.key, required this.sequence});
+  const DiaryReader({
+    super.key,
+    required this.sequence,
+    this.onDismissFromEdge,
+  });
 
   final DiaryReadingSequence sequence;
+  final VoidCallback? onDismissFromEdge;
 
   @override
   State<DiaryReader> createState() => _DiaryReaderState();
@@ -1705,16 +1747,17 @@ class _DiaryReaderState extends State<DiaryReader> {
     if (next < 0 || next > _ids.length) return;
     if (MediaQuery.disableAnimationsOf(context)) {
       _controller.jumpToPage(next);
-      if (next == 0) _close();
+      if (next == 0) _close(fromPageEdge: true);
       return;
     }
     _controller.animateToPage(next,
         duration: AppMotion.page, curve: AppMotion.settle);
   }
 
-  void _close() {
+  void _close({bool fromPageEdge = false}) {
     if (_leaving) return;
     _leaving = true;
+    if (fromPageEdge) widget.onDismissFromEdge?.call();
     Navigator.of(context).pop(true);
   }
 
@@ -1742,7 +1785,7 @@ class _DiaryReaderState extends State<DiaryReader> {
             final binding = WidgetsBinding.instance;
             binding.addPostFrameCallback((_) {
               if (mounted && _controller.hasClients && _controller.page == 0) {
-                _close();
+                _close(fromPageEdge: true);
               }
             });
             // A drag ending at the page edge may leave no frame scheduled.
@@ -1764,6 +1807,7 @@ class _DiaryReaderState extends State<DiaryReader> {
               entryId: id,
               onEditingChanged: (editing) => setState(() => _editing = editing),
               onNavigate: _move,
+              onEntryEdited: widget.sequence.onEntryEdited,
             );
           },
         ),
@@ -2660,6 +2704,7 @@ class _AttachmentImage extends StatelessWidget {
 
 class _DiaryReadView extends StatelessWidget {
   const _DiaryReadView({
+    required this.scrollKey,
     required this.text,
     required this.onEdit,
     required this.attachments,
@@ -2670,6 +2715,7 @@ class _DiaryReadView extends StatelessWidget {
     required this.onRefresh,
   });
 
+  final PageStorageKey<String> scrollKey;
   final String text;
   final ValueChanged<TextPosition> onEdit;
   final List<DiaryAttachment> attachments;
@@ -2703,6 +2749,7 @@ class _DiaryReadView extends StatelessWidget {
         bottom: MediaQuery.paddingOf(context).bottom + editButtonClearance,
       ),
       child: ListView(
+        key: scrollKey,
         padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
         children: [
           ...paragraphs,
