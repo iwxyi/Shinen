@@ -105,9 +105,11 @@ class PeriodSummaryService {
         currentEntryCount: status?.currentEntryCount ?? 0,
       ));
     });
+    Future<void> Function()? verifyContext;
+    String? failure;
+    late final PeriodSummary summary;
     try {
-      Future<void> Function()? verifyContext;
-      final summary = await _buildAiSummary(
+      summary = await _buildAiSummary(
         id: id,
         type: type,
         start: start,
@@ -117,60 +119,46 @@ class PeriodSummaryService {
         canPublish: canPublish,
         registerContextCheck: (check) => verifyContext = check,
       );
-      await _publishSummary(
-          summary,
-          canPublish,
-          PeriodSummaryStatus(
-            id: id,
-            state: PeriodSummaryState.completed,
-            updatedAt: DateTime.now(),
-            message: summary.generator == 'local-fallback-evidence-v2'
-                ? '已生成快速整理，等待跨期线索'
-                : 'AI 周期总结已生成',
-          ),
-          verifyContext: verifyContext);
-      return summary;
     } on AiClientException catch (error) {
-      final summary = await _buildLocalSummary(
-        id: id,
-        type: type,
-        start: start,
-        end: end,
-        entries: entries,
-        context: context,
-        fallbackReason: error.message,
-      );
-      await _publishSummary(
-          summary,
-          canPublish,
-          PeriodSummaryStatus(
-            id: id,
-            state: PeriodSummaryState.failed,
-            updatedAt: DateTime.now(),
-            message: 'AI 精读暂不可用：${error.message}',
-          ));
-      return summary;
+      failure = 'AI 请求失败：${error.message}';
     } on FormatException catch (error) {
-      final summary = await _buildLocalSummary(
+      failure = '收到 AI 结果，校验未通过：${error.message}';
+    }
+    if (failure != null) {
+      final fallback = await _buildLocalSummary(
         id: id,
         type: type,
         start: start,
         end: end,
         entries: entries,
         context: context,
-        fallbackReason: error.message,
+        fallbackReason: failure,
       );
       await _publishSummary(
-          summary,
+          fallback,
           canPublish,
           PeriodSummaryStatus(
             id: id,
             state: PeriodSummaryState.failed,
             updatedAt: DateTime.now(),
-            message: 'AI 精读暂不可用：${error.message}',
+            message: failure,
           ));
-      return summary;
+      return fallback;
     }
+    await _publishSummary(
+      summary,
+      canPublish,
+      PeriodSummaryStatus(
+        id: id,
+        state: PeriodSummaryState.completed,
+        updatedAt: DateTime.now(),
+        message: summary.generator == 'local-fallback-evidence-v2'
+            ? '缺少可核对的跨期线索，已生成快速整理'
+            : 'AI 周期总结已生成',
+      ),
+      verifyContext: verifyContext,
+    );
+    return summary;
   }
 
   Future<void> _publishSummary(PeriodSummary summary,
@@ -206,7 +194,12 @@ class PeriodSummaryService {
               (row) => current[row.key]?.isAtSameMomentAs(row.value) != true)) {
         throw const PeriodSummaryInputsChanged();
       }
-      await _periodSummaryRepository.saveSummary(summary);
+      try {
+        await _periodSummaryRepository.saveSummary(summary);
+      } on Object catch (error) {
+        throw AiClientException('总结已生成，但写入本地存储失败：$error',
+            retryable: false);
+      }
       await _periodSummaryRepository.saveStatus(status);
     });
   }

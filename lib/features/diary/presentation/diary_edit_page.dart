@@ -14,6 +14,7 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../../core/widgets/simple_markdown_text.dart';
+import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/diary_analysis_status.dart';
@@ -21,7 +22,6 @@ import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/entry_summary.dart';
-import '../../../data/models/narrative_thread.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_media_repository.dart';
 import '../../../data/repositories/diary_repository.dart';
@@ -30,12 +30,10 @@ import '../../../data/repositories/entry_summary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
 import '../../../data/repositories/memory_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
-import '../../../data/services/ai_queue_storage.dart';
 import '../../../data/services/ai_repair_service.dart';
 import '../../../data/services/location_weather_service.dart';
-import '../../ai_insight/presentation/ai_feedback_bar.dart';
 import '../../ai_insight/presentation/summary_copy_button.dart';
-import '../../ai_insight/presentation/narrative_verdict_actions.dart';
+import 'diary_preview_dialog.dart' show DiaryPreviewLink;
 import 'map_picker_page.dart';
 
 class DiaryEditPage extends StatefulWidget {
@@ -335,25 +333,20 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     final summary = await const EntrySummaryRepository().getSummary(entryId);
     final source = await _repository.getEntryById(entryId);
     final proposal = summary?.dayProposal;
-    final summaryCurrent = source != null &&
-        summary != null &&
-        summary.entryUpdatedAt.isAtSameMomentAs(source.updatedAt);
     final proposalAnchored = summary?.hasVerifiedDayNarrative(source) ?? false;
     final archive = const MemoryRepository().threads(diaries: _repository);
     final proposalReplaced = proposalAnchored &&
         (await archive.proposalsWithReplacedEvidence([proposal!],
                 asOf: DateTime.now()))
             .isNotEmpty;
-    final priorIntent =
-        source == null ? null : await archive.priorIntentFor(source);
     final data = _ReadInsightData(
         insight: insight,
         status: status,
+        source: source,
         summary: summary,
-        priorIntent: priorIntent,
+        relatedEntries: await RelatedDiaryList.load(insight, _repository),
         proposalAnchored: proposalAnchored,
         proposalReplaced: proposalReplaced,
-        summaryCurrent: summaryCurrent,
         developerMode: developerMode);
     _scheduleInsightPollIfNeeded(entryId, data);
     return data;
@@ -1572,8 +1565,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                             insightFuture: _insightFuture,
                             error: _analysisError,
                             onRefresh: () => _refreshInsight(),
-                            onRegenerationQueued: () =>
-                                _reloadInsightStatus(_entryId),
                           ),
                   ),
                   if (_isEditing && _attachments.isNotEmpty)
@@ -2677,7 +2668,6 @@ class _DiaryReadView extends StatelessWidget {
     required this.insightFuture,
     required this.error,
     required this.onRefresh,
-    required this.onRegenerationQueued,
   });
 
   final String text;
@@ -2688,7 +2678,6 @@ class _DiaryReadView extends StatelessWidget {
   final Future<_ReadInsightData>? insightFuture;
   final String? error;
   final VoidCallback onRefresh;
-  final VoidCallback onRegenerationQueued;
 
   @override
   Widget build(BuildContext context) {
@@ -2725,7 +2714,6 @@ class _DiaryReadView extends StatelessWidget {
             insightFuture: insightFuture,
             error: error,
             onRefresh: onRefresh,
-            onRegenerationQueued: onRegenerationQueued,
           ),
           const SizedBox(height: 24),
           const _ReadEndMark(),
@@ -2850,61 +2838,12 @@ class _ReadInsightSection extends StatelessWidget {
     required this.insightFuture,
     required this.error,
     required this.onRefresh,
-    required this.onRegenerationQueued,
   });
 
   final bool isAnalyzing;
   final Future<_ReadInsightData>? insightFuture;
   final String? error;
   final VoidCallback onRefresh;
-  final VoidCallback onRegenerationQueued;
-
-  Future<void> _editDayLine(BuildContext context, EntrySummary summary) async {
-    var draft = summary.dayUserLine;
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('今天的一句话'),
-        content: TextFormField(
-          initialValue: draft,
-          autofocus: true,
-          maxLines: 3,
-          maxLength: 200,
-          onChanged: (value) => draft = value,
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(dialog, true),
-              child: const Text('保存')),
-        ],
-      ),
-    );
-    if (accepted != true ||
-        !context.mounted ||
-        draft.trim() == summary.dayUserLine) return;
-    final saved = await AiQueueStorage.run(() async {
-      const diaries = DiaryRepository();
-      final entry = await diaries.getEntryById(summary.entryId);
-      if (entry == null ||
-          !entry.updatedAt.isAtSameMomentAs(summary.entryUpdatedAt))
-        return false;
-      if (!await const EntrySummaryRepository().saveDayUserLine(summary, draft))
-        return false;
-      await const MemoryRepository().saveUserCorrection(
-          target: 'day:${entry.id}',
-          label: '今天的一句话',
-          text: draft,
-          sourceIds: [entry.id]);
-      await diaries.markPeriodAnalysisChanged(entry);
-      return true;
-    });
-    if (!context.mounted) return;
-    if (saved) onRegenerationQueued();
-    ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(saved ? '已保存今天的一句话' : '日记已有变化，请重新打开后再编辑')));
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -2914,31 +2853,28 @@ class _ReadInsightSection extends StatelessWidget {
       builder: (context, snapshot) {
         final data = snapshot.data;
         final status = data?.status;
-        final insight = data?.insight;
         final summary = data?.summary;
         final busy = status?.state == DiaryAnalysisState.queued ||
             status?.state == DiaryAnalysisState.analyzing;
-        final actions = [
-          if (summary != null && data?.developerMode == true)
-            SummaryCopyButton(
-              title: '日记摘要',
-              buildText: () => diarySummaryCopyText(summary,
-                  narrativeVerified: data?.proposalAnchored == true &&
-                      data?.proposalReplaced != true),
-              style: IconButton.styleFrom(iconSize: 17),
-            ),
-          IconButton(
-            tooltip: '重新分析',
-            onPressed: busy ? null : onRefresh,
-            icon: const Icon(Icons.refresh, size: 18),
-          ),
-        ];
-        final showFeedback = insight != null &&
-            error == null &&
-            !busy &&
-            status?.state != DiaryAnalysisState.failed &&
-            status?.state != DiaryAnalysisState.incomplete;
-        final content = error != null
+        final verified =
+            data?.proposalAnchored == true && data?.proposalReplaced != true;
+        final analysis = verified
+            ? summary!.dayAnalysisText
+            : summary?.dayProposal != null
+                ? ''
+                : data?.insight?.reflection.trim() ?? '';
+        final copyStatus = error ??
+            switch (status?.state) {
+              DiaryAnalysisState.failed ||
+              DiaryAnalysisState.incomplete ||
+              DiaryAnalysisState.queued ||
+              DiaryAnalysisState.analyzing =>
+                status?.message ?? '分析未完成',
+              _ when summary?.dayProposal != null && !verified =>
+                '原文有变化，分析待复核。',
+              _ => null,
+            };
+        final Widget content = error != null
             ? _InsightErrorBlock(message: error!)
             : switch (status?.state) {
                 DiaryAnalysisState.failed =>
@@ -2948,74 +2884,104 @@ class _ReadInsightSection extends StatelessWidget {
                 DiaryAnalysisState.queued ||
                 DiaryAnalysisState.analyzing =>
                   _InsightLoadingBlock(message: status?.message),
-                _ => insight == null
-                    ? const _InsightEmptyBlock()
-                    : _InsightResultBlock(
-                        insight: insight,
-                        actions: actions,
-                        onRegenerationQueued: onRegenerationQueued,
-                      ),
+                _
+                    when data?.proposalReplaced == true ||
+                        (summary?.dayProposal != null && !verified) =>
+                  const Text('原文有变化，分析待复核。'),
+                _ when analysis.isEmpty && data?.insight != null =>
+                  const Text('这篇日记暂时没有可核对的分析。'),
+                _ when analysis.isEmpty => const _InsightEmptyBlock(),
+                _ => SimpleMarkdownText(text: analysis),
               };
-        final showDayNarrative = summary != null &&
-            summary.dayNarrative.isNotEmpty &&
-            data?.proposalAnchored == true &&
+        final showRelated = !busy &&
+            error == null &&
+            analysis.isNotEmpty &&
             (status == null || status.state == DiaryAnalysisState.completed);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (showDayNarrative)
-              ExpansionTile(
-                key: PageStorageKey('day-narrative-${summary.entryId}'),
-                initiallyExpanded: true,
-                tilePadding: EdgeInsets.zero,
-                title:
-                    Text(summary.dayTitle.isEmpty ? '日总结' : summary.dayTitle),
-                children: [
-                  SimpleMarkdownText(text: summary.dayNarrative),
-                  if (summary.dayQuote.isNotEmpty)
-                    Text('“${summary.dayQuote}”'),
-                  if (summary.dayProposal case final proposal?) ...[
-                    const SizedBox(height: 10),
-                    Text(proposal.claim),
-                    if (data?.proposalReplaced == true)
-                      Text('后来有记录更正了这条证据，待复核',
-                          style: Theme.of(context).textTheme.bodySmall)
-                    else if (snapshot.connectionState ==
-                        ConnectionState.done) ...[
-                      Text(proposal.question),
-                      NarrativeVerdictActions(proposal: proposal),
-                    ],
-                  ],
-                  if (summary.dayUserLine.isNotEmpty)
-                    Text('你留下的一句话\n${summary.dayUserLine}'),
-                  TextButton(
-                      onPressed: () => _editDayLine(context, summary),
-                      child: const Text('今天的一句话')),
-                ],
-              ),
-            if (!showDayNarrative && summary?.dayUserLine.isNotEmpty == true)
-              if (data?.summaryCurrent == true)
-                TextButton(
-                    onPressed: () => _editDayLine(context, summary!),
-                    child: Text('你留下的一句话\n${summary!.dayUserLine}'))
-              else
-                Text('你留下的一句话\n${summary!.dayUserLine}'),
-            if (data?.priorIntent case final intent? when !busy)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  '${DiaryEntry.dateKey(intent.createdAt.toLocal())}，你写下想试试「${intent.text}」。这次后来怎么样了？',
-                  style: Theme.of(context).textTheme.bodySmall,
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                if (data?.source case final source?
+                    when data?.developerMode == true)
+                  SummaryCopyButton(
+                    title: '日记分析',
+                    buildText: () => diaryAnalysisCopyText(
+                      source: source,
+                      analysis: copyStatus == null ? analysis : '',
+                      summary: summary,
+                      insight: data?.insight,
+                      status: copyStatus,
+                    ),
+                    style: IconButton.styleFrom(iconSize: 17),
+                  ),
+                IconButton(
+                  tooltip: '重新分析',
+                  onPressed: busy ? null : onRefresh,
+                  icon: const Icon(Icons.refresh, size: 18),
                 ),
-              ),
+              ],
+            ),
+            const SizedBox(height: 8),
             content,
-            if (!showFeedback)
-              Align(
-                  alignment: AlignmentDirectional.centerEnd,
-                  child: Wrap(children: actions)),
+            if (showRelated && data!.relatedEntries.isNotEmpty) ...[
+              const SizedBox(height: 22),
+              RelatedDiaryList(entries: data.relatedEntries),
+            ],
           ],
         );
       },
+    );
+  }
+}
+
+class RelatedDiaryList extends StatelessWidget {
+  const RelatedDiaryList({super.key, required this.entries});
+
+  final List<DiaryEntry> entries;
+
+  static Future<List<DiaryEntry>> load(
+      DiaryInsight? insight, DiaryRepository repository) async {
+    if (insight == null) return const [];
+    final ids = {
+      for (final memory in insight.relatedMemories)
+        if (memory.entryId case final id?
+            when id.isNotEmpty && id != insight.entryId)
+          id,
+    };
+    if (ids.isEmpty) return const [];
+    final entries = await repository.getEntriesByIds(ids);
+    final byId = {for (final entry in entries) entry.id: entry};
+    return [
+      for (final id in ids)
+        if (byId[id] case final entry?) entry,
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ExpansionTile(
+      title: Text('关联日记 ${entries.length} 篇', style: theme.textTheme.titleSmall),
+      tilePadding: EdgeInsets.zero,
+      childrenPadding: const EdgeInsets.only(bottom: 6),
+      expandedAlignment: Alignment.centerLeft,
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      shape: const Border(),
+      collapsedShape: const Border(),
+      children: [
+        for (final entry in entries)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: DiaryPreviewLink(
+              entryId: entry.id,
+              inline: true,
+              title:
+                  '${entry.dayKey}  ${entry.title?.trim().isNotEmpty == true ? entry.title!.trim() : entry.bodyPreview.split('\n').first.trim()}',
+            ),
+          ),
+      ],
     );
   }
 }
@@ -3137,77 +3103,22 @@ class _ReadInsightData {
   const _ReadInsightData({
     required this.insight,
     required this.status,
+    required this.source,
     required this.summary,
     required this.developerMode,
-    this.priorIntent,
+    required this.relatedEntries,
     this.proposalAnchored = false,
     this.proposalReplaced = false,
-    this.summaryCurrent = false,
   });
 
   final DiaryInsight? insight;
   final DiaryAnalysisStatus? status;
+  final DiaryEntry? source;
   final EntrySummary? summary;
   final bool developerMode;
-  final NarrativeIntent? priorIntent;
+  final List<DiaryEntry> relatedEntries;
   final bool proposalAnchored;
   final bool proposalReplaced;
-  final bool summaryCurrent;
-}
-
-class _InsightResultBlock extends StatelessWidget {
-  const _InsightResultBlock({
-    required this.insight,
-    required this.actions,
-    required this.onRegenerationQueued,
-  });
-
-  final DiaryInsight insight;
-  final List<Widget> actions;
-  final VoidCallback onRegenerationQueued;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (insight.reflection.isNotEmpty)
-          SimpleMarkdownText(text: insight.reflection),
-        if (insight.relatedMemories.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Text('关联日记', style: Theme.of(context).textTheme.titleSmall),
-          const SizedBox(height: 6),
-          for (final memory in insight.relatedMemories)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Text(
-                  '· ${memory.title}${memory.reason.isEmpty ? '' : '：${memory.reason}'}'),
-            ),
-        ],
-        if (insight.stoneTitle.isNotEmpty ||
-            insight.stoneDescription.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          Text('建议', style: Theme.of(context).textTheme.titleSmall),
-          const SizedBox(height: 6),
-          if (insight.stoneTitle.isNotEmpty)
-            Text(insight.stoneTitle,
-                style: const TextStyle(fontWeight: FontWeight.w600)),
-          if (insight.stoneDescription.isNotEmpty)
-            SimpleMarkdownText(text: insight.stoneDescription),
-        ],
-        const SizedBox(height: 12),
-        Align(
-          alignment: AlignmentDirectional.centerEnd,
-          child: AiFeedbackBar(
-            entryId: insight.entryId,
-            compact: true,
-            leadingActions: actions,
-            onRegenerationQueued: onRegenerationQueued,
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 class _MarkdownPreview extends StatelessWidget {

@@ -10,24 +10,20 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../ai_insight/presentation/summary_copy_button.dart';
-import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 import '../../diary/presentation/diary_edit_page.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_entry.dart';
-import '../../../data/models/narrative_proposal.dart';
 import '../../../data/models/period_summary.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
 import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
-import '../../../data/repositories/insight_repository.dart';
 import '../../../data/repositories/memory_repository.dart';
 import '../../../data/repositories/period_summary_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
-import '../../../data/services/ai_queue_storage.dart';
 
 class ReviewPage extends StatefulWidget {
   const ReviewPage({super.key, this.active = true, this.activity});
@@ -1629,7 +1625,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
   final _runner = const AiAnalysisQueueRunner();
   late Future<_PeriodSummaryCardData> _future;
   bool _isRegenerating = false;
-  bool _collapsed = false;
 
   @override
   void initState() {
@@ -1699,7 +1694,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
       status: status,
       job: job,
       userNote: note?.summary ?? '',
-      replacedEvidence: replaced,
       staleProposals: {
         ...changedEndings,
         for (final proposal in proposals)
@@ -1709,58 +1703,7 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                   .any((id) => replaced[id]?.contains(source.id) == true)))
             proposal.id,
       },
-      staleSources: versions.entries
-          .where((entry) =>
-              current[entry.key]?.updatedAt.isAtSameMomentAs(entry.value) !=
-              true)
-          .map((entry) => entry.key)
-          .toSet(),
     );
-  }
-
-  Future<void> _editPeriodNote(PeriodSummary summary, String previous) async {
-    var draft = previous;
-    final save = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('补充这段回望'),
-        content: TextFormField(
-          initialValue: previous,
-          autofocus: true,
-          maxLength: 500,
-          maxLines: 4,
-          onChanged: (value) => draft = value,
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(dialog, true),
-              child: const Text('保存')),
-        ],
-      ),
-    );
-    if (save != true || !mounted || draft.trim() == previous) return;
-    final saved = await AiQueueStorage.run(() async {
-      final current = await _repository.getSummary(summary.id);
-      if (current == null ||
-          !current.generatedAt.isAtSameMomentAs(summary.generatedAt))
-        return false;
-      final sourceIds = {
-        for (final passage in current.passages) ...passage.entryIds,
-        ...current.representativeEntryIds,
-        ...current.coveredEntryIds.take(3),
-      };
-      return const MemoryRepository().saveUserCorrection(
-          target: 'period:${summary.id}',
-          label: summary.type == PeriodSummaryType.year ? '年度回望补充' : '月度回望补充',
-          text: draft,
-          sourceIds: sourceIds.take(16));
-    });
-    if (!mounted) return;
-    if (saved) _refreshFromQueue();
-    ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(saved ? '已保存你的补充' : '总结或原文已有变化，请重新打开后编辑')));
   }
 
   void _refreshFromQueue() {
@@ -1839,19 +1782,10 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
       builder: (context, snapshot) {
         final data = snapshot.data;
         final summary = data?.summary;
-        List<Widget> verdictActions(NarrativeProposal proposal) => [
-              Text(proposal.question),
-              if (data?.staleProposals.contains(proposal.id) == true)
-                Text('证据有变化，这条读法待复核',
-                    style: Theme.of(context).textTheme.bodySmall)
-              else if (snapshot.connectionState == ConnectionState.done)
-                NarrativeVerdictActions(
-                    key: ValueKey(proposal.id), proposal: proposal),
-            ];
         if (summary == null) {
           final title =
               widget.type == PeriodSummaryType.month ? '月度总结' : '年度总结';
-          final message = data?.status?.message ??
+          final message = data?.generationIssue ?? data?.status?.message ??
               (data?.isActive ?? false ? '${title}正在等待后台整理' : '等待生成$title');
           return Card(
             elevation: 0,
@@ -1927,208 +1861,66 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                               : const Icon(Icons.refresh_outlined),
                           onPressed: _isRegenerating ? null : _regenerate,
                         ),
-                        IconButton(
-                          tooltip: _collapsed ? '展开$title' : '折叠$title',
-                          style: _quietIconButtonStyle(context),
-                          icon: AnimatedRotation(
-                            turns: _collapsed ? -0.25 : 0.25,
-                            duration: const Duration(milliseconds: 180),
-                            curve: Curves.easeOutCubic,
-                            child: const Icon(Icons.chevron_right),
-                          ),
-                          onPressed: () =>
-                              setState(() => _collapsed = !_collapsed),
-                        ),
                       ],
                     ),
-                    if (data?.isActive ?? false)
+                    if (data?.isActive == true && data?.generationIssue == null)
                       Text(
                         data?.status?.message ?? '队列中',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
-                    if (!_collapsed) ...[
-                      const SizedBox(height: 12),
-                      if (summary.generator.startsWith('local-fallback'))
-                        Text(
+                    const SizedBox(height: 12),
+                    if (summary.generator.startsWith('local-fallback'))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(
                             summary.generator == 'local-fallback-evidence-v2'
                                 ? '快速整理（等待跨期线索）'
                                 : '快速整理（AI 精读暂不可用）',
-                            style: Theme.of(context).textTheme.titleSmall),
-                      for (final line in summary.previousContext)
-                        Text('上一次回望留下一句：「$line」'),
-                      for (final continuation
-                          in summary.annualContinuations) ...[
-                        Text(continuation.text),
-                        Text(
-                            '${continuation.firstSeen} 至 ${continuation.lastSeen}',
                             style: Theme.of(context).textTheme.bodySmall),
-                        if (continuation.proposal case final proposal?)
-                          ...verdictActions(proposal),
-                        Wrap(spacing: 8, children: [
-                          for (final (index, id)
-                              in continuation.entryIds.indexed)
-                            DiaryPreviewLink(
-                                entryId: id,
-                                title: data?.staleSources.contains(id) == true
-                                    ? '待复核 · 前情原文 ${index + 1}'
-                                    : '前情原文 ${index + 1}'),
-                        ]),
-                        const SizedBox(height: 8),
-                      ],
-                      if (summary.passages.isEmpty)
-                        Text(summary.brief)
-                      else
-                        for (final passage in summary.visiblePassages) ...[
-                          Text(passage.text),
-                          if (passage.evidenceLevel.isNotEmpty)
-                            Text(passage.evidenceLevel == 'direct'
-                                ? '原文支持'
-                                : '候选推测'),
-                          if (passage.proposal case final proposal?)
-                            ...verdictActions(proposal),
-                          Wrap(spacing: 8, children: [
-                            for (final (index, id) in passage.entryIds.indexed)
-                              DiaryPreviewLink(
-                                  entryId: id,
-                                  title: data?.staleSources.contains(id) == true
-                                      ? '待复核 · 原文 ${index + 1}'
-                                      : '原文 ${index + 1}'),
-                          ]),
-                          const SizedBox(height: 8),
-                        ],
-                      if (updateMessage.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          updateMessage,
-                          style:
-                              Theme.of(context).textTheme.bodySmall?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant,
-                                  ),
+                      ),
+                    if (data?.generationIssue case final reason?)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Text(reason,
+                            style: Theme.of(context).textTheme.bodySmall),
+                      ),
+                    if (summary.passages.isEmpty)
+                      Text(summary.brief)
+                    else ...[
+                      if (summary.previousContext.isNotEmpty)
+                        _PeriodReadingParagraph(
+                            text: summary.previousContext
+                                .map((line) => '上一次回望留下一句：「$line」')
+                                .join('\n')),
+                      for (final continuation in summary.annualContinuations)
+                        _PeriodReadingParagraph(
+                          text: continuation.text,
+                          needsReview: data?.staleProposals
+                                  .contains(continuation.proposal?.id) ==
+                              true,
                         ),
-                      ],
-                      if (summary.themes.isNotEmpty ||
-                          summary.emotions.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            for (final theme in summary.themes.take(6))
-                              Chip(label: Text(theme)),
-                            for (final emotion in summary.emotions.take(3))
-                              Chip(
-                                avatar:
-                                    const Icon(Icons.mood_outlined, size: 16),
-                                label: Text(emotion),
-                              ),
-                          ],
+                      for (final passage in summary.visiblePassages)
+                        _PeriodReadingParagraph(
+                          text: passage.text,
+                          needsReview: data?.staleProposals
+                                  .contains(passage.proposal?.id) ==
+                              true,
                         ),
-                      ],
-                      if (summary.relationshipHighlights.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text('关系变化',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        const SizedBox(height: 6),
-                        for (final line
-                            in summary.relationshipHighlights.take(3))
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(line),
-                          ),
-                      ],
-                      if (summary.growthHighlights.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text('成长线索',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        const SizedBox(height: 6),
-                        for (final line in summary.growthHighlights.take(4))
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(line),
-                          ),
-                      ],
-                      if (summary.notableChanges.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text('值得注意的变化',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        const SizedBox(height: 6),
-                        for (final line in summary.notableChanges.take(4))
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(line),
-                          ),
-                      ],
-                      if (summary.quietThreads.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text('本期未再写到的线索',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        const SizedBox(height: 6),
-                        for (final line in summary.quietThreads)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(line),
-                          ),
-                      ],
-                      if (summary.threadCrossings.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text('线索交叉',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        for (final crossing in summary.threadCrossings) ...[
-                          const SizedBox(height: 6),
-                          Text(crossing.text),
-                          Wrap(spacing: 8, children: [
-                            for (final id in crossing.entryIds)
-                              DiaryPreviewLink(
-                                entryId: id,
-                                title:
-                                    '${data?.crossingNeedsReview(crossing, id) == true ? '待复核 · ' : ''}'
-                                    '${DiaryEntry.dateKey(crossing.evidence.firstWhere((item) => item.entryId == id).date)}',
-                              ),
-                          ]),
-                        ],
-                      ],
-                      if (summary.stoneHighlights.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text('成长线索',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        const SizedBox(height: 6),
-                        for (final line in summary.stoneHighlights.take(4))
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 4),
-                            child: Text(line),
-                          ),
-                      ],
-                      if (summary.outlook.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text(
-                            summary.generator == 'ai-thread-v2'
-                                ? '留一个问题'
-                                : '接下来',
-                            style: Theme.of(context).textTheme.titleSmall),
-                        const SizedBox(height: 6),
-                        Text(summary.outlook),
-                      ],
                       if (summary.evidenceBoundary.isNotEmpty)
-                        Text(summary.evidenceBoundary),
-                      if (data?.userNote.isNotEmpty == true) ...[
-                        const SizedBox(height: 12),
-                        Text(data!.userNote),
-                      ],
-                      if (summary.entryCount > 0)
-                        TextButton(
-                            onPressed: () =>
-                                _editPeriodNote(summary, data?.userNote ?? ''),
-                            child: Text(data?.userNote.isNotEmpty == true
-                                ? '编辑你的补充'
-                                : '补充这段回望')),
-                      if (developerMode &&
-                          (summary.contextDebugSummary.isNotEmpty ||
-                              summary.contextSourceLines.isNotEmpty)) ...[
-                        const SizedBox(height: 12),
-                        _PeriodSummaryDebugSources(summary: summary),
-                      ],
+                        Text(summary.evidenceBoundary,
+                            style: Theme.of(context).textTheme.bodySmall),
+                    ],
+                    if (updateMessage.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(updateMessage,
+                            style: Theme.of(context).textTheme.bodySmall),
+                      ),
+                    if (developerMode &&
+                        (summary.contextDebugSummary.isNotEmpty ||
+                            summary.contextSourceLines.isNotEmpty)) ...[
+                      const SizedBox(height: 12),
+                      _PeriodSummaryDebugSources(summary: summary),
                     ],
                   ],
                 ),
@@ -2161,13 +1953,34 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
   }
 }
 
+class _PeriodReadingParagraph extends StatelessWidget {
+  const _PeriodReadingParagraph({required this.text, this.needsReview = false});
+
+  final String text;
+  final bool needsReview;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(text, style: theme.textTheme.bodyMedium?.copyWith(height: 1.55)),
+          if (needsReview)
+            Text('原文有变化，这段待复核。', style: theme.textTheme.bodySmall),
+        ],
+      ),
+    );
+  }
+}
+
 class _PeriodSummaryCardData {
   const _PeriodSummaryCardData({
     this.summary,
     this.status,
     this.job,
-    this.staleSources = const {},
-    this.replacedEvidence = const {},
     this.staleProposals = const {},
     this.userNote = '',
   });
@@ -2175,20 +1988,28 @@ class _PeriodSummaryCardData {
   final PeriodSummary? summary;
   final PeriodSummaryStatus? status;
   final AiAnalysisJob? job;
-  final Set<String> staleSources;
-  final Map<String, Set<String>> replacedEvidence;
   final Set<String> staleProposals;
   final String userNote;
 
-  bool crossingNeedsReview(PeriodThreadCrossing crossing, String entryId) =>
-      staleSources.contains(entryId) ||
-      crossing.replacedEntryIds(replacedEvidence).contains(entryId);
+  String? get generationIssue {
+    if (job?.unresolvedError case final reason?) {
+      return job!.state == AiAnalysisJobState.failed
+          ? '本次总结未更新\n$reason'
+          : '本次总结暂未更新，等待重试\n$reason';
+    }
+    if (!isActive && status?.state == PeriodSummaryState.failed) {
+      return status?.message;
+    }
+    return null;
+  }
 
-  bool get isActive =>
-      job != null &&
-      (job!.state == AiAnalysisJobState.pending ||
-          job!.state == AiAnalysisJobState.running ||
-          job!.state == AiAnalysisJobState.incomplete);
+  bool get isActive => switch (job?.state) {
+        AiAnalysisJobState.pending ||
+        AiAnalysisJobState.running ||
+        AiAnalysisJobState.incomplete =>
+          true,
+        _ => false,
+      };
 }
 
 class _PeriodSummaryDebugSources extends StatelessWidget {

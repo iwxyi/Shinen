@@ -25,6 +25,15 @@
         "supersedes_evidence_id": {"type": ["string", "null"]}
       }
     },
+    "day_analysis": {
+      "type": "object",
+      "required": ["analysis", "anchor", "hypothesis_key"],
+      "properties": {
+        "analysis": {"$ref": "#/$defs/text"},
+        "anchor": {"$ref": "#/$defs/text"},
+        "hypothesis_key": {"$ref": "#/$defs/text"}
+      }
+    },
     "day": {
       "type": "object",
       "required": ["title", "narrative", "anchor", "hypothesis_key", "candidate_meaning_chain", "verdict_question"],
@@ -33,7 +42,7 @@
         "narrative": {"type": "string", "minLength": 1, "maxLength": 200},
         "anchor": {"$ref": "#/$defs/text"},
         "hypothesis_key": {"$ref": "#/$defs/text"},
-        "candidate_meaning_chain": {"type": "string", "pattern": "可能|也许|是不是"},
+        "candidate_meaning_chain": {"$ref": "#/$defs/text"},
         "verdict_question": {"$ref": "#/$defs/question"}
       }
     },
@@ -48,6 +57,7 @@
         "tension": {"$ref": "#/$defs/text"},
         "direction": {"enum": ["continuing", "turning", "dormant", "echo", "ended", "resolved"]},
         "evidence_level": {"enum": ["direct", "inferred"]},
+        "completion_quote": {"$ref": "#/$defs/text"},
         "historical_quotes": {"type": "array", "maxItems": 3, "items": {"$ref": "#/$defs/cited_quote"}},
         "verdict_question": {"$ref": "#/$defs/question"}
       }
@@ -94,6 +104,7 @@
               "prior_unresolved": {"$ref": "#/$defs/text"},
               "fate": {"enum": ["continued", "transformed", "bypassed", "resolved", "silent"]},
               "note": {"$ref": "#/$defs/text"},
+              "completion_quote": {"$ref": "#/$defs/text"},
               "evidence_ids": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}}
             }
           }

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../../data/models/diary_entry.dart';
+import '../../../data/models/diary_insight.dart';
 import '../../../data/models/entry_summary.dart';
 import '../../../data/models/period_summary.dart';
 import '../../../data/utils/ai_source_formatter.dart';
@@ -37,39 +39,41 @@ class SummaryCopyButton extends StatelessWidget {
       );
 }
 
-String diarySummaryCopyText(EntrySummary summary,
-        {required bool narrativeVerified}) =>
+String diaryAnalysisCopyText({
+  required DiaryEntry source,
+  required String analysis,
+  EntrySummary? summary,
+  DiaryInsight? insight,
+  String? status,
+}) {
+  final title = source.title?.trim().replaceAll(RegExp(r'\s+'), ' ') ?? '';
+  return [
+    '# 日记与 AI 分析 · ${source.dayKey}',
     [
-      if (summary.dayNarrative.isNotEmpty && narrativeVerified) ...[
-        '日总结 · ${_day(summary.date)}',
-        if (summary.dayTitle.isNotEmpty) summary.dayTitle,
-        summary.dayNarrative,
-        if (summary.dayProposal case final proposal?) ...[
-          proposal.claim,
-          proposal.question,
-        ],
-        if (summary.dayQuote.isNotEmpty) '值得留下一句\n${summary.dayQuote}',
-        if (summary.dayUserLine.isNotEmpty) '你留下的一句话\n${summary.dayUserLine}',
-        '来源日记 ${formatAiSourceId('entry', summary.entryId)}',
-      ] else ...[
-        '日记摘要 · ${_day(summary.date)}',
-        if (summary.dayNarrative.isNotEmpty) '日总结待复核',
-        if (summary.title.isNotEmpty) summary.title,
-        if (summary.brief.isNotEmpty) summary.brief,
-        if (summary.keyPoints.isNotEmpty) _section('要点', summary.keyPoints),
-        if (summary.importantQuotes.isNotEmpty)
-          _section('日记引文', summary.importantQuotes),
-        if (summary.people.isNotEmpty) '人物 ${summary.people.join('、')}',
-        if (summary.places.isNotEmpty) '地点 ${summary.places.join('、')}',
-        if (summary.emotion.isNotEmpty) '情绪 ${summary.emotion}',
-        '来源日记 ${formatAiSourceId('entry', summary.entryId)}\n'
-            '生成时间 ${summary.generatedAt.toIso8601String()}\n'
-            '生成方式 ${summary.generator} · 修订 ${summary.revision}',
-        if (summary.qualityWarnings.isNotEmpty)
-          _section('摘要提示', summary.qualityWarnings),
-      ],
-      narrativeEvidenceCopyBlock({'day': summary.toJson()}),
-    ].join('\n\n');
+      if (title.isNotEmpty) '- 标题 $title',
+      '- 日记 ${formatAiSourceId('entry', source.id)}',
+      '- 原文版本 ${source.updatedAt.toIso8601String()}',
+      if (status?.isNotEmpty == true) '- 分析状态 $status',
+    ].join('\n'),
+    '## 日记原文\n\n${_literalBlock(source.content, 'text')}',
+    '## AI 分析\n\n${_literalBlock(analysis.isEmpty ? '暂无可展示的分析。' : analysis, 'markdown')}',
+    if (summary != null || insight != null)
+      '## 开发者调试\n\n${narrativeEvidenceCopyBlock({
+            if (summary != null) 'day': summary.toJson(),
+            if (insight != null) 'insight': insight.toJson(),
+          })}',
+  ].join('\n\n');
+}
+
+String _literalBlock(String text, String language) {
+  var fenceLength = 3;
+  for (final run in RegExp(r'`+').allMatches(text)) {
+    final length = run.end - run.start;
+    if (length >= fenceLength) fenceLength = length + 1;
+  }
+  final fence = '`' * fenceLength;
+  return '$fence$language\n$text\n$fence';
+}
 
 String periodSummaryCopyText(PeriodSummary summary,
         {String update = '',

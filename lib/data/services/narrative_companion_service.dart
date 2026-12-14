@@ -429,7 +429,7 @@ class NarrativeCompanionService {
         final ids = [...support, ...counter].map((item) => item.id).toList();
         final sources = grounding.resolve(ids, related, deep: true);
         final claim = NarrativeEvidenceService.text(reading['claim']);
-        if (sources == null || !_possiblyGrounded(claim)) continue;
+        if (sources == null || claim.isEmpty) continue;
         final relevantRecords = related
             .expand((id) => grounding.threads[id]!.chain)
             .where((item) => item.supportsProposal)
@@ -655,10 +655,6 @@ class NarrativeCompanionService {
               : _ClarificationCause.unusableDraft);
     }
   }
-
-  static bool _possiblyGrounded(String claim) =>
-      RegExp(r'可能|也许|一种读法').hasMatch(claim) &&
-      !RegExp(r'你是|你总是|试着建立内在评价标准|因为童年').hasMatch(claim);
 
   static Map<String, ({int score, Set<String> evidenceIds})> _sceneCues(
       String question, List<NarrativeThread> archive) {

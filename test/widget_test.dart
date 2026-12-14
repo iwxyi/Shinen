@@ -308,8 +308,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets(
-      'today insight opens the past diary and a private editable companion draft',
+  testWidgets('related diary previews preserve the full reader history',
       (tester) async {
     SharedPreferences.setMockInitialValues({'ai.analysis.jobs.paused': true});
     final now = DateTime.now();
@@ -328,6 +327,7 @@ void main() {
           createdAt: date,
           updatedAt: date,
           content: content,
+          title: id.endsWith('past') ? '留给家人的周末' : '今天的周末安排',
           location: '',
           weather: '',
           temperature: null));
@@ -344,31 +344,72 @@ void main() {
         },
       ],
     }));
-    await tester.pumpWidget(const MaterialApp(home: TodayPage()));
+    await const InsightRepository().saveInsight(DiaryInsight.fromJson({
+      'entryId': 'today-conversation-past',
+      'entryDate': now.subtract(const Duration(days: 35)).toIso8601String(),
+      'reflection': '你把周末留给了家人。',
+      'relatedMemories': [
+        {'entryId': 'today-conversation-current', 'title': '今天的周末安排'},
+      ],
+    }));
+    await tester.pumpWidget(const MaterialApp(
+        onGenerateRoute: AppRoutes.onGenerateRoute, home: TodayPage()));
     await _settle(tester);
 
-    final past = find.widgetWithText(TextButton, '留给家人的周末');
-    await tester.scrollUntilVisible(past, 250,
+    final related = find.text('关联日记 1 篇');
+    await tester.scrollUntilVisible(related, 250,
         scrollable: find.byType(Scrollable).first);
     await _settle(tester);
+    final past = find.ancestor(
+      of: find.textContaining('留给家人的周末'),
+      matching: find.byType(TextButton),
+    );
+    expect(past, findsNothing);
+    await tester.tap(related);
+    await _settle(tester);
+    expect(past, findsOneWidget);
+    expect(find.text('继续聊'), findsNothing);
     await tester.tap(past);
     await _settle(tester);
+    final preview = find.byType(DiaryPreviewDialog);
+    final open = find.widgetWithText(FilledButton, '打开完整日记');
+    expect(preview, findsOneWidget);
     expect(find.text('以前把周末留给家人。', findRichText: true), findsOneWidget);
-    await tester.tap(find.byTooltip('关闭'));
+    await tester.tap(open);
     await _settle(tester);
-
-    await tester.tap(find.widgetWithText(TextButton, '继续聊'));
+    expect(preview, findsNothing);
+    final pastReader = find.byWidgetPredicate((widget) =>
+        widget is DiaryEditPage && widget.entryId == 'today-conversation-past');
+    final pastRelated = find.descendant(of: pastReader, matching: related);
+    await tester.ensureVisible(pastRelated);
+    await tester.tap(pastRelated);
     await _settle(tester);
-    expect(find.text('带上 2 篇日记'), findsOneWidget);
-    final input = find.descendant(
-        of: find.byType(CompanionPage), matching: find.byType(TextField));
-    expect(tester.widget<TextField>(input).controller!.text,
-        contains('把这两篇日记放在一起回看'));
-    expect(find.text('理解问题'), findsNothing);
-    await tester.tap(find.byTooltip('移除日记上下文'));
+    final currentLink = find.ancestor(
+      of: find.descendant(
+          of: pastReader, matching: find.textContaining('今天的周末安排')),
+      matching: find.byType(TextButton),
+    );
+    await tester.ensureVisible(currentLink);
+    await tester.tap(currentLink);
     await _settle(tester);
-    expect(find.text('带上 2 篇日记'), findsNothing);
-    expect(tester.widget<TextField>(input).controller!.text, isNotEmpty);
+    expect(preview, findsOneWidget);
+    await tester.tap(open);
+    await _settle(tester);
+    final activeReader = find.byElementPredicate((element) =>
+        element.widget is DiaryReader && ModalRoute.isCurrentOf(element) == true);
+    expect(
+      tester.widget<DiaryReader>(activeReader).sequence.id,
+      'today-conversation-current',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await _settle(tester);
+    expect(
+      tester.widget<DiaryReader>(activeReader).sequence.id,
+      'today-conversation-past',
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await _settle(tester);
+    expect(find.byType(TodayPage), findsOneWidget);
   });
 
   testWidgets('companion page shows progress before revealing answer',
@@ -871,6 +912,21 @@ void main() {
         generator: 'test',
       ));
 
+      final summaryId = type == PeriodSummaryType.month
+          ? PeriodSummaryRepository.monthId(date)
+          : PeriodSummaryRepository.yearId(date.year);
+      await const AiAnalysisQueueRepository().saveJob(AiAnalysisJob(
+        id: summaryId,
+        entryId: summaryId,
+        pipelineVersion: 1,
+        type: type == PeriodSummaryType.month
+            ? AiAnalysisJobType.monthSummary : AiAnalysisJobType.yearSummary,
+        state: AiAnalysisJobState.failed,
+        currentStage: AiAnalysisStage.generatingSummary,
+        createdAt: now,
+        updatedAt: now,
+        lastError: '总结已生成，但写入本地存储失败：存储空间不足',
+      ));
       await tester.pumpWidget(const MaterialApp(home: ReviewPage()));
       await _settle(tester);
       await tester.tap(find.text(tab));
@@ -878,6 +934,7 @@ void main() {
       final copy = find.byTooltip('复制$label');
       await tester.scrollUntilVisible(copy, 260,
           scrollable: find.byType(Scrollable).first);
+      expect(find.textContaining('写入本地存储失败：存储空间不足'), findsOneWidget);
       await tester.tap(copy);
       await tester.pump();
       expect(copied, startsWith(label));
@@ -889,7 +946,7 @@ void main() {
       expect(copied, isNot(contains(entry.content)));
 
       final proposalCount = type == PeriodSummaryType.year ? 2 : 1;
-      expect(find.text('这说的是我'), findsNWidgets(proposalCount));
+      expect(find.text('这说的是我'), findsNothing);
       if (type == PeriodSummaryType.month) {
         await _withBackgroundWork(
             tester, () => archive.clearEnding(endingThread));
@@ -904,7 +961,7 @@ void main() {
                 })));
       }
       await _settle(tester);
-      expect(find.text('证据有变化，这条读法待复核'), findsNWidgets(proposalCount));
+      expect(find.text('原文有变化，这段待复核。'), findsNWidgets(proposalCount));
       expect(find.text('这说的是我'), findsNothing);
       expect(find.text(proposal.claim), findsOneWidget);
     });
@@ -1058,7 +1115,23 @@ void main() {
     await tester.tap(find.text('我'));
     await _settle(tester);
 
+    await const AiAnalysisQueueRepository().saveJob(AiAnalysisJob(
+      id: AiAnalysisQueueRepository.userProfileJobId,
+      entryId: 'ai-user-profile',
+      type: AiAnalysisJobType.userProfile,
+      pipelineVersion: 1,
+      state: AiAnalysisJobState.failed,
+      currentStage: AiAnalysisStage.generatingSummary,
+      createdAt: date,
+      updatedAt: date,
+      lastError: '画像反例引文与所选日记原文不符',
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await _settle(tester);
+
     expect(find.text('用户画像'), findsOneWidget);
+    expect(find.textContaining('画像反例引文与所选日记原文不符'), findsOneWidget);
     expect(find.text('画像决策'), findsNothing);
     expect(find.textContaining('用户正在学习把项目经历沉淀'), findsOneWidget);
     expect(find.textContaining('关系和工作建议需要避免空泛鼓励'), findsOneWidget);
@@ -1139,10 +1212,10 @@ void main() {
     await tester.pumpWidget(const TraceStoneApp());
     await tester.tap(find.text('我'));
     await _settle(tester);
-    expect(find.text('那天晚饭后，你出了门。'), findsOneWidget);
-    expect(find.text('你可能在守住能喘口气的时间。'), findsOneWidget);
-    expect(find.text('你可能因此少了一些一起吃饭的机会。'), findsOneWidget);
-    expect(find.text('你想和家人坐一会儿的时候，也会留下。'), findsOneWidget);
+    expect(find.textContaining('那天晚饭后，你出了门。'), findsOneWidget);
+    expect(find.textContaining('你可能在守住能喘口气的时间。'), findsOneWidget);
+    expect(find.textContaining('你可能因此少了一些一起吃饭的机会。'), findsOneWidget);
+    expect(find.textContaining('你想和家人坐一会儿的时候，也会留下。'), findsOneWidget);
     expect(find.text('查看观察依据与原文'), findsOneWidget);
     expect(find.textContaining('持续偏好 ·'), findsNothing);
     final copy = find.byTooltip('复制画像');
@@ -1260,13 +1333,10 @@ void main() {
     await const InsightRepository().saveInsight(insight);
     AiAnalysisQueueBus.bump();
     await _settle(tester);
-    expect(find.text('给我的建议'), findsOneWidget);
-    expect(find.textContaining('明天晚饭后散步 10 分钟'), findsOneWidget);
+    expect(find.text('给我的建议'), findsNothing);
+    expect(find.textContaining('明天晚饭后散步 10 分钟'), findsNothing);
     expect(find.text('开发者分析结构'), findsNothing);
-    await tester.ensureVisible(find.text('有帮助'));
-    await tester.tap(find.text('有帮助'));
-    await tester.pump();
-    expect(find.text('已记录反馈'), findsOneWidget);
+    expect(find.text('有帮助'), findsNothing);
 
     SharedPreferences.setMockInitialValues({
       'settings.developerMode': true,
@@ -1469,6 +1539,25 @@ void main() {
       'entryDate': '2025-01-01',
       'reflection': '已有的日记洞察',
     }));
+    final thirdEntry = (await diaries.getEntryById('preview-third'))!;
+    final thirdAnalysis = NarrativeProposal.create(
+      scope: 'day:${thirdEntry.id}',
+      hypothesis: '留下一段记录',
+      claim: '你可能想保留这一刻发生的事。',
+      question: '这段记录对你来说重要吗？',
+      threadIds: {'keeping-a-record'},
+      sources: [
+        ThreadEvidence.anchor(thirdEntry, thirdEntry.content,
+            ThreadIncrement.newEvidence, '具体场景', thirdEntry.date),
+      ],
+    );
+    await const EntrySummaryRepository().saveSummary(
+      const EntrySummaryService().buildSummary(thirdEntry, []).copyWith(
+        dayNarrative: thirdAnalysis.claim,
+        dayAnchor: thirdEntry.content,
+        dayProposal: thirdAnalysis,
+      ),
+    );
 
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
     await _settle(tester);
@@ -1541,6 +1630,8 @@ void main() {
     expect(find.text('3/3'), findsOneWidget);
     expect(nextEdge, findsNothing);
     expect(find.text('第三篇正文', findRichText: true), findsOneWidget);
+    expect(find.text(thirdAnalysis.claim, findRichText: true), findsOneWidget);
+    expect(find.text('AI 分析'), findsNothing);
     final right = find.descendant(
         of: dialog,
         matching: find.widgetWithIcon(IconButton, Icons.chevron_right));
@@ -1566,7 +1657,8 @@ void main() {
     await _settle(tester);
     expect(find.text('1/3'), findsOneWidget);
     expect(find.text('队列外正文', findRichText: true), findsOneWidget);
-    expect(find.text('AI 分析'), findsOneWidget);
+    expect(find.text('已有的日记洞察', findRichText: true), findsOneWidget);
+    expect(find.text('AI 分析'), findsNothing);
     expect(
         find.descendant(of: dialog, matching: find.text('有帮助')), findsNothing);
     expect(
@@ -3770,7 +3862,7 @@ void main() {
   });
 
   testWidgets(
-      'diary reader copies only the opened diary summary in developer mode',
+      'diary reader copies the original and analysis in separate blocks',
       (tester) async {
     SharedPreferences.setMockInitialValues({'settings.developerMode': true});
     final messenger = tester.binding.defaultBinaryMessenger;
@@ -3789,7 +3881,7 @@ void main() {
       date: date,
       createdAt: date,
       updatedAt: date,
-      content: '这段原始正文与摘要分开。',
+      content: '这段原始正文与摘要分开。\n\n```notes\n原文内的代码块\n```',
       location: '',
       weather: '',
       temperature: '',
@@ -3802,6 +3894,12 @@ void main() {
       importantQuotes: const ['今天开始画画。'],
     ));
 
+    await const InsightRepository().saveInsight(DiaryInsight.fromJson({
+      'entryId': entry.id,
+      'entryDate': date.toIso8601String(),
+      'reflection': '你可能想给尚未说完的话留出一点空间。',
+    }));
+
     await tester.pumpWidget(MaterialApp(
       onGenerateRoute: (_) => MaterialPageRoute(
         settings: RouteSettings(arguments: entry.id),
@@ -3809,22 +3907,27 @@ void main() {
       ),
     ));
     await _settle(tester);
-    final copy = find.byTooltip('复制日记摘要');
+    final copy = find.byTooltip('复制日记分析');
     await tester.ensureVisible(copy);
     final refresh = find.byTooltip('重新分析');
     expect(refresh, findsOneWidget);
     expect(tester.getCenter(copy).dx, lessThan(tester.getCenter(refresh).dx));
     await tester.tap(copy);
     await tester.pump();
-    expect(copied, startsWith('日记摘要 · 2026-07-03'));
+    expect(copied, startsWith('# 日记与 AI 分析 · 2026-07-03'));
     expect(copied, contains('历史日记的摘要。'));
-    expect(copied, contains('日记引文\n- 今天开始画画。'));
+    expect(copied, contains('## 日记原文\n\n````text\n${entry.content}\n````'));
+    expect(
+        copied,
+        contains('## AI 分析\n\n```markdown\n'
+            '你可能想给尚未说完的话留出一点空间。\n```'));
+    expect(copied, contains('## 开发者调试'));
     expect(copied, contains('entry:copy-historical-summary'));
     expect(copied, contains('```json narrative-evidence\n{\n  "day":'));
   });
 
   testWidgets(
-      'diary reader suspends verdicts when another diary corrects the evidence',
+      'diary reader hides the analysis when another diary corrects its evidence',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final now = DateTime.now();
@@ -3869,7 +3972,7 @@ void main() {
     await tester
         .pumpWidget(MaterialApp(home: DiaryEditPage(entryId: source.id)));
     await _settle(tester);
-    expect(find.text('这说的是我'), findsOneWidget);
+    expect(find.text(proposal.claim, findRichText: true), findsOneWidget);
 
     final correction =
         entry('day-corrected-evidence', day, '回看消息，原来那次是在电话里问的。');
@@ -3886,58 +3989,73 @@ void main() {
       ]);
     });
     await _settle(tester);
-    expect(find.text('后来有记录更正了这条证据，待复核'), findsOneWidget);
-    expect(find.text(proposal.claim), findsOneWidget);
+    expect(find.text('原文有变化，分析待复核。'), findsOneWidget);
+    expect(find.text(proposal.claim, findRichText: true), findsNothing);
     expect(find.text('这说的是我'), findsNothing);
   });
 
-  testWidgets(
-      'diary recalls take the user wording from a matching thread without a day proposal',
+  testWidgets('diary lists real related entries and opens the selected diary',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
-    final date = DateTime.now().add(const Duration(days: 2));
-    final source = DiaryEntry(
-        id: 'intent-recall',
-        date: date,
-        createdAt: date,
-        updatedAt: date,
-        content: '她来拿书时，我当面问清了那件事。',
+    final today = DateTime(2026, 7, 3);
+    final earlier = today.subtract(const Duration(days: 1));
+    final current = DiaryEntry(
+        id: 'related-list-current',
+        date: today,
+        createdAt: today,
+        updatedAt: today,
+        title: '今天',
+        content: '后来我才意识到我在等她说清什么时候来。',
         location: '',
         weather: '',
         temperature: null);
-    await const DiaryRepository().saveEntry(source);
-    const type = NarrativeThreadType.pattern;
-    const name = '当面核对';
-    final threadId = ThreadObservation.idFor(type, name);
-    final archive = const MemoryRepository().threads();
-    await archive.replaceObservations(source, [
-      ThreadObservation(
-          threadId,
-          type,
-          name,
-          ThreadEvidence.anchor(source, source.content,
-              ThreadIncrement.newEvidence, '当面问清', date))
-    ]);
-    await archive.rememberIntent('test-thread-proposal', [threadId], '见面时再问一句',
-        hypothesisKey: '把要问的事留到见面');
-    await tester
-        .pumpWidget(MaterialApp(home: DiaryEditPage(entryId: source.id)));
+    final original = DiaryEntry(
+        id: 'related-list-original',
+        date: earlier,
+        createdAt: earlier,
+        updatedAt: earlier,
+        content: '# 以前的约定\n\n这一篇是关联日记的完整原文。',
+        location: '',
+        weather: '',
+        temperature: null);
+    const diaries = DiaryRepository();
+    await diaries.saveEntry(current);
+    await diaries.saveEntry(original);
+    await const InsightRepository().saveInsight(DiaryInsight(
+        entryId: current.id,
+        entryDate: today,
+        generatedAt: today,
+        reflection: '你可能在等一句能拿来安排自己时间的话。',
+        relatedMemories: [
+          RelatedMemoryInsight(
+              title: '旧名字', reason: '过去的约定', entryId: original.id),
+          RelatedMemoryInsight(title: '没对应原文', reason: '', entryId: 'deleted'),
+          RelatedMemoryInsight(title: '重复', reason: '', entryId: original.id),
+        ],
+        emotion: '',
+        keywords: const [],
+        people: const [],
+        stoneTitle: '旧版独立建议',
+        stoneDescription: '额外建议',
+        memorySummary: '',
+        memoryTags: const []));
+    await tester.pumpWidget(MaterialApp(
+        onGenerateRoute: AppRoutes.onGenerateRoute,
+        home: DiaryEditPage(entryId: current.id)));
     await _settle(tester);
-    expect(find.textContaining('你写下想试试「见面时再问一句」'), findsOneWidget);
-
-    await archive.recordVerdict(
-      proposalId: 'profile-thread-proposal',
-      threadIds: [threadId],
-      proposition: '你可能习惯把要问的事留到见面。',
-      verdict: ProposalVerdict.wrong,
-      hypothesisKey: '把要问的事留到见面',
-    );
+    expect(find.text('关联日记'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, '以前的约定'), findsOneWidget);
+    expect(find.text('2026-07-02'), findsOneWidget);
+    expect(find.text('没对应原文'), findsNothing);
+    expect(find.text('旧版独立建议'), findsNothing);
+    await tester.tap(find.widgetWithText(ListTile, '以前的约定'));
     await _settle(tester);
-    expect(find.textContaining('你写下想试试「见面时再问一句」'), findsNothing);
+    expect(find.text('以前的约定'), findsOneWidget);
+    expect(find.textContaining('这一篇是关联日记的完整原文。', findRichText: true),
+        findsOneWidget);
   });
 
-  testWidgets(
-      'diary hides stale interpretations while keeping the user’s own line',
+  testWidgets('diary hides stale interpretations and retired extra text',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final date = DateTime(2026, 7, 3);
@@ -3982,7 +4100,7 @@ void main() {
     await _settle(tester);
     expect(find.text('早先的分析标题'), findsNothing);
     expect(find.text(proposal.question), findsNothing);
-    expect(find.textContaining('我当时只是怕忘记。'), findsOneWidget);
+    expect(find.textContaining('我当时只是怕忘记。'), findsNothing);
   });
 
   testWidgets('diary reader selects text, pages, and edits at the tapped caret',
@@ -4120,6 +4238,35 @@ void main() {
     expect(find.text('正在结合历史记录与相关日记生成分析。'), findsNothing);
   });
 
+  testWidgets('diary reader shows a rejected analysis reason with refresh',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final date = DateTime(2026, 7, 3);
+    const reason = '日记分析未能保存。AI 引用的片段在当前版本的日记原文中找不到。';
+    const id = 'editor-ai-rejected-analysis';
+    await const DiaryRepository().saveEntry(DiaryEntry(
+      id: id,
+      date: date,
+      createdAt: date,
+      updatedAt: date,
+      content: '今天核对了旧相册。',
+      location: '',
+      weather: '',
+      temperature: null,
+    ));
+    await const InsightRepository().saveStatus(DiaryAnalysisStatus(
+      entryId: id,
+      state: DiaryAnalysisState.failed,
+      updatedAt: date,
+      message: reason,
+    ));
+    await tester
+        .pumpWidget(const MaterialApp(home: DiaryEditPage(entryId: id)));
+    await _settle(tester);
+    expect(find.text(reason), findsOneWidget);
+    expect(find.byTooltip('重新分析'), findsOneWidget);
+  });
+
   testWidgets('diary reader refreshes AI status until insight is ready',
       (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -4189,23 +4336,18 @@ void main() {
     );
     expect(find.text('正在分析这篇日记'), findsNothing);
 
-    final feedback = find.byType(AiFeedbackBar);
-    await tester.ensureVisible(feedback);
+    final refresh = find.byTooltip('重新分析');
+    await tester.ensureVisible(refresh);
     await tester.pumpAndSettle();
     final viewport =
-        find.ancestor(of: feedback, matching: find.byType(ListView));
+        find.ancestor(of: refresh, matching: find.byType(ListView));
     final viewportRect = tester.getRect(viewport);
     final editButtonRect = tester.getRect(find.byType(FloatingActionButton));
-    expect(
-        tester.getRect(feedback).right, closeTo(viewportRect.right - 22, 0.1));
     expect(viewportRect.bottom, lessThan(editButtonRect.top));
-    expect(find.text('有帮助').hitTestable(), findsOneWidget);
-    final refresh = find.byTooltip('重新分析');
     expect(refresh.hitTestable(), findsOneWidget);
-    expect(tester.getCenter(refresh).dx,
-        lessThan(tester.getCenter(find.text('有帮助')).dx));
-    expect(find.byTooltip('复制日记摘要'), findsNothing);
-    expect(find.text('不准确').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('复制日记分析'), findsNothing);
+    expect(find.text('有帮助'), findsNothing);
+    expect(find.text('不准确'), findsNothing);
   });
 
   testWidgets('diary editor queues AI pipeline when leaving with saved content',

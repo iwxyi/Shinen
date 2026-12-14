@@ -54,6 +54,9 @@ class EntrySummary {
   final String dayUserLine;
   final NarrativeProposal? dayProposal;
 
+  /// Older entries stored a recap and an interpretation separately.
+  String get dayAnalysisText => dayProposal?.claim ?? '';
+
   bool hasVerifiedDayNarrative(DiaryEntry? source) {
     final proposal = dayProposal;
     return source != null &&

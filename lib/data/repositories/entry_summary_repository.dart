@@ -56,17 +56,6 @@ class EntrySummaryRepository {
     return correctSummaryPackage(entryId: entryId, brief: brief);
   }
 
-  Future<bool> saveDayUserLine(EntrySummary expected, String text) async {
-    final current = await getSummary(expected.entryId);
-    if (current == null ||
-        !current.entryUpdatedAt.isAtSameMomentAs(expected.entryUpdatedAt)) {
-      return false;
-    }
-    await _writeSummary(current.copyWith(
-        dayUserLine: String.fromCharCodes(text.trim().runes.take(200))));
-    return true;
-  }
-
   Future<EntrySummary?> correctSummaryPackage({
     required String entryId,
     required String brief,

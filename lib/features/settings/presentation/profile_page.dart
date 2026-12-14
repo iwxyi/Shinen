@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_route_observer.dart';
 import '../../../core/routing/app_routes.dart';
+import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/app_auth_session.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
@@ -22,7 +23,6 @@ import '../../../data/services/ai_user_profile_service.dart';
 import '../../../data/models/memory_entry.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
-import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 import '../../../data/services/webdav_auto_sync.dart';
 import '../../../data/services/webdav_sync_service.dart';
 
@@ -147,6 +147,8 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
                   ?.nickname ??
               '',
       profileState: await _userProfileService.currentState(),
+      profileJob: await _queueRepository
+          .getJob(AiAnalysisQueueRepository.userProfileJobId),
       developerMode: await _developerSettings.isDeveloperModeEnabled(),
       memoryCount: await const MemoryRepository().countMemories(),
       webdavConfigured:
@@ -208,17 +210,6 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     }
   }
 
-  Future<void> _confirmObservation(ProfileObservation observation) async {
-    final saved = await _userProfileService
-        .reviseObservation(observation, observation.text, confirm: true);
-    if (!mounted) return;
-    await _refresh();
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(saved ? '已记下你的确认' : '这条画像已更新，请重新打开')));
-    }
-  }
-
   Future<void> _openLogin() async {
     final changed = await Navigator.of(context).pushNamed(AppRoutes.login);
     if (changed == true) _refreshNow();
@@ -263,7 +254,6 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
           rebuildingProfile: _rebuildingProfile,
           onRebuildProfile: _rebuildUserProfile,
           onReviseObservation: _reviseObservation,
-          onConfirmObservation: _confirmObservation,
           onOpenAccount: _openAccount,
           onLogin: _openLogin,
         ),
@@ -279,7 +269,6 @@ class _ProfileContent extends StatelessWidget {
     required this.rebuildingProfile,
     required this.onRebuildProfile,
     required this.onReviseObservation,
-    required this.onConfirmObservation,
     required this.onOpenAccount,
     required this.onLogin,
   });
@@ -289,7 +278,6 @@ class _ProfileContent extends StatelessWidget {
   final bool rebuildingProfile;
   final VoidCallback onRebuildProfile;
   final ValueChanged<ProfileObservation> onReviseObservation;
-  final ValueChanged<ProfileObservation> onConfirmObservation;
   final VoidCallback onOpenAccount;
   final VoidCallback onLogin;
 
@@ -321,11 +309,11 @@ class _ProfileContent extends StatelessWidget {
         else
           _UserProfileCard(
             profileState: data.profileState,
+            profileJob: data.profileJob,
             developerMode: data.developerMode,
             rebuildingProfile: rebuildingProfile,
             onRebuildProfile: onRebuildProfile,
             onReviseObservation: onReviseObservation,
-            onConfirmObservation: onConfirmObservation,
           ),
       ],
     );
@@ -339,6 +327,7 @@ class _ProfilePageData {
     this.memoryCount = 0,
     this.webdavConfigured = false,
     this.profileState,
+    this.profileJob,
     this.developerMode = false,
   });
 
@@ -347,6 +336,7 @@ class _ProfilePageData {
   final int memoryCount;
   final bool webdavConfigured;
   final AiUserProfileState? profileState;
+  final AiAnalysisJob? profileJob;
   final bool developerMode;
 
   bool get isEmpty => authSession == null && profileState == null;
@@ -498,19 +488,28 @@ class _ProfileAiToolsCard extends StatelessWidget {
 class _UserProfileCard extends StatelessWidget {
   const _UserProfileCard({
     required this.profileState,
+    required this.profileJob,
     required this.developerMode,
     required this.rebuildingProfile,
     required this.onRebuildProfile,
     required this.onReviseObservation,
-    required this.onConfirmObservation,
   });
 
   final AiUserProfileState? profileState;
+  final AiAnalysisJob? profileJob;
   final bool developerMode;
   final bool rebuildingProfile;
   final VoidCallback onRebuildProfile;
   final ValueChanged<ProfileObservation> onReviseObservation;
-  final ValueChanged<ProfileObservation> onConfirmObservation;
+
+  String? get _generationIssue {
+    final job = profileJob;
+    final reason = job?.unresolvedError;
+    if (reason == null) return null;
+    return job!.state == AiAnalysisJobState.failed
+        ? '本次画像未更新\n$reason'
+        : '本次画像暂未更新，等待重试\n$reason';
+  }
 
   List<String> _profileStatus(AiUserProfileState state) => [
         state.label,
@@ -551,6 +550,7 @@ class _UserProfileCard extends StatelessWidget {
     final text = [
       '用户画像',
       _profileStatus(state).join(' · '),
+      if (_generationIssue case final reason?) reason,
       '更新 ${_dateLabel(profile.updatedAt)} · 可信度 ${profile.confidence.toStringAsFixed(2)}',
       'memoryId: ${profile.id}',
       if (profile.tags.isNotEmpty) '标签 ${profile.tags.join('、')}',
@@ -666,6 +666,11 @@ class _UserProfileCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 12),
+            if (_generationIssue case final reason?)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text(reason, style: theme.textTheme.bodySmall),
+              ),
             if (state != null) ...[
               Text(
                 _profileStatus(state).join(' · '),
@@ -709,68 +714,61 @@ class _UserProfileCard extends StatelessWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            for (final paragraph
-                                in _portraitParagraphs(observation.portrait!))
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: Text(paragraph),
-                              ),
+                            Text(
+                              {
+                                observation.portrait!.scene,
+                                observation.portrait!.possibleProtection.isEmpty
+                                    ? observation.portrait!.meaning
+                                    : observation.portrait!.possibleProtection,
+                                observation.portrait!.possibleCost.isEmpty
+                                    ? observation.portrait!.tension
+                                    : observation.portrait!.possibleCost,
+                                observation.portrait!.counterpoint,
+                                observation.portrait!.counterCondition,
+                              }.where((part) => part.isNotEmpty).join(' '),
+                              style: theme.textTheme.bodyMedium
+                                  ?.copyWith(height: 1.55),
+                            ),
                             if (state?.needsRecentEvidence(observation) == true)
-                              const Text('这条最近没有新的证据'),
-                            if (observation.proposal case final proposal?)
-                              NarrativeVerdictActions(proposal: proposal)
-                            else
-                              PopupMenuButton<String>(
-                                tooltip: '回应这段侧面像',
-                                onSelected: (choice) {
-                                  if (choice == 'confirm') {
-                                    onConfirmObservation(observation);
-                                  } else {
-                                    onReviseObservation(observation);
-                                  }
-                                },
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(
-                                      value: 'confirm', child: Text('说得对')),
-                                  PopupMenuItem(
-                                      value: 'disagree', child: Text('不太对')),
-                                  PopupMenuItem(
-                                      value: 'add', child: Text('补充')),
-                                ],
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Text('这条最近没有新的证据',
+                                    style: theme.textTheme.bodySmall),
                               ),
                           ],
                         ),
                       ),
                   ],
                 if (profile.profileAffirmation case final source?
-                    when state?.affirmationNeedsReview != true)
+                    when developerMode && state?.affirmationNeedsReview != true)
                   DiaryPreviewLink(
                     title: '你曾写下「${source.quote}」',
                     entryId: source.entryId,
                   ),
-                ExpansionTile(
-                  title: const Text('查看观察依据与原文'),
-                  tilePadding: EdgeInsets.zero,
-                  children: [
-                    for (final observation in profile.profileObservations)
-                      ExpansionTile(
-                        tilePadding: EdgeInsets.zero,
-                        title: Text(observation.text),
-                        subtitle: Text(_observationDetails(observation, state)
-                            .join(' · ')),
-                        children: [
-                          for (final (index, id)
-                              in observation.sourceIds.indexed)
-                            DiaryPreviewLink(
-                                entryId: id, title: '查看来源日记 ${index + 1}'),
-                          TextButton(
-                            onPressed: () => onReviseObservation(observation),
-                            child: const Text('改写这条画像'),
-                          ),
-                        ],
-                      ),
-                  ],
-                ),
+                if (developerMode)
+                  ExpansionTile(
+                    title: const Text('查看观察依据与原文'),
+                    tilePadding: EdgeInsets.zero,
+                    children: [
+                      for (final observation in profile.profileObservations)
+                        ExpansionTile(
+                          tilePadding: EdgeInsets.zero,
+                          title: Text(observation.text),
+                          subtitle: Text(_observationDetails(observation, state)
+                              .join(' · ')),
+                          children: [
+                            for (final (index, id)
+                                in observation.sourceIds.indexed)
+                              DiaryPreviewLink(
+                                  entryId: id, title: '查看来源日记 ${index + 1}'),
+                            TextButton(
+                              onPressed: () => onReviseObservation(observation),
+                              child: const Text('改写这条画像'),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
               ],
               if (developerMode) ...[
                 const SizedBox(height: 8),

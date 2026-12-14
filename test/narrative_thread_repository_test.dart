@@ -581,7 +581,7 @@ void main() {
       latest = source;
     }
     final before = (await repository.getSummary(latest.id))!;
-    await repository.saveDayUserLine(before, '我当时只是怕忘记。');
+    await repository.saveSummary(before.copyWith(dayUserLine: '我当时只是怕忘记。'));
     final original = before.dayProposal!;
     final decision = await threads.recordVerdict(
         proposalId: original.id,
@@ -589,34 +589,36 @@ void main() {
         proposition: original.claim,
         verdict: ProposalVerdict.wrong,
         hypothesisKey: original.hypothesisKey);
-    await DiaryAnalysisService(
-        client: _DayNarrativeClient(
-            legacy: true,
-            inspectPrompt: (prompt) {
-              final known =
-                  (jsonDecode(prompt.substring(prompt.lastIndexOf('\n[') + 1))
+    await expectLater(
+        DiaryAnalysisService(
+            client: _DayNarrativeClient(
+                legacy: true,
+                inspectPrompt: (prompt) {
+                  final known = (jsonDecode(
+                              prompt.substring(prompt.lastIndexOf('\n[') + 1))
                           as List)
                       .cast<Map>();
-              final thread = known.singleWhere(
-                  (item) => item['thread_id'] == original.threadIds.single);
-              expect(thread['latest_source_entry_id'], 'day-test-5');
-              expect(
-                  (thread['possible_correction_targets'] as List)
-                      .map((item) => item['evidence_id']),
-                  isNot(contains(original.sources.single.id)));
-              expect(
-                  (thread['user_verdicts'] as List)
-                      .map((item) => item['verdict_id']),
-                  contains(decision.id));
-            })).analyzeEntry(latest);
+                  final thread = known.singleWhere(
+                      (item) => item['thread_id'] == original.threadIds.single);
+                  expect(thread['latest_source_entry_id'], 'day-test-5');
+                  expect(
+                      (thread['possible_correction_targets'] as List)
+                          .map((item) => item['evidence_id']),
+                      isNot(contains(original.sources.single.id)));
+                  expect(
+                      (thread['user_verdicts'] as List)
+                          .map((item) => item['verdict_id']),
+                      contains(decision.id));
+                })).analyzeEntry(latest),
+        throwsA(isA<AiClientException>()));
     final fallback = (await repository.getSummary(latest.id))!;
-    expect(fallback.dayProposal, isNull);
-    expect(fallback.dayNarrative, isEmpty);
+    expect(fallback.dayProposal?.id, original.id);
     expect(fallback.dayUserLine, '我当时只是怕忘记。');
-    await DiaryAnalysisService(
-            client: const _DayNarrativeClient(repeatTitle: true))
-        .analyzeEntry(latest);
-    expect((await repository.getSummary(latest.id))!.dayProposal, isNull);
+    await expectLater(
+        DiaryAnalysisService(
+                client: const _DayNarrativeClient(repeatTitle: true))
+            .analyzeEntry(latest),
+        throwsA(isA<AiClientException>()));
   });
 
   test(
@@ -667,7 +669,7 @@ void main() {
         unorderedEquals(['previous-one', 'previous-two', 'sparse']));
   });
 
-  test('month distinguishes an alias mention from a silent relationship',
+  test('month uses alias matches as hints and reports unverified follow-up',
       () async {
     await record(
         entry('driving-start', DateTime(2025, 1, 4), text: '第一次绕进练习场。'),
@@ -703,6 +705,7 @@ void main() {
             expect(subject['in_period'], 0);
             expect(subject['mention_without_verified_increment'],
                 mentioned ? true : null);
+            expect(subject['allows_silent_direction'], isTrue);
           }),
         ).build(
             id: 'month:2025-02',
@@ -718,7 +721,7 @@ void main() {
     await const AiProfilePreferenceRepository()
         .setMergedRelationship(sourcePersonName: '老林', targetPersonName: '林岚');
     expect((await build(mentioned: true))!.quietThreads.join(),
-        isNot(contains(person)));
+        contains('${person}在这段记录里没有核验到新进展'));
   });
 
   test('sparse month uses the current exact text even without a thread match',
@@ -985,10 +988,10 @@ void main() {
       await expectLater(run(invalid: invalid), throwsFormatException);
     }
     final completed = entry(newDriving.id, newDriving.date,
-        text: '今天终于拿到驾照。', revision: DateTime(2025, 2, 2));
+        text: '驾照今天就在我手上。', revision: DateTime(2025, 2, 2));
     await record(completed, ThreadIncrement.stateChange);
     final yearWithCompletion =
-        (await run(invalid: 'claims_completion', current: completed))!;
+        (await run(invalid: 'cites_completion', current: completed))!;
     expect(yearWithCompletion.annualContinuations.single.fate,
         AnnualThreadFate.resolved);
     expect(
@@ -1798,8 +1801,7 @@ void main() {
     expect(initial.respecting(updated), isNull);
     expect(
         proposal('你上次说这条说重了：${elsewhere.claim}').respecting(updated), isNull);
-    final refined =
-        proposal('你上次说这条说重了。可能只有朋友也去练车时，保持节奏才有意义。').respecting(updated)!;
+    final refined = proposal('朋友一起练的时候，保持节奏对你才有意义。').respecting(updated)!;
     final restored = NarrativeProposal.tryFromJson(refined.toJson())!;
     expect(restored.priorVerdicts.map((item) => item.note),
         ['只有朋友一起练的时候。', '是想见到朋友。']);
@@ -1999,7 +2001,8 @@ class _AnnualNarrativeClient extends AiClientService {
               references.map((item) => item['evidence_id']).toList(),
           'verdict_question': '这个变化和你的感受对得上吗？',
         };
-    final drivingResolved = invalid == 'claims_completion';
+    final drivingResolved =
+        invalid == 'claims_completion' || invalid == 'cites_completion';
     final continuity = drivingResolved ? after : portfolio;
     if (invalid == 'choice_only') {
       final options = request['story_source_options'] as Map;
@@ -2061,6 +2064,8 @@ class _AnnualNarrativeClient extends AiClientService {
                 ? 'resolved'
                 : 'silent',
             'note': '试着把没写到和已解决分开。',
+            if (invalid == 'cites_completion')
+              'completion_quote': after['quote'],
             'evidence_ids': [continuity['evidence_id']],
           },
       ],

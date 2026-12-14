@@ -13,8 +13,11 @@ class PeriodSummaryRepository {
 
   Future<void> saveSummary(PeriodSummary summary) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(
-        '$_prefix${summary.id}', jsonEncode(summary.toJson()));
+    if (!await prefs.setString(
+        '$_prefix${summary.id}', jsonEncode(summary.toJson()))) {
+      await prefs.reload();
+      throw StateError('本地存储拒绝写入总结');
+    }
   }
 
   Future<void> markEntryChanged({

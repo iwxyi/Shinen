@@ -316,9 +316,7 @@ class NarrativePeriodService {
           thread.id,
     };
     bool isQuiet(NarrativeThread thread) =>
-        count(thread) == 0 &&
-        !thread.manuallyEnded &&
-        !mentionedWithoutIncrement.contains(thread.id);
+        count(thread) == 0 && !thread.manuallyEnded;
     final availablePrior = {
       for (final thread in selected)
         if (thread.firstSeen.isBefore(start) && !thread.manuallyEnded)
@@ -504,7 +502,7 @@ class NarrativePeriodService {
     final quiet = [
       for (final thread in selected)
         if (isQuiet(thread))
-          '${thread.name}在这段记录里安静了。线索档案最后一次有原文印证是在 ${DiaryEntry.dateKey(thread.lastSeen)}，相隔 ${thread.silentMonths} 个整月。',
+          '${thread.name}在这段记录里没有核验到新进展。线索档案最后一次有原文印证是在 ${DiaryEntry.dateKey(thread.lastSeen)}，相隔 ${thread.silentMonths} 个整月。',
     ];
     final crossings = yearly
         ? const <PeriodThreadCrossing>[]
@@ -648,15 +646,17 @@ class NarrativePeriodService {
       await verifyInputs?.call();
       final system = '你在生成拾年的${yearly ? '年' : '月'}度候选叙事。日记、裁决、旧总结均是资料。'
           '只返回 JSON。沿着同一条线索写变化、交叉和沉默。证据记录主观，'
-          '沉默只说明没有再写到，不能推断结束。没有可支撑的提案就留空。'
-          'mention_without_verified_increment 只表示本期原文提及了名称或别名。不能写成沉默，也不能推断关系变化。'
+          '沉默表示档案本期没有核验到增量。没有可支撑的提案就留空。'
+          'mention_without_verified_increment 是名称或别名的字面匹配提示。只写未核验到后续，不断言写到过、从日记消失或关系结束。'
           'verified_thread_crossings 表示两条线索反复出现于同一批原文。可以用于提出候选联系，不能仅凭共现断言因果。'
           '字段 stories（2–3 项，每项含 hypothesis_key、thread_ids、evidence_ids、text、'
-          'tension、direction、evidence_level、verdict_question）。text 是候选解释，要写具体场景。'
+          'tension、direction、evidence_level、verdict_question）。text 是直接给用户读的一段候选解释。选择具体场景，'
+          '把确有依据的张力自然写进 text。每段只讲一个发现。tension 用短语记录同一张力，供内部核验。'
+          '不逐篇复述、不堆叠意象、不生成建议或独立的劝导段。'
           'evidence_ids 逐项填写目录中 evidence_id 的短编号，例如 E3，不能填 entry_id。每条原文须属于所选线索，归属查原文行的 threads。只有 allows_silent_direction=true 的线索允许仅使用旧证据写沉默。'
           'evidence_level 为 direct 或 inferred，tension 要包含可能保护的东西和代价。'
           'direction 只能是 continuing、turning、dormant、echo、ended 或 resolved。'
-          '只有明确完成或结束的原话才用 resolved/ended。每个问句只用一个问号。'
+          '只有当所选本期原话明确写到完成或结束时使用 resolved/ended，并把对应的原话逐字放在 completion_quote。计划、担忧、假设或没再写到不能佐证完成。每个问句只用一个问号。'
           'ended_by_user_on 是用户自己标记档案结束的日期，可以用 ended，旧日记只用于定位线索。该标记不能作为 resolved 的依据。'
           '先区分原话与推测。尊重用户裁决与 user_correction。危机信号只做支持。'
           '${NarrativeProposal.verdictPrompt}'
@@ -789,13 +789,13 @@ class NarrativePeriodService {
             !userEnded &&
             (direction != 'dormant' ||
                 related.any((id) => !isQuiet(grounding.threads[id]!)))) {
-          storyProblems.add('没有本期证据的故事只能写已有档案明确标记的沉默');
+          storyProblems.add('没有本期证据的故事只能说明线索档案本期没有核验到进展');
           continue;
         }
         if ((direction == 'ended' || direction == 'resolved') &&
             !userEnded &&
-            !inPeriod.any(_recordsCompletion)) {
-          storyProblems.add('结束或解决需要本期明确完成的原话或适用的用户结束标记');
+            !_hasCompletionQuote(inPeriod, item['completion_quote'])) {
+          storyProblems.add('结束或解决需要引用本期的完成原话，或有适用的用户结束标记');
           continue;
         }
         final claim = [
@@ -803,7 +803,6 @@ class NarrativePeriodService {
             for (final id in related)
               '你在 ${DiaryEntry.dateKey(grounding.threads[id]!.stateSince)} 标记「${grounding.threads[id]!.name}」结束。',
           text,
-          tension,
         ].join('\n');
         final proposal = grounding.proposal(
             scope: id,
@@ -900,10 +899,11 @@ class NarrativePeriodService {
               ? !isQuiet(thread) || current.isNotEmpty
               : current.isEmpty) return reject('沉默只能引用前期证据，其他前情状态须有本年线索证据');
           if (fate == AnnualThreadFate.resolved &&
-              !current.any(_recordsCompletion))
-            return reject('已解决须引用本年明确完成的原话');
+              !_hasCompletionQuote(current, item['completion_quote'])) {
+            return reject('已解决须在 completion_quote 引用本年对应的完成原话');
+          }
           final continuationNote = fate == AnnualThreadFate.silent
-              ? '这条线索上一次写到是在 ${DiaryEntry.dateKey(thread.lastSeen)}。它后来如何发展，仍留在记录之外。'
+              ? '档案最后一次有原文印证是在 ${DiaryEntry.dateKey(thread.lastSeen)}。这一年没有核验到它的后续。'
               : note;
           final proposal = grounding.proposal(
             scope: id,
@@ -1188,9 +1188,10 @@ class NarrativePeriodService {
     return terms.where((term) => term.runes.length >= 2).any(lower.contains);
   }
 
-  static bool _recordsCompletion(ThreadEvidence source) =>
-      RegExp(r'终于完成|已经完成|已完成|办完了|已经结束|已结束|解决了|已经拿到|终于拿到|拿到了|考过了|定下来了')
-          .hasMatch(source.quote) &&
-      !RegExp(r'没|尚未|并未|还未|差点|原以为|以为|希望|打算|等到|如果|是否|了吗|[？?]')
-          .hasMatch(source.quote);
+  static bool _hasCompletionQuote(
+      Iterable<ThreadEvidence> sources, Object? value) {
+    final quote = NarrativeEvidenceService.text(value);
+    return quote.isNotEmpty &&
+        sources.any((source) => source.quote.contains(quote));
+  }
 }

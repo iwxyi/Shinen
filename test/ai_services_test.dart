@@ -1322,18 +1322,18 @@ void main() {
       final preparation = const EntrySummaryService().buildSummary(entry, []);
       await repository.saveSummary(preparation);
       final client = _AgentClient([
-        for (final (quote, narrative) in [
-          ('下楼这趟不算白走。', '核对交班本后，你下楼走了一趟。'),
-          ('没有写在原文里的句子。', '核对交班本后，你下楼走了一趟。'),
-          ('下楼这趟不算白走。', '先核对这件事，是不是让你更安心？'),
+        for (final (quote, anchor) in [
+          ('下楼这趟不算白走。', '核对了交班本'),
+          ('没有写在原文里的句子。', '核对了交班本'),
+          ('下楼这趟不算白走。', '没有写在原文里的动作'),
         ])
           {
             'reflection': '你用实际细节把这一天重新理清。',
             'memory_update': {'summary': '模型写的第二份记忆。'},
             'day_summary': {
               'title': '先核对能确认的事',
-              'narrative': narrative,
-              'anchor': '核对了交班本',
+              'narrative': '你用交班本把还能确定的事情理清。',
+              'anchor': anchor,
               'quote': quote,
               'hypothesis_key': '从能确认的地方开始',
               'candidate_meaning_chain': '核对交班本可能让你更容易开始。',
@@ -1373,17 +1373,44 @@ void main() {
       expect(recalled.summary, isNot(contains('第二份记忆')));
       await service.analyzeEntry(entry);
       expect((await repository.getSummary(entry.id))?.dayQuote, isEmpty);
-      expect(client.prompts.last, contains('一次误会只能写这一次'));
-      await service.analyzeEntry(entry);
+      expect(client.prompts.last, contains('不要把一个场景说成整个人'));
+      await expectLater(
+          service.analyzeEntry(entry),
+          throwsA(isA<AiClientException>().having(
+              (error) => error.message, 'message', contains('日记原文中找不到'))));
       final rejected = (await repository.getSummary(entry.id))!;
-      expect(rejected.dayNarrative, isEmpty);
-      expect(rejected.dayProposal, isNull);
+      expect(rejected.dayNarrative, updated.dayNarrative);
+      expect(rejected.dayProposal?.id, updated.dayProposal?.id);
       expect(rejected.brief, preparation.brief);
-      expect(await repository.saveDayUserLine(updated, '我想记住那一趟。'), isTrue);
+      await repository.saveSummary(updated.copyWith(dayUserLine: '我想记住那一趟。'));
       await repository.saveSummary(preparation);
       expect((await repository.getSummary(entry.id))?.dayUserLine, '我想记住那一趟。');
-      expect(await repository.saveDayUserLine(preparation, ''), isTrue);
-      expect((await repository.getSummary(entry.id))?.dayUserLine, isEmpty);
+      final modern = DiaryAnalysisService(
+          client: _AgentClient([
+        {
+          'day_summary': {
+            'analysis': '先核对交班本。这一刻，你给自己留了一个能确定的起点。',
+            'anchor': '核对了交班本',
+            'hypothesis_key': '从能确认的地方开始'
+          },
+          'thread_increments': [
+            {
+              'type': 'pattern',
+              'name': '核对交班本',
+              'increment_type': 'new',
+              'quote': '核对了交班本',
+              'context': '核对记录'
+            }
+          ]
+        },
+      ]));
+      final insight = await modern.analyzeEntry(entry);
+      final saved = (await repository.getSummary(entry.id))!;
+      expect(saved.hasVerifiedDayNarrative(entry), isTrue);
+      expect(saved.dayAnalysisText, '先核对交班本。这一刻，你给自己留了一个能确定的起点。');
+      expect(saved.dayAnalysisText, saved.dayNarrative);
+      expect(saved.dayQuote, isEmpty);
+      expect(insight.suggestions, isEmpty);
     });
 
     test('analysis does not create long term memory without memory update',
@@ -5068,7 +5095,17 @@ void main() {
         content: '第二篇模拟日记。',
       );
       final runner = AiAnalysisQueueRunner(
-        analysisService: _FormatErrorOnceDiaryAnalysisService(),
+        analysisService: DiaryAnalysisService(
+            client: _AgentClient([
+          {
+            'day_summary': {
+              'analysis': '你在纸上留了一段能确认的经过。',
+              'anchor': '散步经过东门',
+              'hypothesis_key': '核对经过',
+            },
+          },
+          {'reflection': '这是第二篇的分析。'},
+        ])),
       );
       for (final entry in [first, second]) {
         await diaries.saveEntry(entry);
@@ -5080,7 +5117,10 @@ void main() {
       final failed = await queue.getJob(first.id);
       final completed = await queue.getJob(second.id);
       expect(failed?.state, AiAnalysisJobState.failed);
-      expect(failed?.lastError, contains('未收到完整 JSON'));
+      expect(failed?.lastError, contains('日记原文中找不到'));
+      final status = await const InsightRepository().getStatus(first.id);
+      expect(status?.state, DiaryAnalysisState.failed);
+      expect(status?.message, failed?.lastError);
       expect(failed?.nextRetryAt, isNull);
       expect(completed?.state, AiAnalysisJobState.completed);
       expect(await queue.isPaused(), isFalse);
@@ -7486,7 +7526,7 @@ void main() {
               'sourceIds': ['year:2025'],
             },
             {
-              'text': '你写过“我决定永远不再加班”。',
+              'text': '你可能试过给周末留出自己的时间。',
               'kind': 'hypothesis',
               'sourceIds': [later.id],
             },
@@ -7852,7 +7892,7 @@ void main() {
           };
       final withoutCondition = observation('没有写明反例条件', [early.id, later.id]);
       (withoutCondition['portrait'] as Map).remove('counterCondition');
-      final shortReferences = observation('可核对的场景和反例', [early.id, later.id])
+      final shortReferences = observation('你在「给自己留口气」和陪伴家人之间做取舍', [early.id, later.id])
         ..remove('sourceIds')
         ..remove('hypothesis_key')
         ..remove('thread_ids')
@@ -7895,7 +7935,7 @@ void main() {
           contains(r'$.portrait.counterCondition 缺失'));
       expect(client.prompts.toSet(), hasLength(1));
       final saved = profile.profileObservations.single;
-      expect(saved.text, '可核对的场景和反例');
+      expect(saved.text, '你在「给自己留口气」和陪伴家人之间做取舍');
       expect(saved.sourceIds.toSet(), {early.id, later.id});
       expect(saved.proposal!.hypothesisKey, contains(early.id));
       expect(saved.proposal!.sources.map((source) => source.entryId).toSet(),
@@ -12369,24 +12409,6 @@ class _RetryableAiErrorAnalysisService extends DiaryAnalysisService {
       void Function(String)? onProgress,
       Future<bool> Function()? canPublish}) async {
     throw const AiClientException('AI 请求失败：500', retryAfter: Duration.zero);
-  }
-}
-
-class _FormatErrorOnceDiaryAnalysisService extends _FakeDiaryAnalysisService {
-  var _returnedFailure = false;
-
-  @override
-  Future<DiaryInsight> analyzeEntry(DiaryEntry entry,
-      {int? retryGeneration,
-      bool Function()? isCancelled,
-      void Function(String)? onProgress,
-      Future<bool> Function()? canPublish}) async {
-    if (!_returnedFailure) {
-      _returnedFailure = true;
-      throw const AiClientException('精简重试后仍未收到完整 JSON',
-          kind: AiClientErrorKind.responseFormat, retryable: false);
-    }
-    return super.analyzeEntry(entry);
   }
 }
 

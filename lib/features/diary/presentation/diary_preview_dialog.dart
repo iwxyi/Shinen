@@ -8,10 +8,12 @@ import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
+import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_entry.dart';
-import '../../../data/models/diary_insight.dart';
 import '../../../data/repositories/diary_repository.dart';
+import '../../../data/repositories/entry_summary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
+import '../../../data/repositories/memory_repository.dart';
 import 'diary_edit_page.dart';
 
 String? diaryTemperatureLabel(String? value) {
@@ -120,6 +122,7 @@ Future<void> showDiaryTimelinePreview({
     initialIndex: previewIds.indexOf(entryId),
     origin: origin,
     onOpenEntry: (id) {
+      if (source?.isCurrent == false) return;
       final readerIds = dates.keys.toList()
         ..sort((a, b) {
           final day = dates[b]!.compareTo(dates[a]!);
@@ -259,7 +262,35 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
   late int _settledPage;
   bool _leaving = false;
   final _entries = <String, Future<DiaryEntry?>>{};
-  final _insights = <String, Future<DiaryInsight?>>{};
+  final _analyses = <String, Future<_PreviewAnalysis>>{};
+
+  Future<_PreviewAnalysis> _loadAnalysis(DiaryEntry entry) async {
+    final status = await _insightRepository.getStatus(entry.id);
+    final statusLabel = switch (status?.state) {
+      DiaryAnalysisState.queued => '等待分析日记',
+      DiaryAnalysisState.analyzing => '正在分析日记',
+      DiaryAnalysisState.failed => '分析失败',
+      DiaryAnalysisState.incomplete => '分析未完成',
+      _ => null,
+    };
+    if (statusLabel != null) {
+      final message = status?.message?.trim();
+      return (text: '', status: message?.isNotEmpty == true ? message : statusLabel);
+    }
+    final summary = await const EntrySummaryRepository().getSummary(entry.id);
+    if (summary?.dayProposal case final proposal?) {
+      final archive = const MemoryRepository().threads();
+      if (!summary!.hasVerifiedDayNarrative(entry) ||
+          (await archive.proposalsWithReplacedEvidence([proposal],
+                  asOf: DateTime.now()))
+              .isNotEmpty) {
+        return (text: '', status: '原文有变化，分析待复核。');
+      }
+      return (text: summary.dayAnalysisText, status: null);
+    }
+    final legacy = await _insightRepository.getInsight(entry.id);
+    return (text: legacy?.reflection.trim() ?? '', status: null);
+  }
 
   @override
   void initState() {
@@ -482,10 +513,8 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
                                       entry: entry,
                                       positionLabel:
                                           '${index + 1}/${widget.entryIds.length}',
-                                      insightFuture: _insights.putIfAbsent(
-                                          id,
-                                          () => _insightRepository
-                                              .getInsight(id)),
+                                      analysisFuture: _analyses.putIfAbsent(
+                                          id, () => _loadAnalysis(entry)),
                                       onClose: _close,
                                     );
                                   },
@@ -719,16 +748,18 @@ class _PreviewArrow extends StatelessWidget {
   }
 }
 
+typedef _PreviewAnalysis = ({String text, String? status});
+
 class _EntryPreviewPage extends StatelessWidget {
   const _EntryPreviewPage(
       {required this.entry,
       required this.positionLabel,
-      required this.insightFuture,
+      required this.analysisFuture,
       required this.onClose});
 
   final DiaryEntry entry;
   final String positionLabel;
-  final Future<DiaryInsight?> insightFuture;
+  final Future<_PreviewAnalysis> analysisFuture;
   final VoidCallback onClose;
 
   @override
@@ -744,10 +775,10 @@ class _EntryPreviewPage extends StatelessWidget {
         diaryTemperatureLabel(entry.temperature)!,
     ].join(' · ');
 
-    return FutureBuilder<DiaryInsight?>(
-      future: insightFuture,
+    return FutureBuilder<_PreviewAnalysis>(
+      future: analysisFuture,
       builder: (context, snapshot) {
-        final insight = snapshot.data;
+        final analysis = snapshot.data?.text ?? '';
         final loading = snapshot.connectionState == ConnectionState.waiting;
         return Card(
           elevation: shinen.cardStyle == ShinenCardStyle.glass ? 1 : 0,
@@ -806,22 +837,32 @@ class _EntryPreviewPage extends StatelessWidget {
                         const SizedBox(height: 14),
                       ],
                       _EntryMarkdownPreview(text: entry.content),
-                      if (loading || insight != null) ...[
+                      if (loading || analysis.isNotEmpty) ...[
                         const SizedBox(height: 18),
                         if (loading)
                           const LinearProgressIndicator(minHeight: 2)
                         else
-                          _InsightPreview(insight: insight!),
+                          Card(
+                            elevation: 0,
+                            margin: EdgeInsets.zero,
+                            color: colorScheme.surfaceContainerHighest,
+                            child: Padding(
+                              padding: const EdgeInsets.all(14),
+                              child: SimpleMarkdownText(text: analysis),
+                            ),
+                          ),
                       ],
                     ],
                   ),
                 ),
               ),
-              if (!loading && insight == null)
+              if (!loading && analysis.isEmpty)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(14, 6, 14, 8),
                   child: Text(
-                    '还没有 AI 分析',
+                    snapshot.hasError
+                        ? '读取分析失败：${snapshot.error}'
+                        : snapshot.data?.status ?? '还没有 AI 分析',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colorScheme.onSurfaceVariant,
@@ -838,59 +879,6 @@ class _EntryPreviewPage extends StatelessWidget {
   static String _dateLabel(DateTime date) {
     const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
     return '${date.year}年${date.month}月${date.day}日 ${weekdays[date.weekday - 1]}';
-  }
-}
-
-class _InsightPreview extends StatelessWidget {
-  const _InsightPreview({required this.insight});
-
-  final DiaryInsight insight;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      elevation: 0,
-      margin: EdgeInsets.zero,
-      color: Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('AI 分析', style: Theme.of(context).textTheme.titleSmall),
-            if (insight.reflection.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              SimpleMarkdownText(text: insight.reflection),
-            ],
-            if (insight.emotion.isNotEmpty ||
-                insight.keywords.isNotEmpty ||
-                insight.people.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  if (insight.emotion.isNotEmpty)
-                    Chip(label: Text(insight.emotion)),
-                  for (final keyword in insight.keywords.take(4))
-                    Chip(label: Text(keyword)),
-                  for (final person in insight.people.take(3))
-                    Chip(label: Text(person)),
-                ],
-              ),
-            ],
-            if (insight.stoneTitle.isNotEmpty ||
-                insight.stoneDescription.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              if (insight.stoneTitle.isNotEmpty)
-                SimpleMarkdownText(text: '### ${insight.stoneTitle}'),
-              if (insight.stoneDescription.isNotEmpty)
-                SimpleMarkdownText(text: insight.stoneDescription),
-            ],
-          ],
-        ),
-      ),
-    );
   }
 }
 

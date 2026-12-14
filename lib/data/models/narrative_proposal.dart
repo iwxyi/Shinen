@@ -131,10 +131,13 @@ class NarrativeProposal {
         .where((item) => item.verdict != ProposalVerdict.supplement)
         .firstOrNull;
     if (previous?.verdict == ProposalVerdict.wrong) return null;
-    if (previous?.verdict == ProposalVerdict.overstated &&
-        (!claim.contains('你上次说这条说重了') ||
-            _normalize(claim.replaceFirst('你上次说这条说重了', '')) ==
-                _normalize(previous!.proposition))) return null;
+    if (previous?.verdict == ProposalVerdict.overstated) {
+      final revised = _normalize(claim.replaceFirst('你上次说这条说重了', ''));
+      if (revised == _normalize(previous!.proposition) ||
+          matching.any((item) =>
+              item.verdict == ProposalVerdict.wrong &&
+              revised == _normalize(item.proposition))) return null;
+    }
     if (matching.isEmpty) return this;
     return NarrativeProposal(
         id: id,

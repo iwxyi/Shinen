@@ -1400,7 +1400,7 @@ class AiAnalysisQueueRunner {
           updatedAt: DateTime.now(),
           retryCount: 0,
           idempotencyGeneration: latest.idempotencyGeneration + 1,
-          clearLastError: true,
+          lastError: '总结生成期间，日记、引用原文或线索发生变化，已排队重新生成',
           clearNextRetryAt: true,
         ));
       });

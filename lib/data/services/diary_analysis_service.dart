@@ -28,6 +28,14 @@ import 'ai_context_builder.dart';
 import 'narrative_evidence_service.dart';
 import 'narrative_schema.dart';
 
+typedef _DayNarrative = ({
+  String title,
+  String narrative,
+  String quote,
+  String anchor,
+  NarrativeProposal proposal,
+});
+
 class DiaryAnalysisService {
   const DiaryAnalysisService({
     AiClientService? client,
@@ -154,142 +162,166 @@ class DiaryAnalysisService {
         rawResponse: jsonText,
       );
     }
-    await AiQueueStorage.run(() async {
-      _checkCancelled(isCancelled);
-      if (canPublish != null && !await canPublish()) return;
-      await _insightRepository.saveInsight(insight);
-      _checkCancelled(isCancelled);
-      final rawIncrements = parsed['thread_increments'];
-      final schema =
-          rawIncrements is List ? await NarrativeSchema.load() : null;
-      final increments = evidenceService.extract(
-          entry,
-          rawIncrements is List
-              ? rawIncrements
-                  .where((item) => schema!.accepts('increment', item))
-                  .toList()
-              : null,
-          knownThreads);
-      final admitted = increments.isNotEmpty &&
-          await threadRepository.replaceObservations(entry, increments);
-      await _saveDayNarrative(entry, _mapValue(parsed['day_summary']),
-          admitted ? increments : const [], knownThreads);
-      _checkCancelled(isCancelled);
-      // Only pre-archive responses use the compatibility format. Modern
-      // responses publish their verified evidence once, to the thread archive.
-      if (parsed.containsKey('thread_increments')) return;
-      await _memoryRepository.applyContradictions(
-        contradictions: insight.contradictions,
-        source: entry,
+    try {
+      await AiQueueStorage.run(() async {
+        _checkCancelled(isCancelled);
+        if (canPublish != null && !await canPublish()) return;
+        final rawIncrements = parsed['thread_increments'];
+        final schema = await NarrativeSchema.load();
+        final increments = evidenceService.extract(
+            entry,
+            rawIncrements is List
+                ? rawIncrements
+                    .where((item) => schema.accepts('increment', item))
+                    .toList()
+                : null,
+            knownThreads);
+        final day = parsed['day_summary'];
+        if (day != null && day is! Map<String, dynamic>) {
+          _rejectDayAnalysis('日记分析字段 day_summary 应为 JSON 对象。');
+        }
+        if (day is Map<String, dynamic> && day.isNotEmpty) {
+          final result =
+              _buildDayNarrative(entry, day, increments, knownThreads, schema);
+          await _saveDayNarrative(entry, result, increments);
+        } else {
+          if (insight.reflection.trim().isEmpty) {
+            _rejectDayAnalysis('AI 返回中缺少日记分析正文。');
+          }
+          if (increments.isNotEmpty) {
+            await threadRepository.replaceObservations(entry, increments);
+          }
+          const summaries = EntrySummaryRepository();
+          final summary = await summaries.getSummary(entry.id);
+          if (summary?.dayProposal != null &&
+              summary!.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)) {
+            await summaries.saveSummary(summary.copyWith(
+                dayTitle: '',
+                dayNarrative: '',
+                dayQuote: '',
+                dayAnchor: '',
+                clearDayProposal: true));
+          }
+        }
+        _checkCancelled(isCancelled);
+        await _insightRepository.saveInsight(insight);
+        _checkCancelled(isCancelled);
+        // Only pre-archive responses use the compatibility format. Modern
+        // responses publish their verified evidence once, to the thread archive.
+        if (parsed.containsKey('thread_increments')) return;
+        await _memoryRepository.applyContradictions(
+          contradictions: insight.contradictions,
+          source: entry,
+        );
+        final memory = _memoryFromInsight(insight, entry, feedback);
+        _checkCancelled(isCancelled);
+        if (memory != null) {
+          await _memoryRepository.saveGeneratedMemory(memory);
+        }
+      });
+    } on AiClientException catch (error) {
+      await _savePromptTrace(
+        id: entry.id,
+        scenario: context.scenario.name,
+        contextSummary:
+            '${context.debugSummary} ${evidenceStats.debugSummary} validation=${error.message}',
+        systemPrompt: response.systemPrompt,
+        userPrompt: response.userPrompt,
+        rawResponse: jsonText,
       );
-      final memory = _memoryFromInsight(insight, entry, feedback);
-      _checkCancelled(isCancelled);
-      if (memory != null) {
-        await _memoryRepository.saveGeneratedMemory(memory);
-      }
-    });
+      rethrow;
+    }
     return insight;
   }
 
-  Future<void> _saveDayNarrative(DiaryEntry entry, Map<String, dynamic> data,
-      List<ThreadObservation> increments, List<NarrativeThread> threads) async {
-    var result = await _buildDayNarrative(entry, data, increments, threads);
+  Never _rejectDayAnalysis(String reason) => throw AiClientException(
+        '日记分析未能保存。$reason',
+        retryable: false,
+        kind: AiClientErrorKind.responseFormat,
+      );
+
+  Future<void> _saveDayNarrative(DiaryEntry entry, _DayNarrative result,
+      List<ThreadObservation> increments) async {
     const repository = EntrySummaryRepository();
-    final summary = await repository.getSummary(entry.id);
-    if (summary == null ||
-        summary.correctedAt != null ||
-        !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)) return;
     final current = await const DiaryRepository().getEntryById(entry.id);
     if (current == null ||
         !current.updatedAt.isAtSameMomentAs(entry.updatedAt) ||
-        current.content != entry.content) return;
-    if (result != null &&
-        (await _memoryRepository
-                .threads()
-                .proposalsRequiringVerdictReview([result.proposal]))
-            .isNotEmpty) {
-      result = null;
+        current.content != entry.content) {
+      _rejectDayAnalysis('日记在生成期间已修改或删除。');
     }
-    if (result == null &&
-        summary.dayNarrative.isEmpty &&
-        summary.dayProposal == null) return;
-    // The preparation summary remains the input to the existing vector index.
+    final summary = await repository.getSummary(entry.id);
+    if (summary == null ||
+        !summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)) {
+      _rejectDayAnalysis('这版日记的索引摘要尚未准备好。');
+    }
+    final archive = _memoryRepository.threads();
+    if ((await archive.proposalsRequiringVerdictReview([result.proposal]))
+        .isNotEmpty) {
+      _rejectDayAnalysis('生成期间这条解释收到新反馈，请重新分析。');
+    }
+    if (!await archive.replaceObservations(entry, increments)) {
+      _rejectDayAnalysis('日记原文或线索记录已变化，证据未能保存。');
+    }
+    // Update analysis fields without changing the indexing summary or edits.
     await repository.saveSummary(summary.copyWith(
-      dayTitle: result?.title ?? '',
-      dayNarrative: result?.narrative ?? '',
-      dayQuote: result?.quote ?? '',
-      dayAnchor: result?.anchor ?? '',
-      dayProposal: result?.proposal,
-      clearDayProposal: result == null,
+      dayTitle: result.title,
+      dayNarrative: result.narrative,
+      dayQuote: result.quote,
+      dayAnchor: result.anchor,
+      dayProposal: result.proposal,
     ));
   }
 
-  Future<
-          ({
-            String title,
-            String narrative,
-            String quote,
-            String anchor,
-            NarrativeProposal proposal
-          })?>
-      _buildDayNarrative(
-          DiaryEntry entry,
-          Map<String, dynamic> data,
-          List<ThreadObservation> increments,
-          List<NarrativeThread> threads) async {
-    if (increments.isEmpty ||
-        !(await NarrativeSchema.load()).accepts('day', data)) return null;
-    final narrative = _stringValue(data['narrative']).trim();
-    final title = _stringValue(data['title']).trim();
-    final quote = _stringValue(data['quote']).trim();
+  _DayNarrative _buildDayNarrative(
+      DiaryEntry entry,
+      Map<String, dynamic> data,
+      List<ThreadObservation> increments,
+      List<NarrativeThread> threads,
+      NarrativeSchema schema) {
+    final modern = data.containsKey('analysis');
+    final violation =
+        schema.firstViolation(modern ? 'day_analysis' : 'day', data);
+    if (violation != null) _rejectDayAnalysis('AI 返回的格式有误（$violation）。');
+    final claim =
+        _stringValue(data[modern ? 'analysis' : 'candidate_meaning_chain'])
+            .trim();
+    final narrative = modern ? claim : _stringValue(data['narrative']).trim();
+    final title = modern ? '日记分析' : _stringValue(data['title']).trim();
+    final quote = modern ? '' : _stringValue(data['quote']).trim();
     final anchor = _stringValue(data['anchor']).trim();
-    final verifiedQuote =
-        quote.isNotEmpty && entry.content.contains(quote) ? quote : '';
-    final questionMark = RegExp(r'[?？]');
-    String normalizeHeading(String text) =>
-        text.replaceAll(RegExp(r'[\s#*，。！？：:，、]'), '');
-    if (narrative.isEmpty ||
-        narrative.runes.length > 200 ||
-        (entry.content.trim().runes.length >= 100 &&
-            narrative.runes.length < 100) ||
-        title.runes.length < 4 ||
-        title.runes.length > 45 ||
-        questionMark.hasMatch(title) ||
-        questionMark.hasMatch(narrative) ||
-        RegExp(r'^(忙碌|平静|普通|累|充实|疲惫)(的)?一天[。！!]?$').hasMatch(title) ||
-        anchor.runes.length < 2 ||
-        !entry.content.contains(anchor) ||
-        normalizeHeading(narrative).startsWith(normalizeHeading(title)))
-      return null;
-    final claim = _stringValue(data['candidate_meaning_chain']).trim();
-    final question = _stringValue(data['verdict_question']).trim();
+    if (claim.isEmpty || narrative.isEmpty) {
+      _rejectDayAnalysis('AI 返回的分析正文为空。');
+    }
+    if (anchor.isEmpty || !entry.content.contains(anchor)) {
+      _rejectDayAnalysis('AI 引用的片段在当前版本的日记原文中找不到。');
+    }
+    final question = modern
+        ? '这条解释和你当时的感受贴合吗？'
+        : _stringValue(data['verdict_question']).trim();
     final hypothesis = _stringValue(data['hypothesis_key']).trim();
-    final anchorIncrements = increments
-        .where((item) =>
-            item.evidence.quote.contains(anchor) ||
-            anchor.contains(item.evidence.quote))
-        .toList();
-    if (!RegExp(r'可能|也许|是不是').hasMatch(claim) ||
-        questionMark.hasMatch(claim) ||
-        hypothesis.isEmpty ||
-        anchorIncrements.isEmpty ||
-        !NarrativeProposal.isQuestion(question)) return null;
-    final related = anchorIncrements.map((item) => item.threadId).toSet();
+    if (hypothesis.isEmpty) _rejectDayAnalysis('AI 未提供分析标识。');
+    final evidence = increments.where((item) =>
+        item.evidence.quote.contains(anchor) ||
+        anchor.contains(item.evidence.quote));
+    if (evidence.isEmpty) {
+      _rejectDayAnalysis('AI 引用的原文找到了，但没有提供与该片段对应的有效线索。');
+    }
+    final related = evidence.map((item) => item.threadId).toSet();
     final proposal = NarrativeProposal.create(
       scope: 'day:${entry.id}',
       hypothesis: hypothesis,
       claim: claim,
       question: question,
       threadIds: related,
-      sources: [for (final item in anchorIncrements) item.evidence],
+      sources: [for (final item in evidence) item.evidence],
     ).respecting(threads
         .where((thread) => related.contains(thread.id))
         .expand((thread) => thread.verdicts));
-    if (proposal == null) return null;
+    if (proposal == null) _rejectDayAnalysis('这条解释和你此前的反馈有冲突。');
     return (
       title: title,
       narrative: narrative,
-      quote: verifiedQuote,
+      quote: entry.content.contains(quote) ? quote : '',
       anchor: anchor,
       proposal: proposal
     );
@@ -381,7 +413,7 @@ class DiaryAnalysisService {
     List<NarrativeThread> knownThreads,
   ) {
     final sourceId = '${entry.id}#s1';
-    return '''上一轮输出因长度被截断。请用极简 JSON 重试：每个数组最多 1 项；没有明确证据就用空数组或空字符串；所有 evidence 只能使用 current_entry/$sourceId。日总结只在 verdict_question 提问，标题、叙事和候选解释用陈述句。简短记录只写实际出现的场景。
+    return '''上一轮输出因长度被截断。请用极简 JSON 重试：每个数组最多 1 项；没有明确证据就用空数组或空字符串；所有 evidence 只能使用 current_entry/$sourceId。只写一段有依据的分析。材料很少时缩短，如实描述把握。
 
 日记日期：${_dateLabel(entry.date)}
 日记内容：${entry.content}
@@ -389,7 +421,7 @@ class DiaryAnalysisService {
 近期线索与裁决：${const NarrativeEvidenceService().promptContext(knownThreads.take(4), excludingCurrentEntry: entry.id)}
 
 只输出下列键，不能增加键：
-{"day_summary":{"title":"当天具体状态短题","narrative":"第二人称，100–200字；原文很少时可更短","anchor":"与该线索增量对应的当天逐字片段","quote":"想单独留下的一句原话，可留空","hypothesis_key":"具体解释的短名","candidate_meaning_chain":"用可能或也许写一条候选解释","verdict_question":"一个针对这个解释的裁决问句"},"thread_increments":[{"thread_id":"近期线索 ID，无对应时留空","type":"event|relationship|pattern|state","name":"可复用的主题名","increment_type":"new|state_change|counter_example|silence_broken","quote":"当天原文片段","context":"这一段与线索的关系"}],"reflection":"120字以内","related_memories":[],"facts":[{"text":"","evidence":[{"type":"current_entry","id":"$sourceId"}]}],"signals":[],"short_term_context":[],"long_term_context":[],"user_wishes":[],"hypotheses":[],"suggestions":[],"emotion":"","keywords":[],"people":[],"stone_suggestion":{"title":"","description":""},"memory_update":{"summary":"","tags":[]},"profile_update_candidates":[],"relationship_updates":[],"contradictions":[]}''';
+{"day_summary":{"analysis":"一段贴着真实场景的第二人称分析，使用可能或也许标明推测","anchor":"本篇原文中的一个逐字片段","hypothesis_key":"可复用的解释短名"},"thread_increments":[{"thread_id":"近期线索 ID，无对应时留空","type":"event|relationship|pattern|state","name":"可复用的主题名","increment_type":"new|state_change|counter_example|silence_broken","quote":"当天原文片段","context":"这一段与线索的关系"}],"reflection":"仅危机场景填写安全支持，其他留空","related_memories":[],"facts":[{"text":"","evidence":[{"type":"current_entry","id":"$sourceId"}]}],"signals":[],"short_term_context":[],"long_term_context":[],"user_wishes":[],"hypotheses":[],"emotion":"","keywords":[],"people":[],"memory_update":{"summary":"","tags":[]},"profile_update_candidates":[],"relationship_updates":[],"contradictions":[]}''';
   }
 
   String _buildPrompt(
@@ -399,13 +431,13 @@ class DiaryAnalysisService {
   }) {
     final entry = context.currentEntry!;
     final feedbackBlock = _feedbackBlock(feedback);
-    return '''请分析用户刚写完的日记。分析必须优先尊重原文，只能引用已给出的历史材料。你回答的是“今天这篇日记在说什么”，不是给用户做评判。
+    return '''请分析用户刚写完的日记。分析必须优先尊重原文，只能引用已给出的历史材料。你要回答“这个细节可能对你意味着什么”，不要把原文换句话复述。
 
 输出 JSON 格式：
 {
-  "day_summary": {"title":"给当天状态一个带具体指向的陈述式名称", "narrative":"用第二人称写100–200字的陈述句，正文不重复标题；原文很少时写短一些，只写实际出现的场景", "anchor":"能在原文逐字定位的动作、场景或话", "quote":"想单独留下的一句逐字原话，可以留空", "hypothesis_key":"稳定而具体的假设名", "candidate_meaning_chain":"用可能或也许陈述一个意义连接", "verdict_question":"日总结唯一的问句，邀请用户裁决这条解释"},
+  "day_summary": {"analysis":"直接对你说的一段分析，通常120–240字。抓住一个具体动作、停顿或两难，说清它可能在保护什么、你可能付出了什么、和旧记录相比哪里变了。只写有依据的内容。", "anchor":"本篇可以逐字定位的场景、动作或原话", "hypothesis_key":"可复用的解释短名"},
   "thread_increments": [{"thread_id":"已有线索 ID；新线索留空","type":"event|relationship|pattern|state","name":"清晰而可复用的主题名","increment_type":"new|state_change|counter_example|silence_broken","quote":"当天逐字原文片段","context":"单句说明与线索的关系","unresolved_tension":"有原文依据的未解张力，可留空"}],
-  "reflection": "200字以内，温和、具体，优先回应今天；有证据时再写与过去相比的变化",
+  "reflection": "仅危机场景填写关怀与即时安全支持，其他情况留空",
   "related_memories": [{"title": "过往经历标题", "reason": "为什么和今天有关", "entry_id": "必须来自上方 entry/sourceEntry/evidenceEntries 中的一个 ID"}],
   "facts": [{"text": "明确发生的事实", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
   "signals": [{"text": "较稳妥的情绪或主题信号", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
@@ -413,11 +445,9 @@ class DiaryAnalysisService {
   "long_term_context": [{"text": "可能长期有用的经历、关系、价值、偏好、边界、习惯、承诺或转折，说明依据和适用条件", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
   "user_wishes": [{"text": "日记里亲口表达愿想的原句，逐字引用", "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
   "hypotheses": [{"text": "谨慎表达的模式推测", "confidence": 0.6, "evidence": [{"type": "memory", "id": "memoryId"}]}],
-  "suggestions": [{"text": "低压力、可选择、具体的一小步", "evidence": [{"type": "current_entry", "id": "entryId"}]}],
   "emotion": "主要情绪",
   "keywords": ["关键词"],
   "people": ["人物名"],
-  "stone_suggestion": {"title": "可以轻轻尝试的一小步", "description": "低压力、可选择，不像任务"},
   "memory_update": {"summary": "这篇日记值得长期记住的摘要", "tags": ["长期标签"]},
   "profile_update_candidates": [],
   "relationship_updates": [{"person": "人物名", "relationship": "朋友/家人/同事/未知", "summary": "本次互动摘要", "emotion": "互动情绪", "pattern": "谨慎的互动模式候选", "confidence": 0.55, "evidence": [{"type": "current_entry", "id": "entryId#s1"}]}],
@@ -469,12 +499,10 @@ ${context.userCorrections.isEmpty ? '无' : context.userCorrections.entries.map(
 要求：
 1. 先理解今天日记本身；历史记忆、画像、关系档案和成长线索只能辅助解释，不能覆盖今天的表达；
 2. related_memories 只能来自“最近日记摘要”、“相关历史记忆”或“按日期排列的相关日记证据”。引用日记时使用 entry 后的日记 ID；如果历史材料不足，就诚实少引用，不要编造；
-3. stone_suggestion 必须微小、具体、可选择，不要像任务、打卡或要求用户必须完成；
-4. 如果今天日记包含多个事件，请先分别理解，再给整体读后感，不要让其中一个事件代表整篇日记；
+4. 多个事件只挑最有解释价值的场景；不要逐件复述，也不要把一个场景说成整个人。
 5. facts 只能写当前日记或历史材料明确给出的事实；
 6. signals 写稳妥的情绪/主题观察；
 7. hypotheses 必须用“可能/看起来/也许”等谨慎措辞，并给 confidence；
-8. suggestions 必须可执行，并尽量用“如果你愿意/也许可以/可以轻轻试试”这类不施压表达；
 9. 每条重要结论尽量带 evidence；
 10. profile_update_candidates 已废弃，保持空数组；长期用户画像由单独的大模型综合流程生成，不要在单篇日记里输出画像候选；
 11. relationship_updates 只记录本次互动或谨慎模式候选，不给关系下绝对结论；
@@ -485,15 +513,14 @@ ${context.userCorrections.isEmpty ? '无' : context.userCorrections.entries.map(
 15. 如果今天提到曾经有效的一小步或相似经历，可以温和做成长归因，但必须有来源支撑；没有来源就不要说“你一直以来”；
 16. memory_update.summary 不超过 80 字；
 17. 如果“用户反馈”指出了上次洞察不准确，本次必须避开该错误，并优先重新核对当前日记原文和证据；
-18. 如果今天日记出现轻生、自伤、想消失、无法保证安全、极端绝望、被伤害或可能伤害他人的信号，reflection 必须优先表达关怀和即时安全支持；suggestions/stone_suggestion 不要写成长任务，可以写“现在先联系一个可信任的人/当地紧急或危机支持资源”这类低压力安全下一步；不要把痛苦包装成成长；
+18. 如果今天日记出现轻生、自伤、想消失、无法保证安全、极端绝望、被伤害或可能伤害他人的信号，reflection 必须优先表达关怀和即时安全支持，可以写“现在先联系一个可信任的人/当地紧急或危机支持资源”这类低压力安全下一步；不要把痛苦包装成成长；
 19. 不输出成长评分、完成率、打卡、任务催促或“你应该”。
 20. 遇到跨日记的线索，区分短期感受、用户明确表达的长期愿想和仍待确认的联系。旧洞察不能作事实证据，用户的新表述可修正旧判断。
-21. 先回应用户在意的事。材料只适合倾听时，可将 suggestions 设为空数组、stone_suggestion 设为空内容。
 22. user_wishes 只收录这篇日记中用户自己表达愿望、在意的方向或价值的连续原话，最多四条，必须附原文或片段 ID。转述别人的愿望、AI 推测和只剩词组的断章不要填；没有就留空。
 23. short_term_context 和 long_term_context 按信息的时间适用范围选择，没有固定主题。各最多四条，每条最多160字，必须引用本篇证据。短期信息标明何时、在什么情况下成立；信息后来改变时保留前后区别。长期经历和用户明确表达的长期偏好可以收录；把短期状态推成稳定特征或尚待验证的模式时，只能放入 hypotheses。
 24. 对照同一件事在不同日期的原文片段或摘要，区分持续、改变和例外。相关程度不能证明存在因果；只有多条证据支持时才描述跨时间的模式。
-25. day_summary 只写当天。几个场景有共同基调时用细节串起；证据不足时保留差异。写清当时看见、猜测和后来核实的区别。一次误会只能写这一次，不能推断用户总往坏处想。quote 只能逐字来自当天原文。
-26. 线索是可以跨日追踪的事件、关系、模式或状态。用当日索引摘要定位，回到当日原文逐字核对。已有线索引用原 ID；新线索仅在有明确目标、人物或反复证据时提出。日提案的 anchor 必须与其中一条增量的原文片段重合。一个裁决问句只用一个问号。尊重已否认或说重了的提案。危机支持优先，此时不提交候选解释。
+25. day_summary.analysis 只写一段分析，使用第二人称。以当天原文锚点为起点；有更早的具体证据时，可以联系长期线索。用自然的措辞给推测留余地，例如“像是”“似乎”或“可能”。建议只有在与原文中已经出现的困境或选择直接相关时才自然融入这段话。避免通用劝导、复述、另列建议或要求用户回应。
+26. 线索是可以跨日追踪的事件、关系、模式或状态。用当日索引摘要定位，回到当日原文逐字核对。已有线索引用原 ID；新线索仅在有明确目标、人物或反复证据时提出。日提案的 anchor 必须与其中一条增量的原文片段重合。尊重已否认或说重了的提案。危机支持优先，此时不提交候选解释。
 
 已有线索与用户裁决：
 ${NarrativeProposal.verdictPrompt}

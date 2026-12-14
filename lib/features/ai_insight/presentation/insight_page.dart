@@ -16,8 +16,6 @@ import '../../../data/repositories/insight_repository.dart';
 import '../../../data/repositories/memory_repository.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../../data/utils/profile_display_formatter.dart';
-import 'ai_feedback_bar.dart';
-import 'narrative_verdict_actions.dart';
 import 'summary_copy_button.dart';
 
 class InsightPage extends StatefulWidget {
@@ -124,7 +122,7 @@ class _InsightBody extends StatelessWidget {
     final insight = data.insight;
     final meta = [
       _dateLabel(insight.entryDate),
-      if (insight.emotion.isNotEmpty) insight.emotion,
+      if (developerMode && insight.emotion.isNotEmpty) insight.emotion,
     ].join(' · ');
 
     return ListView(
@@ -138,24 +136,38 @@ class _InsightBody extends StatelessWidget {
           _EntrySummaryCard(
             summary: data.summary!,
             source: data.source,
+            insight: insight,
             hasVerifiedDayNarrative: data.hasVerifiedDayNarrative,
             onChanged: onSummaryChanged,
             developerMode: developerMode,
           ),
         ],
-        const SizedBox(height: 16),
-        _SectionCard(
-          title: '读后感',
-          icon: Icons.auto_awesome_outlined,
-          child: SimpleMarkdownText(
-            text: insight.reflection,
-            emptyText: '分析生成中。',
+        if (!data.hasVerifiedDayNarrative &&
+            data.summary?.dayProposal == null &&
+            insight.reflection.trim().isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _SectionCard(
+            title: 'AI 分析',
+            icon: Icons.auto_awesome_outlined,
+            trailing:
+                developerMode && data.summary == null && data.source != null
+                    ? SummaryCopyButton(
+                        title: '日记分析',
+                        buildText: () => diaryAnalysisCopyText(
+                          source: data.source!,
+                          insight: insight,
+                          analysis: insight.reflection.trim(),
+                        ),
+                      )
+                    : null,
+            child: SimpleMarkdownText(text: insight.reflection),
           ),
-        ),
-        if (insight.facts.isNotEmpty ||
-            insight.signals.isNotEmpty ||
-            insight.hypotheses.isNotEmpty ||
-            insight.suggestions.isNotEmpty) ...[
+        ],
+        if (developerMode &&
+            (insight.facts.isNotEmpty ||
+                insight.signals.isNotEmpty ||
+                insight.hypotheses.isNotEmpty ||
+                insight.suggestions.isNotEmpty)) ...[
           const SizedBox(height: 12),
           _SectionCard(
             title: '结论分层',
@@ -205,7 +217,7 @@ class _InsightBody extends StatelessWidget {
             child: _InsightExportButton(insight: insight),
           ),
         ],
-        if (insight.relatedMemories.isNotEmpty) ...[
+        if (developerMode && insight.relatedMemories.isNotEmpty) ...[
           const SizedBox(height: 12),
           _SectionCard(
             title: '它和过去有关',
@@ -240,27 +252,8 @@ class _InsightBody extends StatelessWidget {
             ),
           ),
         ],
-        if (insight.stoneTitle.isNotEmpty ||
-            insight.stoneDescription.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          _SectionCard(
-            title: '可以轻轻尝试',
-            icon: Icons.self_improvement_outlined,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (insight.stoneTitle.isNotEmpty)
-                  Text(insight.stoneTitle,
-                      style: const TextStyle(fontWeight: FontWeight.w600)),
-                if (insight.stoneDescription.isNotEmpty) ...[
-                  const SizedBox(height: 6),
-                  SimpleMarkdownText(text: insight.stoneDescription),
-                ],
-              ],
-            ),
-          ),
-        ],
-        if (insight.keywords.isNotEmpty || insight.people.isNotEmpty) ...[
+        if (developerMode &&
+            (insight.keywords.isNotEmpty || insight.people.isNotEmpty)) ...[
           const SizedBox(height: 12),
           _SectionCard(
             title: '记忆标签',
@@ -275,12 +268,6 @@ class _InsightBody extends StatelessWidget {
             ),
           ),
         ],
-        const SizedBox(height: 12),
-        _SectionCard(
-          title: '反馈',
-          icon: Icons.rate_review_outlined,
-          child: AiFeedbackBar(entryId: insight.entryId),
-        ),
       ],
     );
   }
@@ -292,6 +279,7 @@ class _EntrySummaryCard extends StatefulWidget {
   const _EntrySummaryCard({
     required this.summary,
     required this.source,
+    required this.insight,
     required this.hasVerifiedDayNarrative,
     required this.onChanged,
     required this.developerMode,
@@ -299,6 +287,7 @@ class _EntrySummaryCard extends StatefulWidget {
 
   final EntrySummary summary;
   final DiaryEntry? source;
+  final DiaryInsight insight;
   final bool hasVerifiedDayNarrative;
   final Future<void> Function() onChanged;
   final bool developerMode;
@@ -333,7 +322,7 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
     final userCorrected = summary.correctedAt != null;
     final source = widget.source;
     final title = (hasDayNarrative
-            ? summary.dayTitle
+            ? ''
             : userCorrected
                 ? summary.title
                 : source?.title ?? '')
@@ -341,22 +330,34 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
     final original = source?.content.trim() ?? '';
     final excerpt = original.characters.take(120).toString();
     return _SectionCard(
-      title: '日记摘要',
+      title: hasDayNarrative ? 'AI 分析' : '日记摘要',
       icon: Icons.summarize_outlined,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (widget.developerMode)
+          if (widget.developerMode && source != null)
             SummaryCopyButton(
-              title: '日记摘要',
-              buildText: () => diarySummaryCopyText(summary,
-                  narrativeVerified: hasDayNarrative),
+              title: '日记分析',
+              buildText: () => diaryAnalysisCopyText(
+                source: source,
+                summary: summary,
+                insight: widget.insight,
+                analysis: hasDayNarrative
+                    ? summary.dayAnalysisText
+                    : summary.dayProposal == null
+                        ? widget.insight.reflection.trim()
+                        : '',
+                status: summary.dayProposal != null && !hasDayNarrative
+                    ? '原文有变化，分析待复核。'
+                    : null,
+              ),
             ),
-          IconButton(
-            tooltip: '修正摘要',
-            onPressed: () => _editSummary(context),
-            icon: const Icon(Icons.edit_note_outlined),
-          ),
+          if (widget.developerMode)
+            IconButton(
+              tooltip: '修正摘要',
+              onPressed: () => _editSummary(context),
+              icon: const Icon(Icons.edit_note_outlined),
+            ),
         ],
       ),
       child: Column(
@@ -368,7 +369,7 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
           ],
           if (hasDayNarrative || userCorrected)
             SimpleMarkdownText(
-              text: hasDayNarrative ? summary.dayNarrative : summary.brief,
+              text: hasDayNarrative ? summary.dayAnalysisText : summary.brief,
               emptyText: '还没有摘要。',
             )
           else ...[
@@ -390,23 +391,15 @@ class _EntrySummaryCardState extends State<_EntrySummaryCard> {
                 child: Text('• $point'),
               ),
           ],
-          if (hasDayNarrative && summary.dayQuote.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            Text('值得留下一句\n“${summary.dayQuote}”'),
-          ] else if (userCorrected && summary.importantQuotes.isNotEmpty) ...[
+          if (!hasDayNarrative &&
+              userCorrected &&
+              summary.importantQuotes.isNotEmpty) ...[
             const SizedBox(height: 10),
             for (final quote in summary.importantQuotes.take(3))
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Text('“$quote”'),
               ),
-          ],
-          if (summary.dayProposal case final proposal?
-              when hasDayNarrative) ...[
-            const SizedBox(height: 10),
-            Text(proposal.claim),
-            Text(proposal.question),
-            NarrativeVerdictActions(proposal: proposal),
           ],
           if (widget.developerMode) ...[
             const SizedBox(height: 8),

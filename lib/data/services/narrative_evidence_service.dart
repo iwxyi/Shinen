@@ -100,10 +100,8 @@ class NarrativeEvidenceService {
       final evidence =
           ThreadEvidence.anchor(source, quote, increment, context, now);
       final priorId = text(item['supersedes_evidence_id']);
-      final correction = (increment == ThreadIncrement.stateChange ||
-              increment == ThreadIncrement.counterExample) &&
-          RegExp(r'记错|说错|认错|弄错|纠正|改口|不是[^。！？]{0,60}而是|并非|后来才知道')
-              .hasMatch(quote);
+      final correction = increment == ThreadIncrement.stateChange ||
+          increment == ThreadIncrement.counterExample;
       final replacesEarlier = correction &&
           existing?.chain.any((member) =>
                   member.evidence.id == priorId &&

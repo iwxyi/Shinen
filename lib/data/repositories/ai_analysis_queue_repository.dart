@@ -18,6 +18,7 @@ import 'ai_analysis_queue_bus.dart';
 enum AiQueuePauseState { active, manual, aiUnavailable }
 
 class AiAnalysisQueueRepository {
+  static const userProfileJobId = 'user-profile';
   const AiAnalysisQueueRepository({
     DiaryRepository? diaryRepository,
     EntrySummaryRepository? summaryRepository,
@@ -249,7 +250,7 @@ class AiAnalysisQueueRepository {
     String? batchLabel,
   }) {
     return _enqueuePeriodSummary(
-      id: 'user-profile',
+      id: userProfileJobId,
       type: AiAnalysisJobType.userProfile,
       targetId: 'ai-user-profile',
       pipelineVersion: pipelineVersion ?? DateTime.now().microsecondsSinceEpoch,

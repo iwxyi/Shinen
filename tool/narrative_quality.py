@@ -661,7 +661,7 @@ def audit_sample(receipt, diaries, previous_summaries, *, offset_minutes=None):
                     for source in item.get("evidence", [])),
                 "specific_state": bool(value.get("dayTitle")) and bool(value.get("dayNarrative"))
                 and not value["dayNarrative"].lstrip("# ").startswith(value["dayTitle"]),
-                "candidate_language": bool(re.search(r"可能|也许|是不是", item.get("claim", ""))),
+                "analysis_present": bool(item.get("claim", "").strip()),
             }
         elif name in ("month", "year"):
             start = value.get("startDate", "")[:10]

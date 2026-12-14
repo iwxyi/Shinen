@@ -47,11 +47,18 @@ class MemoryRepository {
   Future<void> saveMemory(MemoryEntry memory,
       {bool refreshEmbedding = true}) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('$_prefix${memory.id}', jsonEncode(memory.toJson()));
+    if (!await prefs.setString(
+        '$_prefix${memory.id}', jsonEncode(memory.toJson()))) {
+      await prefs.reload();
+      throw StateError('本地存储拒绝写入记忆正文');
+    }
     final index = _safeGetStringList(prefs, _indexKey) ?? [];
     if (!index.contains(memory.id)) {
       index.add(memory.id);
-      await prefs.setStringList(_indexKey, index);
+      if (!await prefs.setStringList(_indexKey, index)) {
+        await prefs.reload();
+        throw StateError('本地存储拒绝写入记忆索引');
+      }
     }
     if (!refreshEmbedding) return;
     try {

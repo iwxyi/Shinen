@@ -124,6 +124,13 @@ class AiAnalysisJob {
 
   bool get canRetry => state == AiAnalysisJobState.failed && retryCount < 3;
 
+  String? get unresolvedError {
+    if (state == AiAnalysisJobState.running ||
+        state == AiAnalysisJobState.completed) return null;
+    final reason = lastError?.trim();
+    return reason == null || reason.isEmpty ? null : reason;
+  }
+
   String get stageLabel {
     if (type == AiAnalysisJobType.embeddingRebuild) {
       switch (currentStage) {

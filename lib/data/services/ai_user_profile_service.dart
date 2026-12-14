@@ -549,7 +549,7 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
 输出一个 JSON 对象，主字段是 observations。每项含 text（第二人称的一段观察）、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。材料支持时写三至五条；证据较少时可以少写。沿用已知的 hypothesis_key；新观察可由程序按场景与反例派生。不要写 sourceIds。每个场景必须对应证据档案原文，代价须具体。已否认的提案不得重提；如果上次说重了，必须改写并写出「你上次说这条说重了」，接上用户的具体补充。若目录有用户明确写出自己力量或选择的原话，可另返回 user_affirmation（entry_id、quote）。
 线索与裁决：${const NarrativeEvidenceService().promptContext(grounding.threads.values)}
 ${NarrativeProposal.verdictPrompt}
-优先填写 source_option 选择一组能表达真实张力的原文，选择后省略 thread_ids 和 evidence_ids。portrait.quoteSourceId 和 portrait.counterSourceId 分别选具体 E 编号，不能相同。省略 quote 和 counterQuote，由程序逐字填入。text 请直接叙述，不使用引号，逐字引语由证据字段展示。counterpoint 和 counterCondition 说清反例中的哪个具体动作与提案不同。portrait.question 须恰好一个问句，至少七个字，只在末尾写一个问号。不使用选项时，evidence_ids 直接选证据目录中的 E 编号。候选原文组合：${jsonEncode(portraitChoices)}。
+优先填写 source_option 选择一组能表达真实张力的原文，选择后省略 thread_ids 和 evidence_ids。portrait.quoteSourceId 和 portrait.counterSourceId 分别选具体 E 编号，不能相同。省略 quote 和 counterQuote，由程序逐字填入。text 请直接叙述，作为证据的逐字引语放入引文与反例字段。counterpoint 和 counterCondition 说清反例中的哪个具体动作与提案不同。portrait.question 须恰好一个问句，至少七个字，只在末尾写一个问号。不使用选项时，evidence_ids 直接选证据目录中的 E 编号。候选原文组合：${jsonEncode(portraitChoices)}。
 原文证据：${jsonEncode(grounding.promptCatalog)}
 ''');
     final schema =
@@ -711,7 +711,12 @@ ${NarrativeProposal.verdictPrompt}
             .clamp(0, 1)
             .toDouble(),
       );
-      await _memoryRepository.saveMemory(profile);
+      try {
+        await _memoryRepository.saveMemory(profile);
+      } on Object catch (error) {
+        throw AiClientException('画像已生成，但写入本地存储失败：$error',
+            retryable: false);
+      }
       return profile;
     });
   }
@@ -807,7 +812,7 @@ ${useThreadProposals ? '下文的线索档案和原文用于写有反例的候�
 18. 优先填写 observations。只有可从下方带编号的原文找到支持的判断才填写，注明稳定偏好、近期需要、情境选择或推测。稳定偏好至少引用两个不同日期；找不到相隔足够的材料时用较有限的类型。sourceIds 填编号字段的值；正文不露出编号。
 19. 稳定偏好要体现反复选择或明确在意的价值。跨期综合时至少用相隔两周的原文。重复出现的感受和担忧，若只是观察到的线索，可记为待验证的解释。近期需要要写清近期处境中需要什么帮助；单纯写得短、写得少或格式变化，不足以推断需要。描述近期变化时用有代表性的前后记录比对。
 20. 用月年总结和关系线索找到阶段，再用原文支撑观察。比较前后做法、当时在保护或争取什么、后来哪里改变、什么仍没有改变。一个小细节值得写进画像时，要解释它和用户自己表达的价值、愿望或经历有什么联系。动机未被本人说清时用假设表达，正视反例和资料缺口。
-21. 留意家庭与照料、工作与事业、亲密关系与友情、爱好与恢复、身份和价值的相互作用。只写有材料的方面。对人物只写用户记录的互动和感受，只有确认的别名可以合并。有引号的用户原话须逐字对应下方原文。
+21. 留意家庭与照料、工作与事业、亲密关系与友情、爱好与恢复、身份和价值的相互作用。只写有材料的方面。对人物只写用户记录的互动和感受，只有确认的别名可以合并。证据字段中的用户原话须逐字对应下方原文。
 22. 先区分事件、做法、感受、需要和两难，再选最多五条证据充足的观察补写 portrait。它是给用户读的，写具体场景、守护的东西、代价或张力、例外和一个留白问句。原话、反例须分别指向不同日期的原文，且都包含在 sourceIds。缺失条件时只输出观察索引。近期状态用 currentPhase=true；只有证据表明跨期延续才写长期线索。stage 由日期和前后场景支撑；仅有缺记不能推断关系冷淡、回避或动机。
 23. 如果 stage 写“沉寂”，在 portrait.quietEvidence 逐字带回下面月年总结中的一条本地核对线索。它只说明记录怎么变了，问句向用户留出解释的空间。
 
@@ -975,18 +980,6 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
         problems.add('稳定偏好须引用相隔至少两周的日记');
         continue;
       }
-      if (verifiedExcerpts != null) {
-        final quoted = RegExp(r'“([^”]+)”|「([^」]+)」').allMatches(text);
-        if (quoted.any((match) {
-          final quote = (match[1] ?? match[2]!).replaceAll(RegExp(r'\s+'), ' ');
-          return !rawIds.any((id) => verifiedExcerpts[id]!
-              .replaceAll(RegExp(r'\s+'), ' ')
-              .contains(quote));
-        })) {
-          problems.add('正文中有引号的文字须逐字对应 sourceIds 的原文');
-          continue;
-        }
-      }
       final portraitData = _mapValue(item['portrait']);
       if (evidence != null) {
         portraitData['possibleCost'] =
@@ -1007,28 +1000,31 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
         portraitData['stage'] = '';
       }
       final candidate = ProfilePortrait.fromJson(portraitData);
-      ProfilePortrait? portrait;
-      if (verifiedExcerpts != null &&
-          candidate != null &&
-          _stringValue(portraitData['emotion']).trim().isNotEmpty &&
-          _stringValue(portraitData['need']).trim().isNotEmpty &&
-          rawIds.contains(candidate.quoteSourceId) &&
-          rawIds.contains(candidate.counterSourceId) &&
-          visibleEntries[candidate.quoteSourceId]!.dayKey !=
-              visibleEntries[candidate.counterSourceId]!.dayKey &&
-          candidate.quote.trim() != candidate.counterQuote.trim() &&
-          verifiedExcerpts[candidate.quoteSourceId]!
-              .contains(candidate.quote) &&
-          verifiedExcerpts[candidate.counterSourceId]!
-              .contains(candidate.counterQuote) &&
-          RegExp(r'[？?]$').hasMatch(candidate.question)) {
-        portrait = candidate;
+      final portraitProblem = switch (candidate) {
+        null => '缺少场景、反例或肖像必填字段',
+        final ProfilePortrait p when p.emotion.isEmpty || p.need.isEmpty => '缺少情感或需求字段',
+        final ProfilePortrait p when !sourceIds.contains(p.quoteSourceId) ||
+                     !sourceIds.contains(p.counterSourceId) => '场景或反例的日记编号不在所选证据里',
+        final ProfilePortrait p when visibleEntries[p.quoteSourceId]!.dayKey ==
+                     visibleEntries[p.counterSourceId]!.dayKey => '场景和反例引用了同一天的日记',
+        final ProfilePortrait p when p.quote == p.counterQuote => '场景和反例使用了同一句引文',
+        final ProfilePortrait p when verifiedExcerpts?[p.quoteSourceId]?.contains(p.quote) != true =>
+          '场景引文与所选日记原文不符',
+        final ProfilePortrait p when verifiedExcerpts?[p.counterSourceId]?.contains(p.counterQuote) != true =>
+          '反例引文与所选日记原文不符',
+        final ProfilePortrait p when !RegExp(r'[？?]$').hasMatch(p.question) => '裁决问句缺少末尾问号',
+        _ => null,
+      };
+      final portrait = portraitProblem == null ? candidate : null;
+      if (verifiedExcerpts != null && portrait == null) {
+        problems.add(portraitProblem!);
+        continue;
       }
       NarrativeProposal? proposal;
       if (evidence != null) {
         if (portrait == null ||
             _stringValue(item['possible_cost']).trim().isEmpty) {
-          problems.add('场景和反例须是不同日期的真实引文，并写明可能的代价');
+          problems.add(portraitProblem ?? '缺少可能的代价字段');
           continue;
         }
         if (!evidence.any((anchor) =>

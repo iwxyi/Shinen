@@ -25,12 +25,12 @@ import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
+import '../../../data/repositories/entry_summary_repository.dart';
+import '../../../data/repositories/memory_repository.dart';
 import '../../../data/repositories/period_summary_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/services/location_weather_service.dart';
-import '../../ai_insight/presentation/ai_feedback_bar.dart';
-import '../../companion/presentation/companion_page.dart';
 
 class TodayPage extends StatefulWidget {
   const TodayPage(
@@ -320,7 +320,27 @@ class _TodayPageState extends State<TodayPage> {
   Future<_AnalysisData> _loadAnalysisData(DiaryEntry entry) async {
     final status = await insightRepository.getStatus(entry.id);
     final insight = await insightRepository.getInsight(entry.id);
-    return _AnalysisData(status: status, insight: insight);
+    final summary = await const EntrySummaryRepository().getSummary(entry.id);
+    final proposal = summary?.dayProposal;
+    final verified = summary?.hasVerifiedDayNarrative(entry) ?? false;
+    final replaced = verified &&
+        (await const MemoryRepository()
+                .threads(diaries: repository)
+                .proposalsWithReplacedEvidence([proposal!],
+                    asOf: DateTime.now()))
+            .isNotEmpty;
+    return _AnalysisData(
+      status: status,
+      insight: insight,
+      relatedEntries: proposal != null && (!verified || replaced)
+          ? const []
+          : await RelatedDiaryList.load(insight, repository),
+      text: verified && !replaced
+          ? summary!.dayAnalysisText
+          : proposal != null
+              ? '原文有变化，分析待复核。'
+              : insight?.reflection.trim() ?? '',
+    );
   }
 
   Future<_PendingSummaryData> _loadPendingSummaryData({
@@ -664,12 +684,20 @@ class _TodayPageState extends State<TodayPage> {
       future: _analysisFuture ??= _loadAnalysisData(entry),
       builder: (context, snapshot) {
         if (resultOnly) {
+          final status = snapshot.data?.status;
+          if (status?.state == DiaryAnalysisState.failed ||
+              status?.state == DiaryAnalysisState.incomplete) {
+            return _AnalysisErrorCard(message: status?.message ?? '分析未完成');
+          }
           final insight = snapshot.data?.insight;
           return insight == null ||
-                  snapshot.data?.status?.state == DiaryAnalysisState.analyzing
+                  status?.state == DiaryAnalysisState.analyzing
               ? const SizedBox.shrink()
               : _AnalysisResultCard(
-                  insight: insight, developerModeFuture: _developerModeFuture);
+                  insight: insight,
+                  text: snapshot.data!.text,
+                  relatedEntries: snapshot.data!.relatedEntries,
+                  developerModeFuture: _developerModeFuture);
         }
         return _TodayAnalysisCard(
           entry: entry,
@@ -795,10 +823,16 @@ class _TodayPageState extends State<TodayPage> {
 }
 
 class _AnalysisData {
-  const _AnalysisData({required this.status, required this.insight});
+  const _AnalysisData(
+      {required this.status,
+      required this.insight,
+      required this.text,
+      required this.relatedEntries});
 
   final DiaryAnalysisStatus? status;
   final DiaryInsight? insight;
+  final String text;
+  final List<DiaryEntry> relatedEntries;
 }
 
 class _PendingSummaryData {
@@ -1733,16 +1767,18 @@ class _TodayAnalysisCard extends StatelessWidget {
     if (status?.state == DiaryAnalysisState.analyzing) {
       return _AnalysisLoadingCard(message: status?.message);
     }
-    if (status?.state == DiaryAnalysisState.queued ||
-        status?.state == DiaryAnalysisState.incomplete) {
+    if (status?.state == DiaryAnalysisState.queued) {
       return const _AnalysisEmptyCard(message: '等待整理');
     }
-    if (status?.state == DiaryAnalysisState.failed) {
-      return _AnalysisErrorCard(message: status?.message ?? '分析失败');
+    if (status?.state == DiaryAnalysisState.failed ||
+        status?.state == DiaryAnalysisState.incomplete) {
+      return _AnalysisErrorCard(message: status?.message ?? '分析未完成');
     }
     if (insight == null) return const _AnalysisEmptyCard();
     return _AnalysisResultCard(
       insight: insight,
+      text: data!.text,
+      relatedEntries: data!.relatedEntries,
       developerModeFuture: developerModeFuture,
     );
   }
@@ -1851,10 +1887,14 @@ class _AnalysisLoadingCardState extends State<_AnalysisLoadingCard>
 class _AnalysisResultCard extends StatelessWidget {
   const _AnalysisResultCard({
     required this.insight,
+    required this.text,
+    required this.relatedEntries,
     required this.developerModeFuture,
   });
 
   final DiaryInsight insight;
+  final String text;
+  final List<DiaryEntry> relatedEntries;
   final Future<bool> developerModeFuture;
 
   @override
@@ -1866,60 +1906,10 @@ class _AnalysisResultCard extends StatelessWidget {
           const Text('今日日记分析',
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
           const SizedBox(height: 10),
-          if (insight.reflection.isNotEmpty)
-            SimpleMarkdownText(text: insight.reflection),
-          if (insight.relatedMemories.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Text('和过去的关联', style: Theme.of(context).textTheme.titleSmall),
-            const SizedBox(height: 6),
-            for (final memory in insight.relatedMemories.take(2))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (memory.entryId case final String id when id.isNotEmpty)
-                      Row(children: [
-                        Expanded(
-                            child: DiaryPreviewLink(
-                                entryId: id, title: memory.title)),
-                        TextButton(
-                          onPressed: () => Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                                builder: (_) => CompanionPage(
-                                      initialDraft:
-                                          '我想把这两篇日记放在一起回看。当时和现在有哪些相似的地方，哪些地方已经变了？',
-                                      draftDiaryIds: [insight.entryId, id],
-                                    )),
-                          ),
-                          child: const Text('继续聊'),
-                        ),
-                      ])
-                    else
-                      Text(memory.title,
-                          style: Theme.of(context).textTheme.titleSmall),
-                    if (memory.reason.isNotEmpty) Text(memory.reason),
-                  ],
-                ),
-              ),
-          ],
-          if (insight.stoneTitle.isNotEmpty ||
-              insight.stoneDescription.isNotEmpty ||
-              insight.suggestions.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Text('给我的建议', style: Theme.of(context).textTheme.titleSmall),
-            const SizedBox(height: 6),
-            if (insight.stoneTitle.isNotEmpty)
-              Text(insight.stoneTitle,
-                  style: const TextStyle(fontWeight: FontWeight.w600)),
-            if (insight.stoneDescription.isNotEmpty)
-              SimpleMarkdownText(text: insight.stoneDescription),
-            for (final suggestion in insight.suggestions.take(3))
-              Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: Text('· ${suggestion.text}'),
-              ),
-          ],
+          SimpleMarkdownText(
+            text: text,
+            emptyText: '这篇日记暂时没有可核对的分析。',
+          ),
           FutureBuilder<bool>(
             future: developerModeFuture,
             builder: (context, snapshot) {
@@ -1927,8 +1917,10 @@ class _AnalysisResultCard extends StatelessWidget {
               return _DeveloperInsightPanel(insight: insight);
             },
           ),
-          const SizedBox(height: 12),
-          AiFeedbackBar(entryId: insight.entryId),
+          if (relatedEntries.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            RelatedDiaryList(entries: relatedEntries),
+          ],
         ],
       ),
     );
