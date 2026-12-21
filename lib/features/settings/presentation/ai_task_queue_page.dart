@@ -14,6 +14,7 @@ import '../../../data/repositories/ai_analysis_queue_repository.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
+import 'settings_tool_tiles.dart';
 
 class AiTaskQueuePage extends StatefulWidget {
   const AiTaskQueuePage({super.key});
@@ -146,6 +147,29 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
       if (mounted)
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('重试失败：$error')));
+    }
+  }
+
+  Future<void> _changeDiaryIgnore(AiAnalysisJob job) async {
+    final restore = job.state == AiAnalysisJobState.ignored;
+    try {
+      final changed = restore
+          ? await _queueRepository.retryJob(job.id)
+          : await _queueRepository.ignoreFailedDiary(job.id);
+      if (changed == null || !mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(restore ? '已重新加入整理' : '已忽略这篇日记的整理'),
+      ));
+      if (!await _queueRepository.isPaused()) {
+        unawaited(_runInteractiveQueue());
+      }
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('无法更新任务：$error')),
+      );
+    } finally {
+      if (mounted) await _refreshAsync();
     }
   }
 
@@ -287,7 +311,8 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('AI 整理进度', style: Theme.of(context).textTheme.titleLarge),
+        title: Text(DiaryQueueTile.title,
+            style: Theme.of(context).textTheme.titleLarge),
         actions: [
           PopupMenuButton<String>(
             key: const ValueKey('ai-queue-concurrency'),
@@ -339,15 +364,7 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
               return const Center(child: CircularProgressIndicator());
             }
             final queue = data.snapshot;
-            final filtered = queue.jobs
-                .where((job) => switch (_filter) {
-                      '待处理' =>
-                        job.canRun || job.state == AiAnalysisJobState.running,
-                      '失败' => job.state == AiAnalysisJobState.failed,
-                      '已完成' => job.state == AiAnalysisJobState.completed,
-                      _ => true,
-                    })
-                .toList();
+            final filtered = queue.jobs.where((job) => _matchesFilter(job, _filter)).toList();
             final runningJobs = queue.runningJobs;
             final waitingJob =
                 (!queue.isPaused ? queue.nextScheduledRetry : null) ??
@@ -414,6 +431,7 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
                                       for (final label in [
                                         '待处理',
                                         '失败',
+                                        '已忽略',
                                         '已完成',
                                         '全部'
                                       ])
@@ -422,19 +440,7 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
                                                 .textTheme
                                                 .bodyMedium,
                                             label: Text(
-                                                '$label ${queue.jobs.where((j) => switch (label) {
-                                                      '待处理' => j.canRun ||
-                                                          j.state ==
-                                                              AiAnalysisJobState
-                                                                  .running,
-                                                      '失败' => j.state ==
-                                                          AiAnalysisJobState
-                                                              .failed,
-                                                      '已完成' => j.state ==
-                                                          AiAnalysisJobState
-                                                              .completed,
-                                                      _ => true,
-                                                    }).length}'),
+                                                '$label ${queue.jobs.where((job) => _matchesFilter(job, label)).length}'),
                                             selected: _filter == label,
                                             onSelected: (_) =>
                                                 setState(() => _filter = label))
@@ -459,7 +465,8 @@ class _AiTaskQueuePageState extends State<AiTaskQueuePage> {
                                 child: _QueueJobCard(
                                     key: ValueKey(job.id),
                                     job: job,
-                                    entry: _entry(job.entryId))));
+                                    entry: _entry(job.entryId),
+                                    onChangeIgnore: () => _changeDiaryIgnore(job))));
                       })),
               SliverPadding(
                   padding: const EdgeInsets.all(20),
@@ -510,7 +517,7 @@ class _QueueOverview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final total = snapshot.jobs.length;
+    final total = snapshot.jobs.length - snapshot.ignoredCount;
     final done = snapshot.completedCount;
     final fraction = total == 0 ? 0.0 : done / total;
     final waitingForRetry =
@@ -711,12 +718,21 @@ Widget _subjectTitle(
   );
 }
 
+bool _matchesFilter(AiAnalysisJob job, String filter) => switch (filter) {
+      '待处理' => job.canRun || job.state == AiAnalysisJobState.running,
+      '失败' => job.state == AiAnalysisJobState.failed,
+      '已忽略' => job.state == AiAnalysisJobState.ignored,
+      '已完成' => job.state == AiAnalysisJobState.completed,
+      _ => true,
+    };
+
 String _stateLabel(AiAnalysisJobState state) => switch (state) {
       AiAnalysisJobState.pending => '等待中',
       AiAnalysisJobState.incomplete => '待恢复',
       AiAnalysisJobState.running => '运行中',
       AiAnalysisJobState.completed => '已完成',
       AiAnalysisJobState.failed => '失败',
+      AiAnalysisJobState.ignored => '已忽略',
     };
 
 class _CurrentTask extends StatelessWidget {
@@ -994,9 +1010,11 @@ class _StageArrowClip extends CustomClipper<Path> {
 }
 
 class _QueueJobCard extends StatefulWidget {
-  const _QueueJobCard({super.key, required this.job, required this.entry});
+  const _QueueJobCard({super.key, required this.job, required this.entry,
+    required this.onChangeIgnore});
   final AiAnalysisJob job;
   final Future<DiaryEntry?> entry;
+  final VoidCallback onChangeIgnore;
   @override
   State<_QueueJobCard> createState() => _QueueJobCardState();
 }
@@ -1029,6 +1047,7 @@ class _QueueJobCardState extends State<_QueueJobCard> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final failed = job.state == AiAnalysisJobState.failed;
+    final ignored = job.state == AiAnalysisJobState.ignored;
     final active = job.state == AiAnalysisJobState.running;
     final accent = failed
         ? scheme.error
@@ -1076,12 +1095,22 @@ class _QueueJobCardState extends State<_QueueJobCard> {
                               ),
                             ])
                           : _subjectTitle(context, job, entry),
-                      trailing: IconButton(
-                        onPressed: _toggleDetails,
-                        tooltip: _expanded ? '收起任务详情' : '展开任务详情',
-                        icon: Icon(
-                            _expanded ? Icons.expand_less : Icons.expand_more),
-                      ),
+                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                        IconButton(
+                          onPressed: _toggleDetails,
+                          tooltip: _expanded ? '收起任务详情' : '展开任务详情',
+                          icon: Icon(_expanded ? Icons.expand_less : Icons.expand_more),
+                        ),
+                        if (job.type == AiAnalysisJobType.diary && (failed || ignored))
+                          PopupMenuButton<bool>(
+                            tooltip: '任务操作',
+                            icon: const Icon(Icons.more_vert),
+                            onSelected: (_) => widget.onChangeIgnore(),
+                            itemBuilder: (_) => [
+                              PopupMenuItem(value: true, child: Text(ignored ? '取消忽略并重试' : '忽略')),
+                            ],
+                          ),
+                      ]),
                       subtitle: Padding(
                           padding: const EdgeInsets.only(top: 6),
                           child: Wrap(
@@ -1169,7 +1198,7 @@ class _QueueJobCardState extends State<_QueueJobCard> {
                                                 '最近更新 · ${_queueTime(job.updatedAt)}',
                                                 style: labelStyle),
                                           ])),
-                                  if (failed &&
+                                  if ((failed || ignored) &&
                                       job.lastError?.trim().isNotEmpty ==
                                           true) ...[
                                     const SizedBox(height: 12),
@@ -1364,5 +1393,7 @@ IconData _jobStateIcon(AiAnalysisJobState state) {
       return Icons.check_circle_outline;
     case AiAnalysisJobState.failed:
       return Icons.error_outline;
+    case AiAnalysisJobState.ignored:
+      return Icons.remove_circle_outline;
   }
 }

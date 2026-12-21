@@ -265,6 +265,19 @@ class NarrativeEndToEndAuditTest(unittest.TestCase):
         report = quality.audit_sample(receipt, diaries, prior, offset_minutes=480)
         self.assertFalse(report["year"]["checks"]["prior_year_anchors"])
         self.assertNotIn(diaries["early"]["content"], json.dumps(report, ensure_ascii=False))
+        scene = proposal("one", ["late"])
+        del scene["verdict_question"]
+        focused = {
+            "month": {"generator": "ai-thread-v2", "startDate": "2026-12-01",
+                      "coveredEntryIds": ["late"], "passages": [{"proposal": scene}]},
+            "year": {"generator": "ai-thread-v2", "startDate": "2026-01-01",
+                     "main_melody_proposal_id": "one", "coveredEntryIds": ["middle", "late"],
+                     "passages": [{"proposal": scene, "direction": "observing"}]},
+            "profile": {"observations": [{"sourceIds": ["late"], "proposal": scene}]},
+        }
+        results = quality.audit_sample(focused, diaries, {}, offset_minutes=480)
+        for name in focused:
+            self.assertEqual(results[name]["status"], "pass", results[name])
         receipt["day"]["dayProposal"]["evidence"][0]["version"] += 1
         receipt["profile"]["observations"][0]["portrait"]["counterQuote"] = "编造的引文"
         receipt["profile"]["observations"][0]["sourceIds"].append("early")

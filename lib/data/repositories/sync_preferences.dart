@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart' as raw;
 import 'package:uuid/uuid.dart';
 import 'diary_repository.dart';
+import 'diary_sample_scope.dart';
 import 'diary_change_bus.dart';
 import 'diary_storage_backend.dart';
 import '../services/ui_work_budget.dart';
@@ -35,8 +36,9 @@ String cloudName(String id) => utf8.decode(base64Url.decode(id));
 // Existing repositories retain their typed preferences API. Every successful
 // content mutation also leaves a durable coalesced journal entry in the DB.
 class SharedPreferences implements raw.SharedPreferences {
-  SharedPreferences._(this.delegate);
+  SharedPreferences._(this.delegate, [this._sample]);
   final raw.SharedPreferences delegate;
+  final Map<String, Object>? _sample;
   static raw.SharedPreferences? _owner;
   static Future<void>? _hydrating;
   static final _databaseValues = <String, Object>{};
@@ -84,6 +86,14 @@ class SharedPreferences implements raw.SharedPreferences {
   }
 
   Future<bool> _writeValue(String key, Object? value) async {
+    if (_sample case final sample?) {
+      if (value == null) {
+        sample.remove(key);
+      } else {
+        sample[key] = value;
+      }
+      return true;
+    }
     if (!_databaseKey(key)) {
       if (value == null) return delegate.remove(key);
       if (value is String) return delegate.setString(key, value);
@@ -107,6 +117,9 @@ class SharedPreferences implements raw.SharedPreferences {
   static Future<SharedPreferences> getInstance() async {
     await UiWorkBudget.checkpoint();
     final delegate = await raw.SharedPreferences.getInstance();
+    if (DiarySampleScope.current case final sample?) {
+      return SharedPreferences._(delegate, sample.preferences);
+    }
     if (!identical(delegate, _owner)) {
       _owner = delegate;
       _tail = Future.value();
@@ -134,7 +147,7 @@ class SharedPreferences implements raw.SharedPreferences {
       Map<String, String?> jobs, List<String> index) async {
     const prefix = 'ai.analysis.jobs.';
     const indexKey = '${prefix}index';
-    if (_databaseKey(indexKey)) {
+    if (_sample == null && _databaseKey(indexKey)) {
       final store = await const DiaryRepository().synchronizationStorage();
       await store.write({
         for (final job in jobs.entries)
@@ -167,6 +180,7 @@ class SharedPreferences implements raw.SharedPreferences {
   // operations cannot lose updates to a shared index.
   Future<T> editEmbeddingPreferences<T>(
       Future<T> Function(EmbeddingPreferenceEdit) edit) {
+    if (_sample != null) return _editSampleEmbeddings(edit);
     return _enqueue(() async {
       if (!identical(delegate, _owner)) {
         throw StateError('本地存储已更换');
@@ -176,6 +190,17 @@ class SharedPreferences implements raw.SharedPreferences {
       await _commitEmbeddingEdit(transaction);
       return result;
     });
+  }
+
+  Future<T> _editSampleEmbeddings<T>(
+      Future<T> Function(EmbeddingPreferenceEdit) edit) async {
+    final transaction = EmbeddingPreferenceEdit._(this);
+    final result = await edit(transaction);
+    for (final change in transaction._changes.entries) {
+      await _writeValue(change.key, change.value);
+    }
+    await _writeValue(_embeddingIndexReady, transaction.entryIndexReady);
+    return result;
   }
 
   Future<void> _commitEmbeddingEdit(EmbeddingPreferenceEdit edit) async {
@@ -300,7 +325,7 @@ class SharedPreferences implements raw.SharedPreferences {
   }
 
   Future<bool> _mutate(String key, Future<bool> Function() action) {
-    if (!isCloudDataKey(key)) return action();
+    if (_sample != null || !isCloudDataKey(key)) return action();
     return _enqueue(() async {
       if (!identical(delegate, _owner)) return false;
       final before = jsonEncode(get(key));
@@ -347,13 +372,15 @@ class SharedPreferences implements raw.SharedPreferences {
   }
 
   @override
-  Set<String> getKeys() => {
+  Set<String> getKeys() => _sample?.keys.toSet() ?? {
         ...delegate.getKeys().where((key) => !_databaseKey(key)),
         ..._databaseValues.keys
       };
   @override
-  Object? get(String key) =>
-      _databaseKey(key) ? _databaseValues[key] : delegate.get(key);
+  Object? get(String key) {
+    if (_sample case final sample?) return sample[key];
+    return _databaseKey(key) ? _databaseValues[key] : delegate.get(key);
+  }
   @override
   String? getString(String key) => get(key) as String?;
   @override
@@ -366,11 +393,14 @@ class SharedPreferences implements raw.SharedPreferences {
   List<String>? getStringList(String key) =>
       (get(key) as List?)?.cast<String>().toList();
   @override
-  bool containsKey(String key) => _databaseKey(key)
-      ? _databaseValues.containsKey(key)
-      : delegate.containsKey(key);
+  bool containsKey(String key) {
+    if (_sample case final sample?) return sample.containsKey(key);
+    return _databaseKey(key) ? _databaseValues.containsKey(key) : delegate.containsKey(key);
+  }
   @override
-  Future<void> reload() => delegate.reload();
+  Future<void> reload() async {
+    if (_sample == null) await delegate.reload();
+  }
   @override
   Future<bool> setString(String key, String value) =>
       _mutate(key, () => _writeValue(key, value));

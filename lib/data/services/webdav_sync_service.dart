@@ -514,7 +514,11 @@ class WebDavSyncService {
         final local = localById[entry.id];
         if (local == null) {
           importEntries.add(entry);
-        } else if (entry.updatedAt.isAfter(local.updatedAt)) {
+        } else if (entry.updatedAt.isAfter(local.updatedAt) ||
+            (entry.updatedAt.isAtSameMomentAs(local.updatedAt) &&
+                entry.colorUpdatedAt != null &&
+                (local.colorUpdatedAt == null ||
+                    entry.colorUpdatedAt!.isAfter(local.colorUpdatedAt!)))) {
           updateEntries.add(WebDavRestoreEntryChange(
             remote: entry,
             local: local,

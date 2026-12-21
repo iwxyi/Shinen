@@ -127,21 +127,35 @@ class NarrativeEvidenceService {
     return null;
   }
 
+  Iterable<ThreadEvidence> recentAnchors(NarrativeThread thread,
+          {String? excludingCurrentEntry}) =>
+      thread.chain.reversed
+          .where((item) => item.supportsProposal &&
+              item.evidence.entryId != excludingCurrentEntry)
+          .take(3)
+          .map((item) => item.evidence);
+
   String promptContext(Iterable<NarrativeThread> threads,
           {bool includeCorrectionTargets = false,
           String? excludingCurrentEntry}) =>
       jsonEncode(threads.take(16).map((thread) {
-        final sources = thread.chain.reversed
-            .where((item) =>
-                item.supportsProposal &&
-                item.evidence.entryId != excludingCurrentEntry)
-            .take(2)
-            .map((item) => item.evidence)
-            .toList();
+        final sources = recentAnchors(thread,
+            excludingCurrentEntry: excludingCurrentEntry).toList();
         return {
           'thread_id': thread.id,
           'name': thread.name,
           'type': thread.type.name,
+          'lifecycle_state': thread.stage.name,
+          'silent_months': thread.silentMonths,
+          'evidence_entry_count': sources.isEmpty ? 0 : thread.chain
+              .where((item) => item.supportsProposal &&
+                  item.evidence.entryId != excludingCurrentEntry)
+              .map((item) => item.evidence.entryId).toSet().length,
+          'recent_evidence': [
+            for (final source in sources)
+              {'entry_id': source.entryId, 'date': DiaryEntry.dateKey(source.date),
+                'quote': source.quote},
+          ],
           if (sources.firstOrNull case final prior?) ...{
             'last_seen_at': DiaryEntry.dateKey(prior.date),
             'latest_source_entry_id': prior.entryId,

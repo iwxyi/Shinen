@@ -135,17 +135,13 @@ class AiContextBuilder {
     } on Object {
       historicalEvidenceAvailable = false;
     }
-    final relatedMemories = await _withUserProfileMemory(
-      await _memoryRepository.findRelatedWithReasons(
+    final relatedMemories = await _memoryRepository.findRelatedWithReasons(
         entry: entry,
         limit: _todayMemoryLimit,
-        include: earlierMemory,
+        include: (memory) =>
+            memory.id != AiUserProfileService.profileMemoryId && earlierMemory(memory),
         matchingDiaryIds:
             historicalEvidence.map((item) => item.entryId).where(earlierSource),
-      ),
-      includeProfile: (profile) =>
-          profile.allSourceEntryIds.isNotEmpty &&
-          profile.allSourceEntryIds.every(earlierSource),
     );
     final calendarMatches = await _calendarMatches(entry);
     final userCorrections = await _userCorrections({
@@ -360,19 +356,21 @@ class AiContextBuilder {
   Future<AiContextPackage> buildForPeriodSummary({
     required DateTime start,
     required DateTime end,
+    Set<String> excludedEntryIds = const {},
   }) async {
     final dates = await _diaryRepository.listEntryDates();
     final endDay = DiaryEntry.dateKey(end);
     bool withinHorizon(String id) {
       final day = dates[id];
-      return day != null && day.compareTo(endDay) <= 0;
+      return day != null && !excludedEntryIds.contains(id) && day.compareTo(endDay) <= 0;
     }
 
     final allEntries = await _diaryRepository.entriesBetween(
         start, DateTime(end.year, end.month, end.day + 1));
     final periodEntries = allEntries
         .where(
-            (entry) => !entry.date.isBefore(start) && !entry.date.isAfter(end))
+            (entry) => !excludedEntryIds.contains(entry.id) &&
+                !entry.date.isBefore(start) && !entry.date.isAfter(end))
         .toList()
       ..sort((a, b) => a.date.compareTo(b.date));
     final summaries = <EntrySummary>[];
@@ -424,6 +422,7 @@ class AiContextBuilder {
               entry: queryEntry,
               limit: 12,
               include: (memory) =>
+                  !memory.id.startsWith('user-correction:period:') &&
                   DiaryEntry.dateKey(memory.date).compareTo(endDay) <= 0 &&
                   memory.allSourceEntryIds.every(
                       (id) => !dates.containsKey(id) || withinHorizon(id)),
@@ -434,6 +433,7 @@ class AiContextBuilder {
     );
     final projection = await _profileProjection(
         includeInsight: (insight) =>
+            !excludedEntryIds.contains(insight.entryId) &&
             DiaryEntry.dateKey(insight.entryDate).compareTo(endDay) <= 0);
     const profileFacts = <ProfileFact>[];
     final relationshipProfiles =
@@ -455,7 +455,7 @@ class AiContextBuilder {
         _budgetNote(
             'periodEntries', periodEntries.length, periodEntries.length),
         _budgetNote(
-            'periodSummaries', contextSummaries.length, summaries.length),
+            'entrySummaries', contextSummaries.length, summaries.length),
         _budgetNote('memories', relatedMemories.length, relatedMemories.length),
         _budgetNote(
           'profile',

@@ -8,6 +8,12 @@ import 'package:http/http.dart' as http;
 import '../models/app_auth_session.dart';
 import 'app_auth_service.dart';
 import '../repositories/app_auth_repository.dart';
+import '../repositories/diary_sample_scope.dart';
+
+typedef OfficialAiBalanceWarning = ({
+  AppAuthSession session,
+  String baseUrl,
+});
 
 class AppBackendClient {
   const AppBackendClient({
@@ -18,6 +24,12 @@ class AppBackendClient {
 
   final AppAuthRepository _repository;
   final http.Client? _client;
+
+  static final _balanceWarnings =
+      StreamController<OfficialAiBalanceWarning>.broadcast();
+
+  static Stream<OfficialAiBalanceWarning> get balanceWarnings =>
+      _balanceWarnings.stream;
 
   Future<Map<String, dynamic>> get(
     String path, {
@@ -106,13 +118,16 @@ class AppBackendClient {
   }) async {
     final client = _client ?? http.Client();
     final shouldCloseClient = _client == null;
+    String? requestBaseUrl;
+    AppAuthSession? session;
     try {
       final baseUrl = await _repository.loadBaseUrl();
+      requestBaseUrl = baseUrl;
       final uri = Uri.parse('$baseUrl$path').replace(
         queryParameters: _queryParameters(query),
       );
       final auth = AppAuthService(repository: _repository, client: client);
-      var session = authenticated ? await auth.restoreSession() : null;
+      session = authenticated ? await auth.restoreSession() : null;
       if (authenticated && session == null) {
         throw const AppBackendException('登录暂不可用，请重试或重新登录');
       }
@@ -172,7 +187,13 @@ class AppBackendClient {
       final data = decoded['data'];
       if (data is Map<String, dynamic>) return data;
       return const {};
-    } on AppBackendException {
+    } on AppBackendException catch (error) {
+      if (error.balanceExhausted &&
+          session != null &&
+          requestBaseUrl != null &&
+          DiarySampleScope.current == null) {
+        _balanceWarnings.add((session: session, baseUrl: requestBaseUrl));
+      }
       rethrow;
     } on TimeoutException catch (error) {
       throw AppBackendException('网络请求超时：$error', retryable: true);
@@ -261,12 +282,16 @@ class AppBackendClient {
     final status = response.statusCode;
     final code = body['code'];
     final message = _responseMessage(body, status);
-    final aiEndpoint = path == '/api/ai/chat' || path == '/api/ai/embeddings';
+    final aiEndpoint = path == '/api/ai/chat' ||
+        path == '/api/ai/embeddings' ||
+        path.startsWith('/api/ai/chat/requests/');
     if (aiEndpoint &&
         (isBalanceExhausted(status, '$code $message ${body['error']}') ||
             int.tryParse('$code') == 402)) {
       return AppBackendException(
-          '$message（HTTP $status${code == null ? '' : '，code=$code'}）');
+        '$message（HTTP $status${code == null ? '' : '，code=$code'}）',
+        balanceExhausted: true,
+      );
     }
     var retryable = isTransientStatus(status);
     if (path == '/api/ai/embeddings') {
@@ -390,6 +415,7 @@ class AppBackendException implements Exception {
       {this.retryable = false,
       this.retryAfter,
       this.incompleteJson = false,
+      this.balanceExhausted = false,
       this.gatewayDetails,
       this.acceptedChatRequestId});
 
@@ -397,6 +423,7 @@ class AppBackendException implements Exception {
   final bool retryable;
   final Duration? retryAfter;
   final bool incompleteJson;
+  final bool balanceExhausted;
   final String? gatewayDetails;
   final String? acceptedChatRequestId;
 

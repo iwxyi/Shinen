@@ -41,7 +41,9 @@ class AppAccountService {
       final raw = prefs.getString(_profileKey(session, baseUrl));
       if (raw == null) return null;
       final data = jsonDecode(raw);
-      return data is Map<String, dynamic> ? AppUserProfile.fromJson(data) : null;
+      return data is Map<String, dynamic>
+          ? AppUserProfile.fromJson(data)
+          : null;
     } on Object {
       return null;
     }
@@ -115,7 +117,7 @@ class AppAccountService {
       remoteError = error.toString();
     }
     try {
-      memberStatus = await _loadMemberStatus(session);
+      memberStatus = await loadMemberStatus(session);
     } on Object catch (error) {
       remoteError = [
         if (remoteError.isNotEmpty) remoteError,
@@ -123,7 +125,10 @@ class AppAccountService {
       ].join('\n');
     }
     final currentSession = await const AppAuthRepository().loadSession();
-    if (currentSession == null || !currentSession.isValid) {
+    if (currentSession == null ||
+        !currentSession.isValid ||
+        currentSession.userId != session.userId ||
+        currentSession.appId != session.appId) {
       return AppAccountSnapshot(
         session: null,
         profile: null,
@@ -151,6 +156,38 @@ class AppAccountService {
     );
   }
 
+  Future<void> closeAccount({
+    required AppAuthSession account,
+    required String code,
+  }) async {
+    if (!RegExp(r'^[0-9]{6}$').hasMatch(code)) {
+      throw const AppBackendException('请输入 6 位短信验证码');
+    }
+    const repository = AppAuthRepository();
+    final baseUrl = await repository.loadBaseUrl();
+    final session = await const AppAuthService().restoreSession();
+    if (session == null ||
+        session.userId != account.userId ||
+        session.appId != account.appId ||
+        await repository.loadBaseUrl() != baseUrl) {
+      throw const AppBackendException('登录信息已变更，请重新打开注销窗口');
+    }
+    // Bind the destructive request to the verified session without a 401 retry.
+    await _client.post(
+      '/api/user/close-account',
+      extraHeaders: {'Authorization': 'Bearer ${session.token}'},
+      body: {'code': code},
+    );
+    final current = await repository.loadSession(allowExpired: true);
+    if (current?.userId == session.userId &&
+        current?.appId == session.appId &&
+        await repository.loadBaseUrl() == baseUrl) {
+      await repository.clearSession();
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_profileKey(session, baseUrl));
+  }
+
   Future<AppUserProfile?> updateProfile({
     required String nickname,
   }) async {
@@ -171,7 +208,7 @@ class AppAccountService {
     return _cacheProfile(session, baseUrl, data);
   }
 
-  Future<AppMemberStatus?> _loadMemberStatus(AppAuthSession session) async {
+  Future<AppMemberStatus> loadMemberStatus(AppAuthSession session) async {
     final data = await _client.get(
       '/api/member/status',
       authenticated: true,
@@ -181,5 +218,41 @@ class AppAccountService {
       },
     );
     return AppMemberStatus.fromJson(data);
+  }
+
+  Future<Uri> createPurchaseSession() async {
+    const repository = AppAuthRepository();
+    final session = await const AppAuthService().restoreSession();
+    if (session == null) throw const AppBackendException('请先登录');
+    final baseUrl = await repository.loadBaseUrl();
+    final data = await _client.post(
+      '/api/purchase/session',
+      authenticated: true,
+      body: {'appId': session.appId},
+    );
+    final current = await repository.loadSession();
+    if (current?.userId != session.userId ||
+        current?.appId != session.appId ||
+        await repository.loadBaseUrl() != baseUrl) {
+      throw const AppBackendException('登录信息已变更，请重试');
+    }
+    final base = Uri.parse(baseUrl);
+    final path =
+        Uri.tryParse(data['url'] is String ? data['url'] as String : '');
+    final expiresIn = data['expiresIn'];
+    if (path == null ||
+        path.hasScheme ||
+        path.hasAuthority ||
+        !path.path.startsWith('/') ||
+        path.fragment.isEmpty ||
+        expiresIn is! int ||
+        expiresIn <= 0) {
+      throw const AppBackendException('官方商城返回的购买链接无效');
+    }
+    final url = base.resolveUri(path);
+    if (url.origin != base.origin || url.userInfo.isNotEmpty) {
+      throw const AppBackendException('官方商城返回的购买链接无效');
+    }
+    return url;
   }
 }

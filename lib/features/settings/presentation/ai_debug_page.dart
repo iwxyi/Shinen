@@ -2242,6 +2242,8 @@ class _JobCardState extends State<_JobCard> {
         return Icons.error_outline;
       case AiAnalysisJobState.completed:
         return Icons.check_circle_outline;
+      case AiAnalysisJobState.ignored:
+        return Icons.remove_circle_outline;
     }
   }
 

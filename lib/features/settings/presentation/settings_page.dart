@@ -7,6 +7,8 @@ import '../../../data/models/diary_version.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/local_data_cleanup.dart';
+import '../../../data/services/shinen_mcp_bridge.dart';
+import 'settings_tool_tiles.dart';
 
 class _CleanupPage extends StatefulWidget {
   const _CleanupPage();
@@ -208,26 +210,12 @@ class SettingsPage extends StatelessWidget {
           const _PaletteSection(),
           const SizedBox(height: 18),
           Card(
-            child: Column(
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.auto_awesome_outlined),
-                  title: const Text('自定义 AI'),
-                  subtitle: const Text('官方 AI / OpenAI 兼容接口'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () =>
-                      Navigator.of(context).pushNamed(AppRoutes.customAi),
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.auto_awesome_motion_outlined),
-                  title: const Text('AI 整理'),
-                  subtitle: const Text('任务进度和并发上限'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () =>
-                      Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
-                ),
-              ],
+            child: ListTile(
+              leading: const Icon(Icons.auto_awesome_outlined),
+              title: const Text('自定义 AI'),
+              subtitle: const Text('官方 AI / OpenAI 兼容接口'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).pushNamed(AppRoutes.customAi),
             ),
           ),
           const SizedBox(height: 18),
@@ -247,13 +235,12 @@ class SettingsPage extends StatelessWidget {
           Card(
             child: Column(
               children: [
-                ListTile(
-                  leading: const Icon(Icons.cloud_sync_outlined),
-                  title: const Text('WebDAV 备份'),
-                  subtitle: const Text('备份和恢复日记'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () =>
-                      Navigator.of(context).pushNamed(AppRoutes.webDavSync),
+                const SettingsStatusTile(
+                  icon: Icons.cloud_sync_outlined,
+                  title: 'WebDAV 备份',
+                  status: '备份和恢复日记',
+                  route: AppRoutes.webDavSync,
+                  adaptive: true,
                 ),
                 const Divider(height: 1),
                 ListTile(
@@ -307,6 +294,7 @@ class _DeveloperModeSectionState extends State<_DeveloperModeSection> {
 
   Future<void> _setEnabled(bool value) async {
     await _repository.setDeveloperModeEnabled(value);
+    if (!value) await ShinenMcpBridge.instance.disconnect();
     if (!mounted) return;
     setState(() {
       _enabledFuture = Future.value(value);
@@ -381,6 +369,8 @@ class _DeveloperModeSectionState extends State<_DeveloperModeSection> {
                 onChanged: _setEnabled,
               ),
               if (enabled) ...[
+                const Divider(height: 1),
+                const McpStatusTile(),
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.auto_awesome_motion_outlined),

@@ -12,6 +12,7 @@ import '../repositories/ai_research_session_repository.dart';
 import '../repositories/diary_repository.dart';
 import '../utils/ai_source_formatter.dart';
 import 'ai_client_service.dart';
+import 'companion_summary_reader.dart';
 import 'ai_context_builder.dart';
 import 'ai_diary_timeline_service.dart';
 import 'ai_queue_storage.dart';
@@ -63,6 +64,11 @@ class CompanionAnswerService {
     CompanionResearchProgress? onProgress,
   }) async {
     final started = DateTime.now();
+    if (startingDiaryIds.isEmpty) {
+      final reply = await CompanionSummaryReader(_client, _diaryRepository)
+          .reply(question, history, started);
+      if (reply != null) return reply;
+    }
     final timeRange = NarrativeCompanionService.timeRange(question, started);
     final scopeFrom =
         timeRange == null ? null : DiaryEntry.dateKey(timeRange.start);
@@ -86,10 +92,11 @@ class CompanionAnswerService {
     if (startingDiaryIds.isEmpty &&
         (hasThreadFollowUp ||
             selectingThread ||
-            NarrativeCompanionService.classify(question) !=
-                NarrativeQuestionKind.factual)) {
+            NarrativeCompanionService.classify(question) ==
+                NarrativeQuestionKind.threadState)) {
       final routed = await NarrativeCompanionService(_diaryRepository, _client)
           .answer(question,
+              threadOnly: true,
               priorThreadIds: priorThreadIds,
               questionBeforeSelection:
                   selectingThread ? selectionQuestion : null,
@@ -153,7 +160,7 @@ class CompanionAnswerService {
       return operation().timeout(remaining);
     }
 
-    const prompt = '你是拾年的树洞助手。自己决定下一步。'
+    const prompt = '你是拾年的树洞助手。自己决定下一步。正常聊天，允许用户不同意。对话仅供当下理解，不评判、不要求表态、不声称已修改日记、总结或记忆。'
         '用 JSON 返回 action=answer 或 clarify 和 answer 正文，'
         '或 action=search 和 query，或 action=read 和 ref。'
         '问某件具体的事是哪一天、什么时候发生，优先 action=locate_event。'
@@ -179,7 +186,7 @@ class CompanionAnswerService {
         '最终返回 hypotheses 数组，每项包括 text（正文中的可能解释）、support_refs、counter_refs 和 gap（尚需核对的缺口）。'
         'support_refs 与 counter_refs 使用 T 编号，可以空一侧，空时必须把 gap 写入正文。只在资料确实不足时直接说明缺口。'
         '证据不足时允许只给有限的观察和可核对的缺口。不要用未写日记来支持某种解释，不要把同时出现说成因果。'
-        '有多个可比较的解释时，用贴近提问的自然语言说明各自成立的条件，并邀请用户纠正其中的误读。'
+        '有多个可比较的解释时，用贴近提问的自然语言说明各自成立的条件，自然收尾，不要求评价或表态。'
         '陪伴背景中的画像和观察都是可修正的整理，用户此刻的表达优先。'
         '近期处境按日期理解，可以已经改变；长期线索按原有条件理解，不能自动套到今天。'
         '听懂当下再决定是否提及过去；只在相关时自然接续，不强行引用，也不把旧情绪说成长期性格。'

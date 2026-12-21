@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'diary_sample_scope.dart';
 
 class DiaryChangeBus {
   DiaryChangeBus._();
@@ -12,10 +13,12 @@ class DiaryChangeBus {
   }
 
   static void refreshPages() {
+    if (DiarySampleScope.current != null) return;
     version.value = version.value + 1;
   }
 
   static void requestSync() {
+    if (DiarySampleScope.current != null) return;
     syncVersion.value = syncVersion.value + 1;
   }
 }

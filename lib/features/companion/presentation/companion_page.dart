@@ -22,7 +22,6 @@ import '../../../data/services/companion_answer_service.dart';
 import '../../../data/services/ai_client_service.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
-import '../../ai_insight/presentation/narrative_verdict_actions.dart';
 
 class CompanionPage extends StatefulWidget {
   const CompanionPage({
@@ -651,8 +650,6 @@ class _CompanionPageState extends State<CompanionPage> {
                                 : null,
                             developerMode: developerMode,
                             evidenceReview: _evidenceReview,
-                            onInterpretationReply:
-                                _isSending ? null : _startDraft,
                           ),
                         ),
                       );
@@ -863,14 +860,12 @@ class _MessageBubble extends StatelessWidget {
     required this.question,
     required this.developerMode,
     required this.evidenceReview,
-    this.onInterpretationReply,
   });
 
   final _ChatMessage message;
   final String? question;
   final bool developerMode;
   final Future<Set<String>>? evidenceReview;
-  final ValueChanged<String>? onInterpretationReply;
 
   @override
   Widget build(BuildContext context) {
@@ -911,31 +906,7 @@ class _MessageBubble extends StatelessWidget {
                 steps: message.researchSteps,
                 developerMode: developerMode,
               ),
-            if (!message.isUser &&
-                message.interpretations.isNotEmpty &&
-                onInterpretationReply != null)
-              ExpansionTile(
-                tilePadding: EdgeInsets.zero,
-                title: const Text('回应这些解释'),
-                children: [
-                  for (final text in message.interpretations)
-                    ListTile(
-                      title: Text(text),
-                      trailing: PopupMenuButton<String>(
-                        tooltip: '给出你的看法',
-                        onSelected: (response) =>
-                            onInterpretationReply?.call('关于「$text」，$response'),
-                        itemBuilder: (context) => const [
-                          PopupMenuItem(
-                              value: '这符合我的经历。', child: Text('符合我的经历')),
-                          PopupMenuItem(
-                              value: '这不符合我的经历。', child: Text('不符合我的经历')),
-                          PopupMenuItem(value: '我的理解是：', child: Text('用我的话改写')),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
+
           ],
         ),
       ),
@@ -1083,12 +1054,11 @@ class _MessageContent extends StatelessWidget {
           proposal.claim,
           if (proposal.counterSearchNote case final note?) note,
           if (proposal.evidenceBoundary case final boundary?) boundary,
-          proposal.question
         ].join('\n'),
       if (message.followUp.isNotEmpty) '追问\n${message.followUp}',
       if (message.usedFallback) '本地检索回答',
       if (message.interpretations.isNotEmpty)
-        '可回应的解释\n${message.interpretations.map((text) => '- $text').join('\n')}',
+        '相关解释\n${message.interpretations.map((text) => '- $text').join('\n')}',
       if (citations.isNotEmpty) '引用来源\n\n${citations.join('\n\n')}',
       if (diagnostics.isNotEmpty) '检索诊断\n$diagnostics',
       narrativeEvidenceCopyBlock({
@@ -1120,20 +1090,12 @@ class _MessageContent extends StatelessWidget {
         for (final proposal in message.proposals) ...[
           const SizedBox(height: 14),
           Text(proposal.claim),
-          for (final anchor in proposal.sources)
-            ListTile(
-              dense: true,
-              title: DiaryPreviewLink(
-                  entryId: anchor.entryId, title: '「${anchor.quote}」'),
-              subtitle: Text(proposal.counterEvidenceIds.contains(anchor.id)
-                  ? '反例 · ${DiaryEntry.dateKey(anchor.date)}'
-                  : '支持线索 · ${DiaryEntry.dateKey(anchor.date)}'),
-            ),
+          for (final anchor in proposal.sources
+              .where((anchor) => proposal.counterEvidenceIds.contains(anchor.id))
+              .take(1))
+            Text('${DiaryEntry.dateKey(anchor.date)}，你也写过「${anchor.quote}」。'),
           if (proposal.counterSearchNote case final note?)
             Text(note, style: theme.textTheme.bodySmall),
-          if (proposal.evidenceBoundary case final boundary?)
-            Text(boundary, style: theme.textTheme.bodySmall),
-          Text(proposal.question),
           FutureBuilder<Set<String>>(
             future: evidenceReview,
             builder: (context, snapshot) {
@@ -1143,10 +1105,7 @@ class _MessageContent extends StatelessWidget {
               if (snapshot.data!.contains(proposal.id)) {
                 return Text('原文有变化，这条读法待复核', style: theme.textTheme.bodySmall);
               }
-              return NarrativeVerdictActions(
-                key: ValueKey(proposal.id),
-                proposal: proposal,
-              );
+              return const SizedBox.shrink();
             },
           ),
         ],
@@ -1162,9 +1121,41 @@ class _MessageContent extends StatelessWidget {
                 ?.copyWith(color: theme.colorScheme.primary),
           ),
         ],
-        if (message.sources.isNotEmpty) ...[
+        for (final boundary in message.proposals
+            .map((proposal) => proposal.evidenceBoundary).nonNulls.toSet())
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(boundary, style: theme.textTheme.bodySmall),
+          ),
+        if (message.sources.isNotEmpty || message.proposals.isNotEmpty) ...[
           const SizedBox(height: 12),
-          _SourceChips(sources: message.sources),
+          DiaryEvidenceDisclosure(
+            title: '相关日记',
+            sources: [
+              for (final source in message.sources)
+                if ((source.sourceType == 'entry' ||
+                        source.sourceType == 'entry_summary') &&
+                    (source.sourceId?.isNotEmpty ?? false))
+                  (
+                    entryId: source.sourceId!,
+                    label: _sourceTitle(source),
+                    excerpt: source.originalExcerpt,
+                  ),
+              for (final proposal in message.proposals)
+                for (final anchor in proposal.sources)
+                  (
+                    entryId: anchor.entryId,
+                    label: DiaryEntry.dateKey(anchor.date),
+                    excerpt: anchor.quote,
+                  ),
+            ],
+          ),
+          if (developerMode &&
+              message.sources.any((source) => source.sourceType != 'entry' &&
+                  source.sourceType != 'entry_summary'))
+            _SourceChips(sources: message.sources.where((source) =>
+                source.sourceType != 'entry' &&
+                source.sourceType != 'entry_summary').toList()),
         ],
         if (developerMode && !message.isUser && !message.isError)
           TextButton.icon(

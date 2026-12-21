@@ -9,16 +9,18 @@ class NarrativeGrounding {
   NarrativeGrounding(Iterable<NarrativeThread> archive,
       {int perThread = 12,
       DateTime? periodStart,
+      bool includeCounterExamples = true,
+      int preferredPerThread = 2,
       Map<String, Set<String>> preferredEvidence = const {}})
       : threads = {for (final thread in archive) thread.id: thread} {
     for (final thread in threads.values) {
-      final usable =
-          thread.chain.where((item) => item.supportsProposal).toList();
+      final usable = thread.chain.where((item) => item.supportsProposal &&
+          (includeCounterExamples || item.evidence.increment != ThreadIncrement.counterExample)).toList();
       if (usable.isEmpty) continue;
       final earlier = <String>{};
       final selected = <EvidenceCertificate>{
         if (preferredEvidence[thread.id] case final ids?)
-          ...usable.where((item) => ids.contains(item.evidence.id)).take(2),
+          ...usable.where((item) => ids.contains(item.evidence.id)).take(preferredPerThread),
         if (periodStart != null)
           ...usable.reversed
               .where((item) => !item.evidence.date.isBefore(periodStart))
@@ -189,7 +191,9 @@ class NarrativeGrounding {
     bool noCounterFound = false,
     List<NarrativeSilenceRange> silenceRanges = const [],
   }) {
-    if (key.isEmpty || claim.isEmpty || !NarrativeProposal.isQuestion(question))
+    if (key.isEmpty || claim.isEmpty ||
+        !(NarrativeProposal.isQuestion(question) ||
+            ((scope.startsWith('month:') || scope.startsWith('year:') || scope == 'profile') && question.isEmpty)))
       return null;
     final result = NarrativeProposal.create(
         scope: scope,

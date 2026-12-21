@@ -242,7 +242,8 @@ String _recordPreview(Object? raw, String id) {
 }
 
 Future<int> clearLocalData(Set<LocalDataKind> selected,
-    {DiaryVersionCleanup versionCleanup = DiaryVersionCleanup.all}) async {
+    {DiaryVersionCleanup versionCleanup = DiaryVersionCleanup.all,
+    bool enqueueRebuild = true}) async {
   const queue = AiAnalysisQueueRepository();
   final paused = await queue.isPaused();
   var keepPaused = paused;
@@ -309,6 +310,9 @@ Future<int> clearLocalData(Set<LocalDataKind> selected,
       }
     }
     for (final job in await queue.listJobs()) {
+      // Ignoring a diary is a user preference, not a generated result.
+      if (!enqueueRebuild && !selected.contains(LocalDataKind.diaries) &&
+          job.state.name == 'ignored') continue;
       final remove = switch (job.type.name) {
         'diary' => selected.contains(LocalDataKind.diaries) ||
             selected.contains(LocalDataKind.daily),
@@ -323,7 +327,7 @@ Future<int> clearLocalData(Set<LocalDataKind> selected,
       };
       if (remove) await queue.deleteJob(job.id);
     }
-    if (!selected.contains(LocalDataKind.diaries)) {
+    if (enqueueRebuild && !selected.contains(LocalDataKind.diaries)) {
       const runner = AiAnalysisQueueRunner();
       if (selected.contains(LocalDataKind.daily)) {
         keepPaused = true;

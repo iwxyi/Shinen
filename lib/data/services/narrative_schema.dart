@@ -23,6 +23,7 @@ class NarrativeSchema {
   String promptContract(String kind,
       {Map<String, List<String>> optionFields = const {},
       Map<String, List<String>> derivedFields = const {},
+      Map<String, List<String>> requiredFields = const {},
       Map<String, List<String>> requiredOptions = const {}}) {
     final schema = _expand(_definition(kind)) as Map;
     Map nodeAt(String path) {
@@ -40,6 +41,10 @@ class NarrativeSchema {
       node['required'] = (node['required'] as List)
           .where((field) => !row.value.contains(field))
           .toList();
+    }
+    for (final row in requiredFields.entries) {
+      final node = nodeAt(row.key);
+      node['required'] = {...node['required'] as List, ...row.value}.toList();
     }
     for (final row in optionFields.entries) {
       final node = nodeAt(row.key);

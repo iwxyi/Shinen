@@ -56,11 +56,20 @@ String diaryAnalysisCopyText({
       if (status?.isNotEmpty == true) '- 分析状态 $status',
     ].join('\n'),
     '## 日记原文\n\n${_literalBlock(source.content, 'text')}',
-    '## AI 分析\n\n${_literalBlock(analysis.isEmpty ? '暂无可展示的分析。' : analysis, 'markdown')}',
+    '## AI 分析\n\n${_literalBlock(analysis.isEmpty ? '暂无可展示的分析。' : analysis, 'text')}',
     if (summary != null || insight != null)
       '## 开发者调试\n\n${narrativeEvidenceCopyBlock({
             if (summary != null) 'day': summary.toJson(),
-            if (insight != null) 'insight': insight.toJson(),
+            if (insight != null)
+              'insight': insight.toJson()
+                ..removeWhere((key, value) =>
+                    const {
+                      'stoneTitle',
+                      'stoneDescription',
+                      'suggestions',
+                      'profileUpdateCandidates'
+                    }.contains(key) &&
+                    (value == '' || value is List && value.isEmpty)),
           })}',
   ].join('\n\n');
 }
@@ -77,37 +86,50 @@ String _literalBlock(String text, String language) {
 
 String periodSummaryCopyText(PeriodSummary summary,
         {String update = '',
-        String userNote = '',
         PeriodSummaryStatus? status}) =>
     [
       '${summary.type == PeriodSummaryType.month ? '月度总结' : '年度总结'} · '
           '${_day(summary.startDate)} 至 ${_day(summary.endDate)} · ${summary.entryCount} 篇日记',
-      if (summary.passages.isNotEmpty)
-        for (final passage in summary.passages)
-          '${passage.text}\n来源 ${passage.entryIds.map((id) => formatAiSourceId('entry', id)).join('、')}'
+      if (summary.archiveOnly)
+        summary.archiveNotice
+      else if (summary.readerPassages.isNotEmpty)
+        for (final passage in summary.readerPassages)
+          [
+            passage.text,
+            if (summary.type == PeriodSummaryType.month &&
+                (passage.proposal?.question.isNotEmpty ?? false))
+              passage.proposal!.question,
+            if (summary.type == PeriodSummaryType.month) '来源 ${passage.entryIds.map((id) => formatAiSourceId('entry', id)).join('、')}',
+          ].join('\n')
       else if (summary.brief.isNotEmpty)
         summary.brief,
       if (update.isNotEmpty) update,
-      if (userNote.isNotEmpty) '你的补充\n$userNote',
       if (summary.themes.isNotEmpty) '主题 ${summary.themes.join('、')}',
       if (summary.emotions.isNotEmpty) '情绪 ${summary.emotions.join('、')}',
       if (summary.relationshipHighlights.isNotEmpty)
-        _section('关系变化', summary.relationshipHighlights),
+        if (summary.type == PeriodSummaryType.month && summary.passages.isNotEmpty)
+          ...summary.relationshipHighlights
+        else
+          _section('关系变化', summary.relationshipHighlights),
       if (summary.growthHighlights.isNotEmpty)
         _section('成长线索', summary.growthHighlights),
       if (summary.notableChanges.isNotEmpty)
         _section('值得注意的变化', summary.notableChanges),
-      if (summary.quietThreads.isNotEmpty)
+      if (summary.quietThreads.isNotEmpty && summary.type == PeriodSummaryType.month)
         _section('本期未再写到的线索', summary.quietThreads),
-      if (summary.threadCrossings.isNotEmpty)
+      if (summary.type == PeriodSummaryType.month && summary.threadCrossings.isNotEmpty)
         _section('线索交叉', [
           for (final crossing in summary.threadCrossings)
             '${crossing.text}\n来源 ${crossing.entryIds.map((id) => formatAiSourceId('entry', id)).join('、')}',
         ]),
       if (summary.stoneHighlights.isNotEmpty)
         _section('成长记录', summary.stoneHighlights),
-      if (summary.outlook.isNotEmpty) '接下来\n${summary.outlook}',
-      if (summary.representativeEntryIds.isNotEmpty)
+      if (summary.type == PeriodSummaryType.year && !summary.archiveOnly) ...[
+        if (summary.passages.isNotEmpty && summary.evidenceBoundary.isNotEmpty)
+          summary.evidenceBoundary,
+        if (summary.outlook.isNotEmpty) summary.outlook,
+      ],
+      if (summary.type == PeriodSummaryType.month && summary.representativeEntryIds.isNotEmpty)
         _section(
             '代表日记',
             summary.representativeEntryIds

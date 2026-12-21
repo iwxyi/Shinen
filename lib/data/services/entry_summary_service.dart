@@ -17,7 +17,17 @@ class EntrySummaryService {
     final brief = _truncate(body, 120);
     final resolvedKeyPoints =
         keyPoints.isEmpty ? [_truncate(body, 80)] : keyPoints;
-    const topics = <String>[];
+    final heading = entry.title?.trim().isNotEmpty == true
+        ? entry.title!.trim()
+        : RegExp(r'^#\s+([^\r\n]+)')
+            .firstMatch(entry.content.trimLeft())
+            ?.group(1);
+    final topics = (heading ?? '')
+        .split(RegExp(r'\s+[·｜|]\s+'))
+        .map((topic) => topic.trim())
+        .where((topic) => topic.isNotEmpty)
+        .take(4)
+        .toList();
     final people = _people(entry.content);
     final places = [
       if (entry.location.trim().isNotEmpty && entry.location.trim() != '未选择地点')
@@ -404,8 +414,6 @@ class EntrySummaryService {
     }
     if (topics.isNotEmpty) {
       score += 0.1;
-    } else {
-      warnings.add('缺少主题');
     }
     if (emotion.isNotEmpty) score += 0.08;
     if (importantQuotes.isNotEmpty) score += 0.08;

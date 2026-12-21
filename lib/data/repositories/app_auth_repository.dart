@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/app_auth_session.dart';
+import 'diary_sample_scope.dart';
 
 class AppAuthRepository {
   const AppAuthRepository({
@@ -89,6 +90,7 @@ class AppAuthRepository {
 
   Future<String?> _readSessionJson(SharedPreferences prefs) async {
     final legacyRaw = _safeGetString(prefs, _sessionKey);
+    if (DiarySampleScope.current != null) return legacyRaw;
     if (legacyRaw != null && legacyRaw.trim().isNotEmpty) {
       if (_secureStore is! FlutterSecureSessionStore) {
         await _writeSessionJson(prefs, legacyRaw);
@@ -112,6 +114,10 @@ class AppAuthRepository {
   }
 
   Future<void> _writeSessionJson(SharedPreferences prefs, String value) async {
+    if (DiarySampleScope.current != null) {
+      await prefs.setString(_sessionKey, value);
+      return;
+    }
     try {
       await _secureStore
           .write(_secureSessionKey, value)
@@ -123,6 +129,10 @@ class AppAuthRepository {
   }
 
   Future<void> _deleteSessionJson(SharedPreferences prefs) async {
+    if (DiarySampleScope.current != null) {
+      await prefs.remove(_sessionKey);
+      return;
+    }
     try {
       await _secureStore
           .delete(_secureSessionKey)

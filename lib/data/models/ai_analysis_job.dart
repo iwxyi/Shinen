@@ -1,4 +1,4 @@
-enum AiAnalysisJobState { pending, running, incomplete, failed, completed }
+enum AiAnalysisJobState { pending, running, incomplete, failed, completed, ignored }
 
 enum AiAnalysisJobType {
   diary,
@@ -47,7 +47,6 @@ class AiAnalysisJob {
     this.retryWhenAiAvailable = false,
   }) : _targetId = targetId;
 
-  static const maxAutomaticRetries = 5;
   static const dailyRebuildBatchPrefix = 'daily-rebuild:';
 
   final String id;
@@ -123,6 +122,9 @@ class AiAnalysisJob {
       currentStage == AiAnalysisStage.retrieving;
 
   bool get canRetry => state == AiAnalysisJobState.failed && retryCount < 3;
+
+  bool isIgnoredFor(int entryVersion) => type == AiAnalysisJobType.diary &&
+      state == AiAnalysisJobState.ignored && pipelineVersion == entryVersion;
 
   String? get unresolvedError {
     if (state == AiAnalysisJobState.running ||
@@ -492,6 +494,9 @@ class AiAnalysisQueueSnapshot {
   int get completedCount =>
       jobs.where((job) => job.state == AiAnalysisJobState.completed).length;
 
+  int get ignoredCount =>
+      jobs.where((job) => job.state == AiAnalysisJobState.ignored).length;
+
   int get totalTrackedCount => jobs.length;
 
   int get remainingStageCount {
@@ -852,7 +857,8 @@ class AiAnalysisBatchSnapshot {
 
   DateTime get createdAt => jobs.isEmpty ? DateTime(0) : jobs.first.createdAt;
 
-  int get totalCount => jobs.length;
+  int get totalCount =>
+      jobs.where((job) => job.state != AiAnalysisJobState.ignored).length;
 
   int get runningCount =>
       jobs.where((job) => job.state == AiAnalysisJobState.running).length;

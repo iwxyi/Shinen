@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -10,6 +11,8 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_entry.dart';
+import 'diary_color_picker.dart';
+import 'diary_topics.dart';
 import '../../../data/repositories/diary_repository.dart';
 import '../../../data/repositories/entry_summary_repository.dart';
 import '../../../data/repositories/insight_repository.dart';
@@ -24,6 +27,69 @@ String? diaryTemperatureLabel(String? value) {
       .replaceFirst(RegExp(r'\s*(℃|°C|C|°)$', caseSensitive: false), '')
       .trim();
   return normalized.isEmpty ? null : '$normalized℃';
+}
+
+typedef DiaryEvidenceLink = ({String entryId, String label, String? excerpt});
+
+class DiaryEvidenceDisclosure extends StatelessWidget {
+  const DiaryEvidenceDisclosure({
+    super.key,
+    required this.sources,
+    this.title = '关联日记',
+    this.note,
+  });
+
+  final Iterable<DiaryEvidenceLink> sources;
+  final String title;
+  final String? note;
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = <String, DiaryEvidenceLink>{};
+    for (final source in sources) {
+      final existing = entries[source.entryId];
+      entries[source.entryId] = existing == null
+          ? source
+          : (
+              entryId: existing.entryId,
+              label: existing.label,
+              excerpt: existing.excerpt ?? source.excerpt,
+            );
+    }
+    if (entries.isEmpty) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    return ExpansionTile(
+      key: PageStorageKey(('diary-evidence', title, entries.keys.join(','))),
+      title:
+          Text('$title ${entries.length} 篇', style: theme.textTheme.titleSmall),
+      tilePadding: EdgeInsets.zero,
+      expandedAlignment: Alignment.centerLeft,
+      expandedCrossAxisAlignment: CrossAxisAlignment.start,
+      shape: const Border(),
+      collapsedShape: const Border(),
+      children: [
+        if (note case final value? when value.isNotEmpty)
+          Text(value, style: theme.textTheme.bodySmall),
+        for (final source in entries.values)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                DiaryPreviewLink(
+                    entryId: source.entryId, title: source.label, inline: true),
+                if (source.excerpt case final excerpt?
+                    when excerpt.trim().isNotEmpty)
+                  Text(excerpt,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
 }
 
 bool isVisibleDiaryLocation(String value) {
@@ -97,25 +163,7 @@ Future<void> showDiaryTimelinePreview({
   final dates = await repository.listEntryDates();
   if (!dates.containsKey(entryId)) return;
 
-  final countsByDay = <String, int>{};
-  for (final day in dates.values) {
-    countsByDay.update(day, (count) => count + 1, ifAbsent: () => 1);
-  }
-  final sameDayIds = dates.keys.where((id) => countsByDay[dates[id]]! > 1);
-  final sameDayEntries = sameDayIds.isEmpty
-      ? const <DiaryEntry>[]
-      : await repository.getEntriesByIds(sameDayIds);
-  final rank = {
-    for (final (index, entry) in sameDayEntries.indexed) entry.id: index,
-  };
-  final previewIds = dates.keys.toList()
-    ..sort((a, b) {
-      final day = dates[a]!.compareTo(dates[b]!);
-      if (day != 0) return day;
-      // The repository returns same-day entries newest first.
-      final order = (rank[b] ?? -1).compareTo(rank[a] ?? -1);
-      return order == 0 ? a.compareTo(b) : order;
-    });
+  final previewIds = await repository.chronologicalIds(dates);
   if (!context.mounted || !navigator.mounted || source?.isCurrent == false) {
     return;
   }
@@ -124,14 +172,7 @@ Future<void> showDiaryTimelinePreview({
     entryIds: previewIds,
     initialIndex: previewIds.indexOf(entryId),
     origin: origin,
-    readerSequence: (id) {
-      final readerIds = dates.keys.toList()
-        ..sort((a, b) {
-          final day = dates[b]!.compareTo(dates[a]!);
-          return day == 0 ? a.compareTo(b) : day;
-        });
-      return DiaryReadingSequence(id, readerIds);
-    },
+    readerSequence: (id) => DiaryReadingSequence(id, previewIds),
   );
 }
 
@@ -139,7 +180,7 @@ Future<void> showDiaryTimelinePreview({
 Future<void> showDiaryPreview({
   required BuildContext context,
   required List<String> entryIds,
-  required DiaryReadingSequence? Function(String) readerSequence,
+  required FutureOr<DiaryReadingSequence?> Function(String) readerSequence,
   required BuildContext? Function() origin,
   int initialIndex = 0,
 }) async {
@@ -157,8 +198,9 @@ Future<void> showDiaryPreview({
         animation: animation,
         motion: motion,
         paperKey: paperKey,
-        onOpenEntry: (id) {
-          final reading = readerSequence(id);
+        onOpenEntry: (id) async {
+          final reading = await readerSequence(id);
+          if (!dialogContext.mounted || ModalRoute.isCurrentOf(dialogContext) == false) return;
           final navigator = Navigator.of(dialogContext);
           if (reading == null) {
             navigator.pop();
@@ -289,21 +331,25 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
       DiaryAnalysisState.incomplete => '分析未完成',
       _ => null,
     };
-    if (statusLabel != null) {
-      final message = status?.message?.trim();
-      return (text: '', status: message?.isNotEmpty == true ? message : statusLabel);
-    }
+    final message = status?.message?.trim();
+    final displayStatus = statusLabel == null
+        ? null
+        : message?.isNotEmpty == true
+            ? message
+            : statusLabel;
     final summary = await const EntrySummaryRepository().getSummary(entry.id);
     if (summary?.dayProposal case final proposal?) {
       final archive = const MemoryRepository().threads();
-      if (!summary!.hasVerifiedDayNarrative(entry) ||
+      if (!await const EntrySummaryRepository()
+              .verifyDayNarrative(summary, entry) ||
           (await archive.proposalsWithReplacedEvidence([proposal],
                   asOf: DateTime.now()))
               .isNotEmpty) {
-        return (text: '', status: '原文有变化，分析待复核。');
+        return (text: '', status: displayStatus ?? '原文有变化，分析待复核。');
       }
-      return (text: summary.dayAnalysisText, status: null);
+      return (text: summary!.dayAnalysisText, status: displayStatus);
     }
+    if (displayStatus != null) return (text: '', status: displayStatus);
     final legacy = await _insightRepository.getInsight(entry.id);
     return (text: legacy?.reflection.trim() ?? '', status: null);
   }
@@ -465,8 +511,8 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
       paperKey: const ValueKey('diary-preview-expanding-paper'),
       paperColor: theme.colorScheme.surface,
       paperRadius: theme.shinenColors.cardRadius,
-      paperInsets: const EdgeInsets.symmetric(
-          horizontal: _paperInset, vertical: 12),
+      paperInsets:
+          const EdgeInsets.symmetric(horizontal: _paperInset, vertical: 12),
       child: child,
     );
   }
@@ -710,7 +756,7 @@ class _EntryPreviewPage extends StatelessWidget {
           shadowColor: Colors.black.withValues(alpha: 0.16),
           clipBehavior: Clip.antiAlias,
           margin: EdgeInsets.zero,
-          color: shinen.cardColor(
+          color: diaryBackground(context, entry.backgroundColor) ?? shinen.cardColor(
               colorScheme.surface, theme.brightness == Brightness.dark),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(shinen.cardRadius),
@@ -773,7 +819,7 @@ class _EntryPreviewPage extends StatelessWidget {
                             color: colorScheme.surfaceContainerHighest,
                             child: Padding(
                               padding: const EdgeInsets.all(14),
-                              child: SimpleMarkdownText(text: analysis),
+                              child: SimpleMarkdownText.boldOnly(text: analysis),
                             ),
                           ),
                       ],
@@ -781,7 +827,8 @@ class _EntryPreviewPage extends StatelessWidget {
                   ),
                 ),
               ),
-              if (!loading && analysis.isEmpty)
+              if (!loading &&
+                  (analysis.isEmpty || snapshot.data?.status != null))
                 Padding(
                   padding: const EdgeInsets.fromLTRB(14, 6, 14, 8),
                   child: Text(
@@ -895,47 +942,9 @@ class _MarkdownInlineText extends StatelessWidget {
   final TextStyle? style;
 
   @override
-  Widget build(BuildContext context) {
-    final baseStyle = style ?? Theme.of(context).textTheme.bodyMedium;
-    return RichText(
-      text: TextSpan(
-        style: baseStyle?.copyWith(
-          color: baseStyle.color ?? Theme.of(context).colorScheme.onSurface,
-        ),
-        children: _spans(context, text),
-      ),
-    );
-  }
-
-  List<TextSpan> _spans(BuildContext context, String value) {
-    final spans = <TextSpan>[];
-    final pattern = RegExp(r'(\*\*[^*]+\*\*|`[^`]+`)');
-    var cursor = 0;
-    for (final match in pattern.allMatches(value)) {
-      if (match.start > cursor) {
-        spans.add(TextSpan(text: value.substring(cursor, match.start)));
-      }
-      final token = match.group(0)!;
-      if (token.startsWith('**')) {
-        spans.add(TextSpan(
-          text: token.substring(2, token.length - 2),
-          style: const TextStyle(fontWeight: FontWeight.w700),
-        ));
-      } else if (token.startsWith('`')) {
-        spans.add(TextSpan(
-          text: token.substring(1, token.length - 1),
-          style: TextStyle(
-            fontFamily: 'monospace',
-            backgroundColor:
-                Theme.of(context).colorScheme.surfaceContainerHighest,
-          ),
-        ));
-      }
-      cursor = match.end;
-    }
-    if (cursor < value.length) {
-      spans.add(TextSpan(text: value.substring(cursor)));
-    }
-    return spans;
-  }
+  Widget build(BuildContext context) => DiaryTopicText(
+        text,
+        style: style ?? Theme.of(context).textTheme.bodyMedium,
+        markdown: true,
+      );
 }

@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/app_auth_session.dart';
 import '../repositories/app_auth_repository.dart';
+import '../repositories/diary_sample_scope.dart';
 
 class AppAuthService {
   const AppAuthService({
@@ -18,9 +19,13 @@ class AppAuthService {
 
   static Future<AppAuthSession?>? _restoring;
 
-  Future<AppAuthSession?> restoreSession({bool forceRefresh = false}) =>
-      _restoring ??= _restoreSession(forceRefresh: forceRefresh)
-          .whenComplete(() => _restoring = null);
+  Future<AppAuthSession?> restoreSession({bool forceRefresh = false}) {
+    if (DiarySampleScope.current != null) {
+      return _restoreSession(forceRefresh: forceRefresh);
+    }
+    return _restoring ??= _restoreSession(forceRefresh: forceRefresh)
+        .whenComplete(() => _restoring = null);
+  }
 
   Future<AppAuthSession?> _restoreSession({bool forceRefresh = false}) async {
     final saved = await _repository.loadSession(allowExpired: true);
@@ -64,6 +69,22 @@ class AppAuthService {
       },
     );
     return SendCodeResult.fromJson(data);
+  }
+
+  Future<void> resetPassword({
+    required String mobile,
+    required String code,
+    required String newPassword,
+  }) async {
+    if (mobile.trim().isEmpty) throw const AppAuthException('缺少绑定手机号');
+    if (code.trim().isEmpty) throw const AppAuthException('请输入验证码');
+    if (newPassword.length < 6) throw const AppAuthException('密码至少需要 6 位');
+    await _post('/api/auth/password/reset', {
+      'appId': AppAuthRepository.appId,
+      'mobile': mobile.trim(),
+      'code': code.trim(),
+      'newPassword': newPassword,
+    });
   }
 
   Future<AppAuthSession> login({

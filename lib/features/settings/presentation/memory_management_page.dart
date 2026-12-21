@@ -277,6 +277,7 @@ class _MemoryManagementPageState extends State<MemoryManagementPage> {
               }
               if (_threads.isNotEmpty) {
                 return ExpansionTile(
+                  key: const PageStorageKey('legacy-ai-memories'),
                   title: const Text('早期整理'),
                   subtitle: Text('${_memories.length} 条，可回看原有整理'),
                   children: [
@@ -449,6 +450,7 @@ class _MemoryCard extends StatelessWidget {
               DiaryPreviewLink(entryId: memory.sourceEntryId, title: '查看来源日记'),
             if (memory.conflictSources.isNotEmpty)
               ExpansionTile(
+                key: PageStorageKey(('memory-conflicts', memory.id)),
                 tilePadding: EdgeInsets.zero,
                 title: const Text('待核对的新记录'),
                 children: [

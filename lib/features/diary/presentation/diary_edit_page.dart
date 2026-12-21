@@ -13,15 +13,17 @@ import 'package:image_picker/image_picker.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 import 'package:uuid/uuid.dart';
 
-import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../core/routing/app_routes.dart';
+import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_version.dart';
+import 'diary_color_picker.dart';
 import 'diary_history_dialog.dart';
+import 'diary_topics.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/entry_summary.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
@@ -34,6 +36,7 @@ import '../../../data/repositories/memory_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 import '../../../data/services/ai_repair_service.dart';
 import '../../../data/services/location_weather_service.dart';
+import '../../../data/services/shinen_mcp_bridge.dart';
 import '../../ai_insight/presentation/summary_copy_button.dart';
 import 'diary_preview_dialog.dart' show DiaryPreviewLink;
 import 'map_picker_page.dart';
@@ -82,7 +85,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   bool _routeLoaded = false;
   bool _isEditing = true;
-  bool _isPreview = false;
   bool _isAiFixing = false;
   bool _isAnalyzingDiary = false;
   bool _isLoadingLocation = false;
@@ -121,6 +123,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   String _selectedLocation = '定位中';
   String _weather = '';
   String? _temperature;
+  DiaryColor _backgroundColor = DiaryColor.none;
   Map<String, dynamic> _locationDetails = const {};
   int _headingLevel = 2;
   _ListStyle _listStyle = _ListStyle.unordered;
@@ -132,6 +135,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   @override
   void initState() {
     super.initState();
+    ShinenMcpBridge.instance.draftChecks[this] = () => _hasUnsavedChanges;
     DiaryChangeBus.syncVersion.addListener(_scheduleEvidenceRefresh);
     _controller.addListener(_onTextChanged);
     _loadEditorPreferences();
@@ -158,6 +162,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   @override
   void dispose() {
+    ShinenMcpBridge.instance.draftChecks.remove(this);
     DiaryChangeBus.syncVersion.removeListener(_scheduleEvidenceRefresh);
     _evidenceRefreshTimer?.cancel();
     if (_hasUnpublishedSave) scheduleMicrotask(DiaryChangeBus.refreshPages);
@@ -202,6 +207,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _selectedLocation = '定位中';
       _weather = '';
       _temperature = null;
+      _backgroundColor = DiaryColor.none;
       _locationDetails = const {};
       _attachments.clear();
       _hasManualLocation = false;
@@ -246,6 +252,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _selectedLocation = resolvedEntry.location;
       _weather = resolvedEntry.weather;
       _temperature = resolvedEntry.temperature;
+      _backgroundColor = resolvedEntry.backgroundColor;
       _locationDetails = resolvedEntry.locationDetails;
       _attachments
         ..clear()
@@ -282,6 +289,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       location: _persistedLocation(_selectedLocation),
       weather: _weather,
       temperature: _temperature,
+      backgroundColor: _backgroundColor,
       updatedAt: DateTime.now().toUtc(),
       locationDetails: _locationDetails,
       attachments: List.unmodifiable(_attachments),
@@ -319,6 +327,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
     await _repository.saveEntry(entry,
         notify: notify,
+        preserveManualMetadata: true,
         editingHistoricalVersion: historicalEdit != null);
     if (historicalEdit != null) {
       _historicalEdit = null;
@@ -352,7 +361,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   }
 
   String _persistenceSignature(DiaryEntry entry) =>
-      jsonEncode(entry.toJson()..remove('updatedAt'));
+      jsonEncode(entry.toJson()
+        ..remove('updatedAt')
+        ..remove('backgroundColor')
+        ..remove('colorUpdatedAt'));
 
   Future<void> _loadOrAnalyzeInsight(DiaryEntry entry) async {
     setState(() {
@@ -365,10 +377,11 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     final insight = await _insightRepository.getInsight(entryId);
     final status = await _insightRepository.getStatus(entryId);
     final developerMode = await _developerMode;
-    final summary = await const EntrySummaryRepository().getSummary(entryId);
     final source = await _repository.getEntryById(entryId);
+    final summary = await const EntrySummaryRepository().getSummary(entryId);
     final proposal = summary?.dayProposal;
-    final proposalAnchored = summary?.hasVerifiedDayNarrative(source) ?? false;
+    final proposalAnchored = await const EntrySummaryRepository()
+        .verifyDayNarrative(summary, source, diaries: _repository);
     final archive = const MemoryRepository().threads(diaries: _repository);
     final proposalReplaced = proposalAnchored &&
         (await archive.proposalsWithReplacedEvidence([proposal!],
@@ -379,7 +392,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         status: status,
         source: source,
         summary: summary,
-        relatedEntries: await RelatedDiaryList.load(insight, _repository),
+        relatedEntries: await RelatedDiaryList.load(insight, _repository,
+            referencedIds:
+                proposal?.sources.map((item) => item.entryId) ?? const [],
+            currentId: entryId),
         proposalAnchored: proposalAnchored,
         proposalReplaced: proposalReplaced,
         developerMode: developerMode);
@@ -755,41 +771,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     setState(() => _useCustomAiFix = value);
   }
 
-  Future<void> _editCustomAiFixRule() async {
-    final controller = TextEditingController(text: _customAiFixRule);
-    final result = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('自定义修复'),
-        content: TextField(
-          controller: controller,
-          maxLines: 6,
-          decoration: const InputDecoration(
-            hintText: '例如：\n只修复错别字\n统一 Markdown 标题和列表格式\n轻微润色，但保留原意',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('保存并启用'),
-          ),
-        ],
-      ),
-    );
-    if (result == null) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('diary.aiFix.customRule', result);
-    await prefs.setBool('diary.aiFix.useCustom', true);
-    setState(() {
-      _customAiFixRule = result;
-      _useCustomAiFix = true;
-    });
-  }
-
   Future<void> _finishEditing() async {
     await _waitForPendingAutoSave();
     if (!mounted) return;
@@ -825,7 +806,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     _titleFocusNode.unfocus();
     setState(() {
       _isEditing = false;
-      _isPreview = false;
       if (_historicalEdit case final edit?) {
         _setEditorText(edit.title, edit.body);
         _attachments
@@ -892,7 +872,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
     setState(() {
       _isEditing = true;
-      _isPreview = false;
     });
     widget.onEditingChanged?.call(true);
     _restoreFocus(title ? _titleFocusNode : _focusNode);
@@ -914,7 +893,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _viewedVersion?.imageBytes(attachment) ??
       await _mediaRepository.readAttachment(attachment);
 
-  Future<void> _closeEditor({_LeaveAction? action}) async {
+  Future<void> _closeEditor() async {
     if (_isClosing) return;
     if (!_isEditing) {
       _isClosing = true;
@@ -924,7 +903,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
     setState(() => _isClosing = true);
     try {
-      final decision = action ?? await _confirmLeave();
+      final decision = await _confirmLeave();
       if (!mounted || decision == _LeaveAction.cancel) return;
       if (decision == _LeaveAction.discard) {
         await _discardEditing();
@@ -964,6 +943,23 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
   }
 
+  Future<void> _changeBackgroundColor() async {
+    final entryId = _entryId;
+    final color = await showDiaryColorPicker(context, selected: _backgroundColor);
+    if (!mounted || color == null || color == _backgroundColor) return;
+    final previousColor = _backgroundColor;
+    try {
+      await _autoSaveTail;
+      if (!mounted || entryId != _entryId) return;
+      setState(() => _backgroundColor = color);
+      await _repository.setBackgroundColor([entryId], color);
+    } on Object {
+      if (!mounted || entryId != _entryId || _backgroundColor != color) return;
+      setState(() => _backgroundColor = previousColor);
+      _showEditorMessage('日记颜色保存失败，请重试');
+    }
+  }
+
   Future<void> _openHistory() async {
     final id = _entryId;
     final latestBody = _controller.text;
@@ -997,6 +993,15 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       ),
       items: const [
         PopupMenuItem(
+          value: _EditorMenuAction.color,
+          child: ListTile(
+            leading: Icon(Icons.palette_outlined),
+            title: Text('设置颜色'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+          ),
+        ),
+        PopupMenuItem(
           value: _EditorMenuAction.history,
           child: ListTile(
             leading: Icon(Icons.history),
@@ -1011,7 +1016,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
             children: [
               Icon(Icons.delete_outline, color: Colors.red),
               SizedBox(width: 8),
-              Text('删除这篇日记', style: TextStyle(color: Colors.red)),
+              Text('删除', style: TextStyle(color: Colors.red)),
             ],
           ),
         ),
@@ -1019,6 +1024,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     );
     if (action == _EditorMenuAction.delete) {
       await _deleteEntry();
+    } else if (action == _EditorMenuAction.color && mounted) {
+      await _changeBackgroundColor();
     } else if (action == _EditorMenuAction.history && mounted) {
       await _openHistory();
     }
@@ -1037,18 +1044,15 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         0,
       ),
       items: [
-        PopupMenuItem(
-          value: _EditorMenuAction.togglePreview,
-          child: Row(
-            children: [
-              Icon(
-                  _isPreview ? Icons.edit_outlined : Icons.visibility_outlined),
-              const SizedBox(width: 8),
-              Text(_isPreview ? '编辑' : '预览'),
-            ],
+        const PopupMenuItem(
+          value: _EditorMenuAction.color,
+          child: ListTile(
+            leading: Icon(Icons.palette_outlined),
+            title: Text('设置颜色'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
           ),
         ),
-        const PopupMenuDivider(),
         PopupMenuItem(
           value: _EditorMenuAction.toggleAutoSave,
           child: Row(
@@ -1056,36 +1060,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
               Icon(_autoSave ? Icons.toggle_on : Icons.toggle_off),
               const SizedBox(width: 8),
               Text(_autoSave ? '关闭自动保存' : '开启自动保存'),
-            ],
-          ),
-        ),
-        PopupMenuItem(
-          value: _EditorMenuAction.toggleAiFixMode,
-          child: Row(
-            children: [
-              Icon(_useCustomAiFix ? Icons.tune : Icons.auto_fix_high),
-              const SizedBox(width: 8),
-              Text(_useCustomAiFix ? '切换到标准修复' : '切换到自定义修复'),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: _EditorMenuAction.customAiFix,
-          child: Row(
-            children: [
-              Icon(Icons.edit_note_outlined),
-              SizedBox(width: 8),
-              Text('编辑自定义修复'),
-            ],
-          ),
-        ),
-        const PopupMenuItem(
-          value: _EditorMenuAction.discard,
-          child: Row(
-            children: [
-              Icon(Icons.undo_outlined),
-              SizedBox(width: 8),
-              Text('舍弃编辑'),
             ],
           ),
         ),
@@ -1097,7 +1071,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
               children: [
                 Icon(Icons.delete_outline, color: Colors.red),
                 SizedBox(width: 8),
-                Text('删除这篇日记', style: TextStyle(color: Colors.red)),
+                Text('删除', style: TextStyle(color: Colors.red)),
               ],
             ),
           ),
@@ -1108,16 +1082,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     switch (action) {
       case _EditorMenuAction.history:
         break;
-      case _EditorMenuAction.togglePreview:
-        setState(() => _isPreview = !_isPreview);
+      case _EditorMenuAction.color:
+        if (mounted) await _changeBackgroundColor();
       case _EditorMenuAction.toggleAutoSave:
         await _setAutoSave(!_autoSave);
-      case _EditorMenuAction.toggleAiFixMode:
-        await _setAiFixMode(!_useCustomAiFix);
-      case _EditorMenuAction.customAiFix:
-        await _editCustomAiFixRule();
-      case _EditorMenuAction.discard:
-        await _closeEditor(action: _LeaveAction.discard);
       case _EditorMenuAction.delete:
         await _deleteEntry();
     }
@@ -1591,7 +1559,11 @@ class _DiaryEditPageState extends State<DiaryEditPage>
           await _closeEditor();
         },
         child: Scaffold(
+          backgroundColor: diaryBackground(context, _backgroundColor),
           appBar: AppBar(
+            backgroundColor: diaryBackground(context, _backgroundColor),
+            actionsIconTheme:
+                IconThemeData(color: Theme.of(context).colorScheme.onSurface),
             leading: IconButton(
               tooltip: '返回',
               onPressed: _isClosing ? null : _closeEditor,
@@ -1644,13 +1616,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                 ),
               ],
               if (_isEditing)
-                TextButton(
-                  onPressed: _isBootstrapping || _isClosing
-                      ? null
-                      : () => _closeEditor(action: _LeaveAction.save),
-                  child: const Text('完成'),
-                ),
-              if (_isEditing)
                 IconButton(
                   tooltip: '更多',
                   onPressed: _isClosing ? null : _openEditorMenu,
@@ -1690,44 +1655,38 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                   ),
                   Expanded(
                     child: _isEditing
-                        ? (_isPreview
-                            ? _MarkdownPreview(
-                                text: _controller.text,
-                                attachments: _attachments,
-                                readImage: _readImage,
-                              )
-                            : Center(
-                                child: ConstrainedBox(
-                                  constraints:
-                                      const BoxConstraints(maxWidth: 760),
-                                  child: TextField(
-                                    controller: _controller,
-                                    focusNode: _focusNode,
-                                    readOnly: _isClosing,
-                                    autofocus:
-                                        !_isExistingEntry && !widget.focusTitle,
-                                    expands: true,
-                                    maxLines: null,
-                                    minLines: null,
-                                    keyboardType: TextInputType.multiline,
-                                    textAlignVertical: TextAlignVertical.top,
-                                    style: const TextStyle(
-                                      fontSize: 17,
-                                      height: 1.72,
-                                      letterSpacing: 0,
-                                    ),
-                                    decoration: InputDecoration(
-                                      contentPadding: const EdgeInsets.fromLTRB(
-                                          22, 22, 22, 28),
-                                      border: InputBorder.none,
-                                      enabledBorder: InputBorder.none,
-                                      focusedBorder: InputBorder.none,
-                                      filled: false,
-                                      hintText: _placeholder,
-                                    ),
-                                  ),
+                        ? Center(
+                            child: ConstrainedBox(
+                              constraints:
+                                  const BoxConstraints(maxWidth: 760),
+                              child: TextField(
+                                controller: _controller,
+                                focusNode: _focusNode,
+                                readOnly: _isClosing,
+                                autofocus:
+                                    !_isExistingEntry && !widget.focusTitle,
+                                expands: true,
+                                maxLines: null,
+                                minLines: null,
+                                keyboardType: TextInputType.multiline,
+                                textAlignVertical: TextAlignVertical.top,
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  height: 1.72,
+                                  letterSpacing: 0,
                                 ),
-                              ))
+                                decoration: InputDecoration(
+                                  contentPadding: const EdgeInsets.fromLTRB(
+                                      22, 22, 22, 28),
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  hintText: _placeholder,
+                                ),
+                              ),
+                            ),
+                          )
                         : _DiaryReadView(
                             scrollKey: PageStorageKey(viewedVersion == null
                                 ? 'diary-read-$_entryId'
@@ -1983,13 +1942,13 @@ class _DiaryMetaBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final baseWeather = weather.trim().isEmpty ? '天气' : weather;
+    final baseWeather = weather.trim();
     final temperatureLabel = _temperatureLabel(temperature);
-    final weatherLabel = temperatureLabel == null
-        ? baseWeather
-        : '$baseWeather $temperatureLabel';
-
-    final locationLabel = _locationLabel(location, isLoadingLocation);
+    final weatherLabel = [
+      if (baseWeather.isNotEmpty && baseWeather != '天气') baseWeather,
+      if (temperatureLabel != null) temperatureLabel,
+    ].join(' ');
+    final locationLabel = _locationLabel(location);
 
     if (!isEditing) {
       return Padding(
@@ -2003,7 +1962,7 @@ class _DiaryMetaBar extends StatelessWidget {
               child: _ReadMetaTags(
                 dateLabel: dateLabel,
                 locationLabel: locationLabel,
-                weatherLabel: weatherLabel.trim().isEmpty ? '天气' : weatherLabel,
+                weatherLabel: weatherLabel,
               ),
             ),
           ),
@@ -2032,14 +1991,14 @@ class _DiaryMetaBar extends StatelessWidget {
             const SizedBox(width: 8),
             _MetaPill(
               icon: Icons.place_outlined,
-              label: locationLabel,
+              label: isLoadingLocation ? '定位中' : locationLabel ?? '地点',
               isLoading: isLoadingLocation,
               onTap: isLoadingLocation ? null : onOpenLocation,
             ),
             const SizedBox(width: 8),
             _MetaPill(
               icon: _weatherMaterialIcon(weather),
-              label: weatherLabel.trim().isEmpty ? '天气' : weatherLabel,
+              label: weatherLabel.isEmpty ? '天气' : weatherLabel,
               onTap: onOpenWeather,
             ),
           ],
@@ -2058,10 +2017,12 @@ class _DiaryMetaBar extends StatelessWidget {
     return Icons.thermostat_outlined;
   }
 
-  String _locationLabel(String value, bool loading) {
+  String? _locationLabel(String value) {
     final trimmed = value.trim();
-    if (loading && trimmed == '定位中') return '定位中';
-    if (trimmed.isEmpty || trimmed == '定位中') return '未选择地点';
+    if (trimmed.isEmpty ||
+        const {'定位中', '未选择地点', '点击选择地点'}.contains(trimmed)) {
+      return null;
+    }
     return trimmed;
   }
 
@@ -2164,24 +2125,26 @@ class _ReadMetaTags extends StatelessWidget {
   });
 
   final String dateLabel;
-  final String locationLabel;
+  final String? locationLabel;
   final String weatherLabel;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final shinen = theme.shinenColors;
+    final muted = theme.colorScheme.onSurfaceVariant;
     final style = theme.textTheme.bodySmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant.withValues(
-        alpha: shinen.navStyle == ShinenNavStyle.dot ? 0.9 : 0.78,
-      ),
+      color: theme.brightness == Brightness.dark
+          ? muted
+          : muted.withValues(
+              alpha: shinen.navStyle == ShinenNavStyle.dot ? 0.9 : 0.78),
       height: 1.45,
       fontWeight: FontWeight.w400,
     );
     final items = [
       dateLabel,
-      locationLabel,
-      if (weatherLabel.trim().isNotEmpty) weatherLabel,
+      if (locationLabel case final location?) location,
+      if (weatherLabel.isNotEmpty) weatherLabel,
     ];
     return Wrap(
       spacing: 8,
@@ -2403,11 +2366,8 @@ class _ToolButton extends StatelessWidget {
 
 enum _EditorMenuAction {
   history,
-  togglePreview,
+  color,
   toggleAutoSave,
-  toggleAiFixMode,
-  customAiFix,
-  discard,
   delete
 }
 
@@ -3017,7 +2977,7 @@ class _ReadEndMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final color = theme.colorScheme.outline.withValues(alpha: 0.72);
+    final color = theme.colorScheme.onSurfaceVariant;
     return Center(
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -3072,7 +3032,8 @@ class _ReadInsightSection extends StatelessWidget {
             : summary?.dayProposal != null
                 ? ''
                 : data?.insight?.reflection.trim() ?? '';
-        final copyStatus = error ??
+        final loadError = error ?? snapshot.error?.toString();
+        final copyStatus = loadError ??
             switch (status?.state) {
               DiaryAnalysisState.failed ||
               DiaryAnalysisState.incomplete ||
@@ -3083,8 +3044,8 @@ class _ReadInsightSection extends StatelessWidget {
                 '原文有变化，分析待复核。',
               _ => null,
             };
-        final Widget content = error != null
-            ? _InsightErrorBlock(message: error!)
+        final Widget content = loadError != null
+            ? _InsightErrorBlock(message: loadError)
             : switch (status?.state) {
                 DiaryAnalysisState.failed =>
                   _InsightErrorBlock(message: status?.message ?? '分析失败'),
@@ -3100,44 +3061,47 @@ class _ReadInsightSection extends StatelessWidget {
                 _ when analysis.isEmpty && data?.insight != null =>
                   const Text('这篇日记暂时没有可核对的分析。'),
                 _ when analysis.isEmpty => const _InsightEmptyBlock(),
-                _ => SimpleMarkdownText(text: analysis),
+                _ => SimpleMarkdownText.boldOnly(text: analysis),
               };
         final showRelated = !busy &&
-            error == null &&
-            analysis.isNotEmpty &&
-            (status == null || status.state == DiaryAnalysisState.completed);
+                loadError == null &&
+                analysis.isNotEmpty &&
+                (status == null ||
+                    status.state == DiaryAnalysisState.completed);
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                if (data?.source case final source?
-                    when data?.developerMode == true)
-                  SummaryCopyButton(
-                    title: '日记分析',
-                    buildText: () => diaryAnalysisCopyText(
-                      source: source,
-                      analysis: copyStatus == null ? analysis : '',
-                      summary: summary,
-                      insight: data?.insight,
-                      status: copyStatus,
-                    ),
-                    style: IconButton.styleFrom(iconSize: 17),
-                  ),
-                IconButton(
-                  tooltip: '重新分析',
-                  onPressed: busy ? null : onRefresh,
-                  icon: const Icon(Icons.refresh, size: 18),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
             content,
             if (showRelated && data!.relatedEntries.isNotEmpty) ...[
               const SizedBox(height: 22),
               RelatedDiaryList(entries: data.relatedEntries),
             ],
+            IconButtonTheme(
+              data: IconButtonThemeData(
+                  style: IconButton.styleFrom(iconSize: 18)),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (data?.source case final source?
+                      when data?.developerMode == true)
+                    SummaryCopyButton(
+                      title: '日记分析',
+                      buildText: () => diaryAnalysisCopyText(
+                        source: source,
+                        analysis: copyStatus == null ? analysis : '',
+                        summary: summary,
+                        insight: data?.insight,
+                        status: copyStatus,
+                      ),
+                    ),
+                  IconButton(
+                    tooltip: '重新分析',
+                    onPressed: busy ? null : onRefresh,
+                    icon: const Icon(Icons.refresh),
+                  ),
+                ],
+              ),
+            ),
           ],
         );
       },
@@ -3151,12 +3115,15 @@ class RelatedDiaryList extends StatelessWidget {
   final List<DiaryEntry> entries;
 
   static Future<List<DiaryEntry>> load(
-      DiaryInsight? insight, DiaryRepository repository) async {
-    if (insight == null) return const [];
+      DiaryInsight? insight, DiaryRepository repository,
+      {Iterable<String> referencedIds = const [], String? currentId}) async {
+    final idToExclude = currentId ?? insight?.entryId;
     final ids = {
-      for (final memory in insight.relatedMemories)
+      ...referencedIds.where((id) => id != idToExclude),
+      for (final memory
+          in insight?.relatedMemories ?? const <RelatedMemoryInsight>[])
         if (memory.entryId case final id?
-            when id.isNotEmpty && id != insight.entryId)
+            when id.isNotEmpty && id != idToExclude)
           id,
     };
     if (ids.isEmpty) return const [];
@@ -3172,7 +3139,9 @@ class RelatedDiaryList extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return ExpansionTile(
-      title: Text('关联日记 ${entries.length} 篇', style: theme.textTheme.titleSmall),
+      key: const PageStorageKey('day-analysis-related-diaries'),
+      title:
+          Text('关联日记 ${entries.length} 篇', style: theme.textTheme.titleSmall),
       tilePadding: EdgeInsets.zero,
       childrenPadding: const EdgeInsets.only(bottom: 6),
       expandedAlignment: Alignment.centerLeft,
@@ -3219,6 +3188,7 @@ class _InsightLoadingBlockState extends State<_InsightLoadingBlock>
 
   @override
   Widget build(BuildContext context) {
+    final message = widget.message?.trim();
     return AnimatedBuilder(
       animation: _controller,
       builder: (context, _) => Opacity(
@@ -3239,8 +3209,13 @@ class _InsightLoadingBlockState extends State<_InsightLoadingBlock>
                         TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
               ],
             ),
-            const SizedBox(height: 10),
-            Text(widget.message ?? '分析中'),
+            if (message != null &&
+                message.isNotEmpty &&
+                message != '分析中' &&
+                message != '正在分析这篇日记') ...[
+              const SizedBox(height: 10),
+              Text(message),
+            ],
           ],
         ),
       ),
@@ -3330,34 +3305,6 @@ class _ReadInsightData {
   final bool proposalReplaced;
 }
 
-class _MarkdownPreview extends StatelessWidget {
-  const _MarkdownPreview({
-    required this.text,
-    required this.attachments,
-    required this.readImage,
-  });
-
-  final String text;
-  final List<DiaryAttachment> attachments;
-  final Future<Uint8List?> Function(DiaryAttachment) readImage;
-
-  @override
-  Widget build(BuildContext context) {
-    final lines = text.isEmpty ? ['还没有内容。'] : text.split('\n');
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(22, 22, 22, 28),
-      children: [
-        for (final line in lines)
-          _PreviewLine(
-            line: line,
-            attachments: attachments,
-            readImage: readImage,
-          ),
-      ],
-    );
-  }
-}
-
 class _PreviewLine extends StatelessWidget {
   const _PreviewLine({
     required this.line,
@@ -3372,7 +3319,7 @@ class _PreviewLine extends StatelessWidget {
   final ValueChanged<TextPosition>? onEdit;
 
   Widget _text({int prefixLength = 0, TextStyle? style}) {
-    final child = Text(line.substring(prefixLength), style: style);
+    final child = DiaryTopicText(line.substring(prefixLength), style: style);
     final edit = onEdit;
     if (edit == null) return child;
     return _DiaryReadText(
@@ -3448,7 +3395,7 @@ class _PreviewLine extends StatelessWidget {
 class _DiaryReadText extends StatefulWidget {
   const _DiaryReadText({required this.child, required this.onEdit});
 
-  final Text child;
+  final Widget child;
   final ValueChanged<TextPosition> onEdit;
 
   @override

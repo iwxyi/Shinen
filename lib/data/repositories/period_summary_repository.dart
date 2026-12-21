@@ -4,12 +4,87 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/diary_entry.dart';
 import '../models/period_summary.dart';
+import '../models/narrative_thread.dart';
+import '../models/narrative_proposal.dart';
+import 'ai_analysis_queue_bus.dart';
 
 class PeriodSummaryRepository {
   const PeriodSummaryRepository();
 
   static const _prefix = 'ai.periodSummaries.';
   static const _statusPrefix = 'ai.periodSummaryStatuses.';
+
+  /// Keep the reader, exported brief and proposal in sync without changing
+  /// the generation receipt, source versions, verdict identity or queue.
+  Future<void> editPassage(String id, {required String proposalId,
+      required String expectedText, required String replacement,
+      String? direction, String? question, String? appendThread, String? hypothesisKey,
+      List<ThreadEvidence> citations = const []}) async {
+    final prefs = await SharedPreferences.getInstance();
+    final summary = await _getSummary(prefs, '$_prefix$id');
+    if (summary == null || replacement.trim().isEmpty) {
+      throw StateError('总结不存在或新段落为空');
+    }
+    final matches = summary.passages.where((p) => p.proposal?.id == proposalId);
+    if (matches.length != 1 || expectedText.isEmpty ||
+        matches.single.text != expectedText ||
+        matches.single.proposal!.claim != expectedText ||
+        expectedText.allMatches(summary.brief).length != 1) {
+      throw StateError('段落已变化或无法唯一定位，请重新读取总结');
+    }
+    if (direction != null && !const {'observing','continuing','transformed','returned','turning','echo','dormant','ended','resolved'}.contains(direction)) {
+      throw ArgumentError('未知线索方向');
+    }
+    final json = summary.toJson();
+    final passage = (json['passages'] as List)[summary.passages.indexOf(matches.single)] as Map;
+    final versions = {...summary.passageSourceVersions};
+    for (final source in citations) {
+      if (!summary.coveredEntryIds.contains(source.entryId) ||
+          (versions[source.entryId]?.microsecondsSinceEpoch ?? source.version) != source.version) {
+        throw StateError('补充引文不在本期或原文版本已变化');
+      }
+      versions[source.entryId] = DateTime.fromMicrosecondsSinceEpoch(source.version);
+    }
+    if (appendThread != null) {
+      if (!summary.threadCrossings.any((c) => c.evidenceByThread.containsKey(appendThread)) ||
+          summary.passages.any((p) => p.proposal?.threadIds.join() == appendThread)) {
+        throw StateError('请选择尚未独立呈现的交叉线索');
+      }
+      final proposal = NarrativeProposal.create(scope: id, hypothesis: 'shared_context_changes',
+          claim: replacement, question: question ?? '', threadIds: {appendThread}, sources: citations);
+      (json['passages'] as List).insert(summary.passages.indexOf(matches.single)+1,
+        PeriodPassage(text: replacement, entryIds: citations.map((e)=>e.entryId).toSet().toList(),
+          proposal: proposal, direction: direction ?? 'observing', evidenceLevel:'inferred').toJson());
+      json['brief'] = summary.brief.replaceFirst(expectedText, '$expectedText\n\n$replacement');
+    } else {
+      final proposal = passage['proposal'] as Map;
+      if (hypothesisKey != null) {
+        if (!RegExp(r'^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$').hasMatch(hypothesisKey)) {
+          throw ArgumentError('假设标识须为小写英文短语，用下划线连接');
+        }
+        // Preserve proposal identity and prior feedback during a label repair.
+        proposal['hypothesis_key'] = hypothesisKey;
+      }
+      passage['text'] = proposal['claim'] = replacement;
+      if (direction != null) passage['direction'] = direction;
+      if (question != null) proposal['verdict_question'] = question;
+      final evidence = proposal['evidence'] as List;
+      for (final source in citations) {
+        if (!evidence.any((e) => e['evidence_id'] == source.id)) evidence.add(source.toJson());
+      }
+      passage['entryIds'] = {...matches.single.entryIds, ...citations.map((e)=>e.entryId)}.toList();
+      json['brief'] = summary.brief.replaceFirst(expectedText, replacement);
+    }
+    if (versions.length != summary.passageSourceVersions.length) {
+      json['passageSourceVersions'] = versions.map((k,v)=>MapEntry(k,v.toIso8601String()));
+      final old = summary.evidenceBoundary;
+      final updated = old.replaceFirst('的 ${summary.passageSourceVersions.length} 篇日记','的 ${versions.length} 篇日记');
+      json['evidence_boundary'] = updated;
+      if (old.isNotEmpty) json['brief'] = (json['brief'] as String).replaceFirst(old,updated);
+    }
+    await saveSummary(PeriodSummary.fromJson(json));
+    AiAnalysisQueueBus.bump();
+  }
 
   Future<void> saveSummary(PeriodSummary summary) async {
     final prefs = await SharedPreferences.getInstance();

@@ -8,6 +8,10 @@ import '../../../data/models/app_user_profile.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/services/app_account_service.dart';
 import '../../../data/services/official_ai_service.dart';
+import 'close_account_dialog.dart';
+import 'membership_status_row.dart';
+import 'official_shop.dart';
+import 'reset_account_password_dialog.dart';
 
 final _aiPointsFormat = NumberFormat.decimalPattern('zh_CN')
   ..maximumSignificantDigits = 2;
@@ -19,7 +23,7 @@ class AccountPage extends StatefulWidget {
   State<AccountPage> createState() => _AccountPageState();
 }
 
-class _AccountPageState extends State<AccountPage> {
+class _AccountPageState extends State<AccountPage> with WidgetsBindingObserver {
   final _service = const AppAccountService();
   final _authRepository = const AppAuthRepository();
   Future<AppAccountSnapshot>? _loadingFuture;
@@ -38,11 +42,41 @@ class _AccountPageState extends State<AccountPage> {
   bool _loggingOut = false;
   bool _settingPassword = false;
   bool _savingProfile = false;
+  bool _openingShop = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _refreshNow();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _snapshot.session != null &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      _refresh();
+    }
+  }
+
+  Future<void> _openMembershipShop() async {
+    if (_openingShop) return;
+    setState(() => _openingShop = true);
+    try {
+      await OfficialShop.open(
+        ScaffoldMessenger.of(context),
+        canOpen: () => mounted && ModalRoute.of(context)?.isCurrent == true,
+      );
+    } finally {
+      if (mounted) setState(() => _openingShop = false);
+    }
   }
 
   void _refreshNow() {
@@ -75,7 +109,9 @@ class _AccountPageState extends State<AccountPage> {
     final cached = await _service.cachedProfile(session);
     if (!mounted ||
         _loadingFuture != request ||
-        !_loadingInitial && _snapshot.profile != null) return;
+        !_loadingInitial && _snapshot.profile != null) {
+      return;
+    }
     setState(() {
       _snapshot = AppAccountSnapshot(
         session: session,
@@ -333,6 +369,49 @@ class _AccountPageState extends State<AccountPage> {
     );
   }
 
+  Future<void> _resetPassword() async {
+    final profile = _snapshot.profile;
+    if (profile == null || !profile.hasPassword) return;
+    final changed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => ResetAccountPasswordDialog(mobile: profile.mobile),
+    );
+    if (!mounted || changed != true) return;
+    _refreshNow();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('密码已重置')),
+    );
+  }
+
+  Future<void> _closeAccount() async {
+    final session = _snapshot.session;
+    final mobile = _snapshot.profile?.mobile ?? session?.mobile ?? '';
+    if (session == null || mobile.isEmpty) return;
+    final closed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => CloseAccountDialog(
+        mobile: mobile,
+        onConfirm: (code) =>
+            _service.closeAccount(account: session, code: code),
+      ),
+    );
+    if (!mounted || closed != true) return;
+    setState(() {
+      _snapshot = const AppAccountSnapshot(
+        session: null,
+        profile: null,
+        memberStatus: null,
+      );
+      _pointsToken = null;
+    });
+    _refreshNow();
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('账号已注销')),
+    );
+  }
+
   Future<void> _setPassword() async {
     if (_settingPassword || _snapshot.session == null) return;
     final password = await _showSetPasswordDialog();
@@ -418,21 +497,23 @@ class _AccountPageState extends State<AccountPage> {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            _AccountHeaderCard(
-              session: session,
-              profile: profile,
-              onCopyUserId:
-                  profile == null ? null : () => _copy(profile.id.toString()),
-              onLogin: session == null ? _openLogin : null,
-            ),
-            const SizedBox(height: 16),
-            _AccountInfoCard(
+            _AccountCard(
               session: session,
               profile: profile,
               memberStatus: memberStatus,
               savingProfile: _savingProfile,
-              onEditNickname:
-                  session == null || _savingProfile ? null : _editNickname,
+              openingShop: _openingShop,
+              onCopyUserId: session == null
+                  ? null
+                  : () => _copy(session.userId.toString()),
+              onResetPassword:
+                  profile?.hasPassword == true ? _resetPassword : null,
+              onCloseAccount: (profile?.mobile ?? session?.mobile ?? '').isEmpty
+                  ? null
+                  : _closeAccount,
+              onLogin: session == null ? _openLogin : null,
+              onEditNickname: _editNickname,
+              onOpenMembership: _openMembershipShop,
             ),
             if (session != null) ...[
               const SizedBox(height: 16),
@@ -599,78 +680,140 @@ class _AiPointsHistoryState extends State<_AiPointsHistory> {
   }
 }
 
-class _AccountHeaderCard extends StatelessWidget {
-  const _AccountHeaderCard({
+class _AccountCard extends StatelessWidget {
+  const _AccountCard({
     required this.session,
     required this.profile,
+    required this.memberStatus,
+    required this.savingProfile,
+    required this.openingShop,
     required this.onCopyUserId,
+    required this.onResetPassword,
+    required this.onCloseAccount,
     required this.onLogin,
+    required this.onEditNickname,
+    required this.onOpenMembership,
   });
 
   final AppAuthSession? session;
   final AppUserProfile? profile;
+  final AppMemberStatus? memberStatus;
+  final bool savingProfile;
+  final bool openingShop;
   final VoidCallback? onCopyUserId;
+  final VoidCallback? onResetPassword;
+  final VoidCallback? onCloseAccount;
   final VoidCallback? onLogin;
+  final VoidCallback onEditNickname;
+  final VoidCallback onOpenMembership;
 
   @override
   Widget build(BuildContext context) {
-    final loggedIn = session?.isValid ?? false;
-    final mobile = loggedIn ? _maskMobile(session!.mobile) : '未登录用户';
-    final nickname = loggedIn ? (profile?.nickname.trim() ?? '') : '';
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final current = session;
+    final nickname = profile?.nickname.trim() ?? '';
+    final mobile = current?.mobile ?? '';
+    final disabled =
+        const {'DISABLE', 'DISABLED'}.contains(profile?.status.toUpperCase());
     return Card(
       elevation: 0,
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child: Row(
-          children: [
-            const CircleAvatar(radius: 28, child: Icon(Icons.person_outline)),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    nickname.isEmpty ? mobile : nickname,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w600,
-                    ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 18, 8, 18),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  radius: 24,
+                  backgroundColor: colors.primaryContainer,
+                  foregroundColor: colors.onPrimaryContainer,
+                  child: const Icon(Icons.person_outline),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        current == null
+                            ? '未登录用户'
+                            : (nickname.isEmpty ? '设置昵称' : nickname),
+                        style: theme.textTheme.titleLarge,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      if (mobile.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          mobile,
+                          style: theme.textTheme.bodyMedium
+                              ?.copyWith(color: colors.onSurfaceVariant),
+                        ),
+                      ],
+                      if (disabled)
+                        Text('账号已停用', style: TextStyle(color: colors.error)),
+                    ],
                   ),
-                  if (nickname.isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      mobile,
-                      style: Theme.of(context).textTheme.bodySmall,
+                ),
+                if (onLogin != null)
+                  FilledButton.tonal(
+                    onPressed: onLogin,
+                    child: const Text('登录'),
+                  )
+                else if (savingProfile)
+                  const Padding(
+                    padding: EdgeInsets.all(12),
+                    child: SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
                     ),
-                  ],
-                ],
-              ),
+                  )
+                else if (current != null)
+                  IconButton(
+                    tooltip: '编辑昵称',
+                    onPressed: onEditNickname,
+                    icon: const Icon(Icons.edit_outlined),
+                  ),
+                if (onCopyUserId != null)
+                  PopupMenuButton<VoidCallback>(
+                    tooltip: '更多',
+                    onSelected: (action) => action(),
+                    itemBuilder: (context) => [
+                      PopupMenuItem(
+                        value: onCopyUserId,
+                        child: const Text('复制用户ID'),
+                      ),
+                      PopupMenuItem(
+                        value: onResetPassword,
+                        enabled: onResetPassword != null,
+                        child: const Text('忘记密码'),
+                      ),
+                      PopupMenuItem(
+                        value: onCloseAccount,
+                        enabled: onCloseAccount != null,
+                        child: Text('注销账号',
+                            style: onCloseAccount == null
+                                ? null
+                                : TextStyle(color: colors.error)),
+                      ),
+                    ],
+                  ),
+              ],
             ),
-            if (onLogin != null)
-              FilledButton(
-                onPressed: onLogin,
-                child: const Text('登录'),
-              )
-            else if (onCopyUserId != null)
-              PopupMenuButton<String>(
-                tooltip: '更多',
-                onSelected: (_) => onCopyUserId?.call(),
-                itemBuilder: (context) => const [
-                  PopupMenuItem(
-                    value: 'copy',
-                    child: Text('复制用户ID'),
-                  ),
-                ],
-              ),
+          ),
+          if (current != null) ...[
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            MembershipStatusRow(
+              status: memberStatus,
+              openingShop: openingShop,
+              onTap: onOpenMembership,
+            ),
           ],
-        ),
+        ],
       ),
     );
-  }
-
-  String _maskMobile(String mobile) {
-    if (mobile.length < 7) return mobile;
-    return '${mobile.substring(0, 3)}****${mobile.substring(mobile.length - 4)}';
   }
 }
 
@@ -823,117 +966,6 @@ class _RemoteErrorCard extends StatelessWidget {
         title: const Text('远端信息未更新'),
         subtitle: const Text('暂时无法获取完整的账号信息，请稍后下拉刷新。'),
       ),
-    );
-  }
-}
-
-class _AccountInfoCard extends StatelessWidget {
-  const _AccountInfoCard({
-    required this.session,
-    required this.profile,
-    required this.memberStatus,
-    required this.savingProfile,
-    required this.onEditNickname,
-  });
-
-  final AppAuthSession? session;
-  final AppUserProfile? profile;
-  final AppMemberStatus? memberStatus;
-  final bool savingProfile;
-  final VoidCallback? onEditNickname;
-
-  @override
-  Widget build(BuildContext context) {
-    final member = memberStatus;
-    final items = <Widget>[
-      if (const {'DISABLE', 'DISABLED'}.contains(profile?.status.toUpperCase()))
-        const _InfoRow(label: '账号状态', value: '已停用'),
-      _InfoRow(
-        label: '昵称',
-        value: profile?.nickname.trim().isNotEmpty == true
-            ? profile!.nickname.trim()
-            : '未设置',
-        action: savingProfile
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : IconButton(
-                tooltip: '编辑昵称',
-                onPressed: onEditNickname,
-                icon: const Icon(Icons.edit_outlined),
-              ),
-      ),
-      _InfoRow(label: '登录手机号', value: session?.mobile ?? '未登录'),
-      _InfoRow(
-        label: '会员',
-        value: member == null
-            ? (session == null ? '登录后查看' : '暂不可用')
-            : member.active
-                ? '会员有效'
-                : member.expireAt?.isBefore(DateTime.now()) == true
-                    ? '会员已到期'
-                    : '未开通会员',
-      ),
-      if (member?.active == true && member?.expireAt != null)
-        _InfoRow(label: '到期时间', value: _formatDate(member!.expireAt)!),
-    ];
-    return Card(
-      elevation: 0,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              '账号信息',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 12),
-            for (final item in items) ...[
-              item,
-              const Divider(height: 20),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  String? _formatDate(DateTime? value) {
-    if (value == null) return null;
-    return '${value.year}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}';
-  }
-}
-
-class _InfoRow extends StatelessWidget {
-  const _InfoRow({required this.label, required this.value, this.action});
-
-  final String label;
-  final String value;
-  final Widget? action;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 88,
-          child: Text(label, style: Theme.of(context).textTheme.bodySmall),
-        ),
-        Expanded(
-          child: Text(
-            value,
-            style: const TextStyle(fontWeight: FontWeight.w500),
-          ),
-        ),
-        if (action != null) ...[
-          const SizedBox(width: 8),
-          SizedBox(width: 40, height: 40, child: Center(child: action)),
-        ],
-      ],
     );
   }
 }

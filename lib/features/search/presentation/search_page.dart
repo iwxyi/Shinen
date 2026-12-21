@@ -5,9 +5,11 @@ import '../../../data/models/ai_context_package.dart';
 import '../../../data/models/ai_profile.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/diary_entry.dart';
+import '../../../data/models/diary_topic.dart';
 import '../../../data/models/memory_retrieval_result.dart';
 import '../../../data/models/stone_task.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
+import '../../../data/repositories/diary_repository.dart';
 import '../../../data/services/ai_context_builder.dart';
 import '../../../data/services/ai_diary_timeline_service.dart';
 import '../../../data/utils/ai_source_formatter.dart';
@@ -15,20 +17,30 @@ import '../../../data/utils/profile_display_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
 
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key});
+  const SearchPage({super.key, this.initialQuery = ''});
+
+  final String initialQuery;
 
   @override
   State<SearchPage> createState() => _SearchPageState();
 }
 
 class _SearchPageState extends State<SearchPage> {
-  final _controller = TextEditingController();
+  late final _controller = TextEditingController(text: widget.initialQuery);
   final _contextBuilder = const AiContextBuilder();
   final _developerSettings = const DeveloperSettingsRepository();
   Future<AiContextPackage?>? _searchFuture;
+  Future<List<DiaryEntry>>? _topicFuture;
+  String _activeTopic = '';
   _SearchSourceFilter _filter = _SearchSourceFilter.all;
   late final Future<bool> _developerModeFuture =
       _developerSettings.isDeveloperModeEnabled();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialQuery.isNotEmpty) _search();
+  }
 
   @override
   void dispose() {
@@ -40,7 +52,10 @@ class _SearchPageState extends State<SearchPage> {
     final query = _controller.text.trim();
     if (query.isEmpty) return;
     setState(() {
-      _searchFuture = _contextBuilder.buildForSearch(query);
+      final isTopic = query.startsWith('#') || query.startsWith('＃');
+      _activeTopic = isTopic ? DiaryTopic.normalizeQuery(query) : '';
+      _topicFuture = isTopic ? const DiaryRepository().searchTopic(_activeTopic) : null;
+      _searchFuture = isTopic ? null : _contextBuilder.buildForSearch(query);
     });
   }
 
@@ -70,7 +85,7 @@ class _SearchPageState extends State<SearchPage> {
         children: [
           SearchBar(
             controller: _controller,
-            hintText: '例如：去年让我感到被支持的时刻',
+            hintText: '搜索关键词或 #话题',
             leading: const Icon(Icons.search),
             trailing: [
               IconButton(
@@ -78,7 +93,7 @@ class _SearchPageState extends State<SearchPage> {
                 onPressed: _search,
                 icon: const Icon(Icons.arrow_forward),
               ),
-              IconButton(
+              if (_topicFuture == null) IconButton(
                 tooltip: '按日期回看',
                 onPressed: _openTimeline,
                 icon: const Icon(Icons.timeline),
@@ -87,7 +102,33 @@ class _SearchPageState extends State<SearchPage> {
             onSubmitted: (_) => _search(),
           ),
           const SizedBox(height: 16),
-          SingleChildScrollView(
+          if (_topicFuture != null)
+            FutureBuilder<List<DiaryEntry>>(
+              future: _topicFuture,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (snapshot.hasError) {
+                  return const Text('话题读取失败，请重试。');
+                }
+                final entries = snapshot.data ?? const <DiaryEntry>[];
+                if (_activeTopic.isEmpty) return const Text('请输入 # 后的话题名称。');
+                if (entries.isEmpty) return Text('没有标记 #$_activeTopic 的日记。');
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('#$_activeTopic · ${entries.length} 篇日记'),
+                    for (final entry in entries)
+                      DiaryPreviewLink(
+                        entryId: entry.id,
+                        title: '${entry.dayKey} ${entry.title ?? entry.excerpt}',
+                      ),
+                  ],
+                );
+              },
+            ),
+          if (_topicFuture == null) SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: SegmentedButton<_SearchSourceFilter>(
               segments: const [
@@ -111,7 +152,7 @@ class _SearchPageState extends State<SearchPage> {
             ),
           ),
           const SizedBox(height: 16),
-          FutureBuilder<bool>(
+          if (_topicFuture == null) FutureBuilder<bool>(
             future: _developerModeFuture,
             builder: (context, developerSnapshot) {
               final developerMode = developerSnapshot.data ?? false;

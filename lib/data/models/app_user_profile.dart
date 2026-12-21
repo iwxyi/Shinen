@@ -7,6 +7,7 @@ class AppUserProfile {
     this.nickname = '',
     this.avatarUrl = '',
     this.passwordSetAt,
+    this.passwordEnabled,
     this.lastLoginAt,
     this.mustChangePassword = false,
   });
@@ -18,8 +19,11 @@ class AppUserProfile {
   final String avatarUrl;
   final String status;
   final DateTime? passwordSetAt;
+  final bool? passwordEnabled;
   final DateTime? lastLoginAt;
   final bool mustChangePassword;
+
+  bool get hasPassword => passwordEnabled ?? (passwordSetAt != null);
 
   String get displayName {
     if (nickname.trim().isNotEmpty) return nickname.trim();
@@ -39,6 +43,9 @@ class AppUserProfile {
       avatarUrl: _stringValue(json['avatarUrl']),
       status: _stringValue(json['status']),
       passwordSetAt: _dateValue(json['passwordSetAt']),
+      passwordEnabled: json['passwordEnabled'] is bool
+          ? json['passwordEnabled'] as bool
+          : null,
       lastLoginAt: _dateValue(json['lastLoginAt']),
       mustChangePassword: json['mustChangePassword'] == true,
     );
@@ -65,17 +72,23 @@ class AppMemberStatus {
     required this.active,
     this.status = '',
     this.expireAt,
+    this.permanent = false,
   });
 
   final bool active;
   final String status;
   final DateTime? expireAt;
+  final bool permanent;
 
   static AppMemberStatus fromJson(Map<String, dynamic> json) {
+    if (json['active'] is! bool) {
+      throw const FormatException('无效的会员状态');
+    }
     return AppMemberStatus(
       active: json['active'] == true,
       status: json['status'] is String ? json['status'] as String : '',
       expireAt: AppUserProfile._dateValue(json['expireAt']),
+      permanent: json['permanent'] == true,
     );
   }
 }

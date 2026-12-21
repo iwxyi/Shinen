@@ -18,6 +18,8 @@ enum ThreadIncrement {
 
 enum EvidenceValidity { valid, superseded, expired, historical }
 
+enum EvidenceRole { dayObservation, historicalComparison }
+
 enum ProposalVerdict { correct, overstated, wrong, supplement }
 
 class NarrativeIntent {
@@ -67,10 +69,12 @@ class ThreadEvidence {
     required this.context,
     required this.version,
     required this.recordedAt,
+    this.role,
   });
 
   factory ThreadEvidence.anchor(DiaryEntry entry, String quote,
-      ThreadIncrement increment, String context, DateTime recordedAt) {
+      ThreadIncrement increment, String context, DateTime recordedAt,
+      {EvidenceRole? role}) {
     final version = entry.updatedAt.microsecondsSinceEpoch;
     return ThreadEvidence(
       id: narrativeId([entry.id, version, quote]),
@@ -81,13 +85,20 @@ class ThreadEvidence {
       context: context,
       version: version,
       recordedAt: recordedAt,
+      role: role,
     );
   }
 
   final String id, entryId, quote, context;
   final DateTime date, recordedAt;
   final ThreadIncrement increment;
+  final EvidenceRole? role;
   final int version;
+
+  ThreadEvidence withRole(EvidenceRole value) => ThreadEvidence(
+        id: id, entryId: entryId, date: date, quote: quote, increment: increment,
+        context: context, version: version, recordedAt: recordedAt, role: value,
+      );
 
   bool matches(DiaryEntry? entry) =>
       entry != null &&
@@ -103,6 +114,7 @@ class ThreadEvidence {
         'date': date.toIso8601String(),
         'quote': quote,
         'increment_type': increment.name,
+        if (role != null) 'role': role!.name,
         'context': context,
         'version': version,
         'timestamp_recorded': recordedAt.toIso8601String(),
@@ -113,9 +125,13 @@ class ThreadEvidence {
         entryId: json['entry_id'] as String,
         date: DateTime.parse(json['date'] as String),
         quote: json['quote'] as String,
-        increment:
-            ThreadIncrement.values.byName(json['increment_type'] as String),
+        increment: json['kind'] == 'citation' && json['increment_type'] == null
+            ? ThreadIncrement.none
+            : ThreadIncrement.values.byName(json['increment_type'] as String),
         context: json['context'] as String,
+        role: EvidenceRole.values
+            .where((role) => role.name == json['role'])
+            .firstOrNull,
         version: json['version'] as int,
         recordedAt: DateTime.parse(json['timestamp_recorded'] as String),
       );

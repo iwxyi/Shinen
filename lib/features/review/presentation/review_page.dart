@@ -4,6 +4,7 @@ import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import '../../diary/presentation/diary_color_picker.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../../../core/constants/app_constants.dart';
@@ -14,6 +15,7 @@ import '../../diary/presentation/diary_edit_page.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
 import '../../diary/presentation/diary_surface_transition.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/period_summary.dart';
@@ -27,7 +29,10 @@ import '../../../data/repositories/period_summary_repository.dart';
 import '../../../data/services/ai_analysis_queue_runner.dart';
 
 class ReviewPage extends StatefulWidget {
-  const ReviewPage({super.key, this.active = true, this.activity});
+  const ReviewPage({super.key, this.active = true, this.activity, this.initialPeriod});
+
+  /// Explicit navigation must not change the user's preferred calendar tab.
+  final ({PeriodSummaryType type, DateTime date})? initialPeriod;
 
   final bool active;
   final ValueListenable<bool>? activity;
@@ -73,7 +78,15 @@ class _ReviewPageState extends State<ReviewPage> {
     super.initState();
     widget.activity?.addListener(_flushRefresh);
     DiaryChangeBus.version.addListener(_refreshEntries);
-    _loadViewPreference();
+    final period = widget.initialPeriod;
+    if (period == null) {
+      _loadViewPreference();
+    } else {
+      _selectedIndex = period.type == PeriodSummaryType.year ? 0 : 1;
+      _selectedYear = period.date.year;
+      _selectedMonth = _selectedDay = DateTime(period.date.year, period.date.month);
+      _hasOpenedMonth = _selectedIndex == 1;
+    }
     _loadEntries(showLoading: true);
   }
 
@@ -107,6 +120,7 @@ class _ReviewPageState extends State<ReviewPage> {
   }
 
   void _refreshEntries() {
+    _dateIndex = null;
     if (!_visible) {
       _entriesDirty = true;
       return;
@@ -119,10 +133,13 @@ class _ReviewPageState extends State<ReviewPage> {
   DateTime _selectedMonth = DateTime(DateTime.now().year, DateTime.now().month);
   DateTime _selectedDay =
       DateTime(DateTime.now().year, DateTime.now().month, DateTime.now().day);
+  bool _hasOpenedMonth = false;
   final Set<String> _selectedIds = <String>{};
   List<DiaryEntry> _entries = const [];
+  Future<_ReviewDateIndex>? _dateIndex;
   Map<String, String> _entryDates = const {};
   Map<String, int> _dayCounts = const {};
+  _ReviewDateIndex? _calendarIndex;
   int _loadedDayCount = 14;
   bool _loadingMore = false;
 
@@ -144,6 +161,26 @@ class _ReviewPageState extends State<ReviewPage> {
 
   bool get _isSelectionMode => _selectedIds.isNotEmpty;
 
+  Future<void> _colorSelected() async {
+    final ids = Set<String>.of(_selectedIds);
+    final colors = _entries.where((entry) => ids.contains(entry.id))
+        .map((entry) => entry.backgroundColor).toSet();
+    final color = await showDiaryColorPicker(
+      context,
+      selected: colors.length == 1 ? colors.single : null,
+    );
+    if (!mounted || color == null) return;
+    try {
+      await _repository.setBackgroundColor(ids, color);
+      if (mounted) setState(() => _selectedIds.clear());
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('日记颜色保存失败，请重试')),
+      );
+    }
+  }
+
   void _toggleSelection(String id) {
     setState(() {
       if (_selectedIds.contains(id)) {
@@ -163,23 +200,25 @@ class _ReviewPageState extends State<ReviewPage> {
     _loadEntries();
   }
 
-  DiaryReadingSequence? _readerSequence(String id) {
+  Future<DiaryReadingSequence?> _readerSequence(String id) async {
     if (_isSelectionMode) {
       _toggleSelection(id);
       return null;
     }
-    return DiaryReadingSequence(id, [
+    final ids = await _repository.chronologicalIds({
       for (final item in _entryDates.entries)
         if (_selectedIndex != 0 ||
             item.value.startsWith('$_selectedYear-') ||
             item.key == id)
-          item.key,
-    ]);
+          item.key: item.value,
+    });
+    return DiaryReadingSequence(id, ids);
   }
 
-  void _openEntry(String id, BuildContext origin) {
-    final reading = _readerSequence(id);
-    if (reading == null) return;
+  Future<void> _openEntry(String id, BuildContext origin) async {
+    final source = ModalRoute.of(context);
+    final reading = await _readerSequence(id);
+    if (reading == null || !mounted || !origin.mounted || source?.isCurrent == false) return;
     Navigator.of(context).pushNamed(
       AppRoutes.diaryEditPath(id),
       arguments: DiaryRouteArguments(
@@ -204,9 +243,22 @@ class _ReviewPageState extends State<ReviewPage> {
       });
     }
     try {
-      final dates = _selectedIndex == 1
-          ? await _repository.entryDatesForMonth(_selectedMonth)
-          : await _repository.listEntryDates();
+      final index = await (_dateIndex ??=
+          _repository.listEntryDates().then(_ReviewDateIndex.new));
+      if (!mounted || generation != _entriesLoadGeneration) return;
+      final isMonthView = _selectedIndex == 1;
+      var month = _selectedMonth;
+      var selectedDay = _selectedDay;
+      if (isMonthView &&
+          !_hasOpenedMonth &&
+          index.months.isNotEmpty &&
+          !index.datesByMonth.containsKey(month)) {
+        month = index.months.last;
+        selectedDay = index.lastDayByMonth[month]!;
+      }
+      final dates = isMonthView
+          ? index.datesByMonth[month] ?? const <String, String>{}
+          : index.dates;
       final counts = <String, int>{};
       for (final day in dates.values) {
         counts.update(day, (count) => count + 1, ifAbsent: () => 1);
@@ -216,8 +268,8 @@ class _ReviewPageState extends State<ReviewPage> {
       if (_selectedIndex == 0 || days.isEmpty) {
         entries = [];
       } else {
-        final wantedDays = _selectedIndex == 1
-            ? {DiaryEntry.dateKey(_selectedDay)}
+        final wantedDays = isMonthView
+            ? {DiaryEntry.dateKey(selectedDay)}
             : days.take(_loadedDayCount).toSet();
         final wantedIds = dates.entries
             .where((item) => wantedDays.contains(item.value))
@@ -240,6 +292,10 @@ class _ReviewPageState extends State<ReviewPage> {
         _entries = entries;
         _entryDates = dates;
         _dayCounts = counts;
+        _calendarIndex = index;
+        if (isMonthView) _hasOpenedMonth = true;
+        _selectedMonth = month;
+        _selectedDay = selectedDay;
         _entriesError = null;
         _isLoadingEntries = false;
         if (_selectedIds.isNotEmpty) {
@@ -249,6 +305,7 @@ class _ReviewPageState extends State<ReviewPage> {
       });
     } catch (error) {
       if (!mounted || generation != _entriesLoadGeneration) return;
+      _dateIndex = null;
       setState(() {
         _entriesError = error;
         _isLoadingEntries = false;
@@ -286,8 +343,14 @@ class _ReviewPageState extends State<ReviewPage> {
                 },
               ),
         actionsPadding: const EdgeInsets.only(right: 12),
+        actionsIconTheme: IconThemeData(color: Theme.of(context).colorScheme.onSurface),
         actions: [
           if (_isSelectionMode) ...[
+            IconButton(
+              tooltip: '设置选中日记颜色',
+              onPressed: _colorSelected,
+              icon: const Icon(Icons.palette_outlined),
+            ),
             IconButton(
               tooltip: '删除选中日记',
               onPressed: _deleteSelected,
@@ -380,14 +443,18 @@ class _ReviewPageState extends State<ReviewPage> {
                   )
                 : _MonthCalendar(
                     dayCounts: _dayCounts,
+                    index: _calendarIndex!,
                     entries: _entries,
                     selectedMonth: _selectedMonth,
                     selectedDay: _selectedDay,
-                    onChangeMonth: (month) => setState(() {
-                      _selectedMonth = month;
-                      _selectedDay = DateTime(month.year, month.month, 1);
+                    onChangeMonth: (month) {
+                      setState(() {
+                        _selectedMonth = month;
+                        _selectedDay =
+                            _calendarIndex?.lastDayByMonth[month] ?? month;
+                      });
                       _loadEntries();
-                    }),
+                    },
                     onSelectDay: (day) {
                       setState(() => _selectedDay = day);
                       _loadEntries();
@@ -627,7 +694,7 @@ class _YearList extends StatefulWidget {
   final Map<String, int> dayCounts;
   final int selectedYear;
   final ValueChanged<int> onSelectYear;
-  final DiaryReadingSequence? Function(String) readerSequence;
+  final Future<DiaryReadingSequence?> Function(String) readerSequence;
   final ValueChanged<String> onLongSelectEntry;
   final Set<String> selectedIds;
 
@@ -697,7 +764,6 @@ class _YearListState extends State<_YearList> {
           summaryKey: PeriodSummaryRepository.yearId(widget.selectedYear),
           type: PeriodSummaryType.year,
           period: DateTime(widget.selectedYear),
-          entries: const [],
         ),
         const SizedBox(height: 16),
         LayoutBuilder(
@@ -1292,10 +1358,36 @@ void _paintHeatmapCell({
   );
 }
 
+class _ReviewDateIndex {
+  _ReviewDateIndex(this.dates) {
+    for (final entry in dates.entries) {
+      final day = DateTime.parse(entry.value);
+      final month = DateTime(day.year, day.month);
+      (datesByMonth[month] ??= {})[entry.key] = entry.value;
+      yearCounts.update(day.year, (count) => count + 1, ifAbsent: () => 1);
+      final lastDay = lastDayByMonth[month];
+      if (lastDay == null || day.isAfter(lastDay)) lastDayByMonth[month] = day;
+    }
+    months = datesByMonth.keys.toList()..sort();
+    for (final month in months) {
+      (monthCountsByYear[month.year] ??= {})[month.month] =
+          datesByMonth[month]!.length;
+    }
+  }
+
+  final Map<String, String> dates;
+  final datesByMonth = <DateTime, Map<String, String>>{};
+  final lastDayByMonth = <DateTime, DateTime>{};
+  final yearCounts = <int, int>{};
+  final monthCountsByYear = <int, Map<int, int>>{};
+  late final List<DateTime> months;
+}
+
 class _MonthCalendar extends StatelessWidget {
   const _MonthCalendar(
       {required this.entries,
       required this.dayCounts,
+      required this.index,
       required this.selectedMonth,
       required this.selectedDay,
       required this.onChangeMonth,
@@ -1306,6 +1398,7 @@ class _MonthCalendar extends StatelessWidget {
 
   final List<DiaryEntry> entries;
   final Map<String, int> dayCounts;
+  final _ReviewDateIndex index;
   final DateTime selectedMonth;
   final DateTime selectedDay;
   final ValueChanged<DateTime> onChangeMonth;
@@ -1320,6 +1413,16 @@ class _MonthCalendar extends StatelessWidget {
     final daysInMonth =
         DateTime(selectedMonth.year, selectedMonth.month + 1, 0).day;
     final leading = firstDay.weekday - 1;
+    final years = index.yearCounts.keys.toList()
+      ..sort((a, b) => b.compareTo(a));
+    final monthCounts =
+        index.monthCountsByYear[selectedMonth.year] ?? const <int, int>{};
+    final previousIndex =
+        index.months.lastIndexWhere((month) => month.isBefore(selectedMonth));
+    final nextIndex =
+        index.months.indexWhere((month) => month.isAfter(selectedMonth));
+    final previous = previousIndex < 0 ? null : index.months[previousIndex];
+    final next = nextIndex < 0 ? null : index.months[nextIndex];
     final counts = <int, int>{
       for (final item in dayCounts.entries)
         if (item.key
@@ -1342,15 +1445,41 @@ class _MonthCalendar extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 IconButton(
-                  onPressed: () => onChangeMonth(
-                      DateTime(selectedMonth.year, selectedMonth.month - 1)),
+                  tooltip: '上个月',
+                  onPressed:
+                      previous == null ? null : () => onChangeMonth(previous),
                   icon: const Icon(Icons.chevron_left),
                 ),
-                Text('${selectedMonth.year}年${selectedMonth.month}月',
-                    style: Theme.of(context).textTheme.titleMedium),
+                Flexible(
+                  child: Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [
+                      _MonthDateMenu(
+                        tooltip: '选择年份',
+                        value: selectedMonth.year,
+                        counts: {
+                          for (final year in years) year: index.yearCounts[year]!,
+                        },
+                        suffix: '年',
+                        onSelected: (year) => onChangeMonth(
+                            DateTime(year, selectedMonth.month)),
+                      ),
+                      _MonthDateMenu(
+                        tooltip: '选择月份',
+                        value: selectedMonth.month,
+                        counts: monthCounts,
+                        suffix: '月',
+                        onSelected: (month) => onChangeMonth(
+                            DateTime(selectedMonth.year, month)),
+                      ),
+                    ],
+                  ),
+                ),
                 IconButton(
-                  onPressed: () => onChangeMonth(
-                      DateTime(selectedMonth.year, selectedMonth.month + 1)),
+                  tooltip: '下个月',
+                  onPressed: next == null ? null : () => onChangeMonth(next),
                   icon: const Icon(Icons.chevron_right),
                 ),
               ],
@@ -1401,31 +1530,31 @@ class _MonthCalendar extends StatelessWidget {
       summaryKey: PeriodSummaryRepository.monthId(selectedMonth),
       type: PeriodSummaryType.month,
       period: selectedMonth,
-      entries: entries,
     );
-    final diaryList = Column(
+    Widget diaryList({required bool showFullBody}) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (dayEntries.isEmpty)
-          const Card(
+          Card(
               elevation: 0,
-              child:
-                  Padding(padding: EdgeInsets.all(18), child: Text('当天没有日记。')))
+              child: Padding(
+                padding: const EdgeInsets.all(18),
+                child: Text(monthCounts.containsKey(selectedMonth.month)
+                    ? '当天没有日记。'
+                    : '这个月没有日记。'),
+              ))
         else
-          Column(
-            children: [
-              for (final entry in dayEntries) ...[
-                _ReviewEntryCard(
-                  key: ValueKey(entry.id),
-                  entry: entry,
-                  selected: selectedIds.contains(entry.id),
-                  onTap: (card) => onOpenEntry(entry.id, card),
-                  onLongPress: () => onLongSelectEntry(entry.id),
-                ),
-                const SizedBox(height: 10),
-              ],
-            ],
-          ),
+          for (final entry in dayEntries) ...[
+            _ReviewEntryCard(
+              key: ValueKey(entry.id),
+              entry: entry,
+              selected: selectedIds.contains(entry.id),
+              showFullBody: showFullBody,
+              onTap: (card) => onOpenEntry(entry.id, card),
+              onLongPress: () => onLongSelectEntry(entry.id),
+            ),
+            const SizedBox(height: 10),
+          ],
       ],
     );
     return LayoutBuilder(
@@ -1436,7 +1565,7 @@ class _MonthCalendar extends StatelessWidget {
             children: [
               calendar,
               const SizedBox(height: 12),
-              diaryList,
+              diaryList(showFullBody: false),
               const SizedBox(height: 12),
               summary,
             ],
@@ -1452,10 +1581,78 @@ class _MonthCalendar extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 20),
-            Expanded(child: diaryList),
+            Expanded(child: diaryList(showFullBody: true)),
           ],
         );
       },
+    );
+  }
+}
+
+class _MonthDateMenu extends StatelessWidget {
+  const _MonthDateMenu({
+    required this.tooltip,
+    required this.value,
+    required this.counts,
+    required this.suffix,
+    required this.onSelected,
+  });
+
+  final String tooltip;
+  final int value;
+  final Map<int, int> counts;
+  final String suffix;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final hasOptions = counts.isNotEmpty;
+    final radius = BorderRadius.circular(20);
+    return PopupMenuButton<int>(
+      tooltip: counts.isEmpty ? '暂无日记' : tooltip,
+      enabled: hasOptions,
+      borderRadius: radius,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      position: PopupMenuPosition.under,
+      offset: const Offset(0, 4),
+      initialValue: counts.containsKey(value) ? value : null,
+      onSelected: (selected) {
+        if (selected != value) onSelected(selected);
+      },
+      itemBuilder: (context) => [
+        for (final item in counts.entries)
+          PopupMenuItem(
+            value: item.key,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('${item.key}$suffix'),
+                const SizedBox(width: 18),
+                Text(
+                  '${item.value} 篇',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+      ],
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('$value$suffix', style: theme.textTheme.titleMedium),
+            if (hasOptions) ...[
+              const SizedBox(width: 2),
+              Icon(Icons.expand_more, size: 15, color: colors.onSurfaceVariant),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }
@@ -1467,19 +1664,23 @@ class _ReviewEntryCard extends StatelessWidget {
     required this.selected,
     required this.onTap,
     required this.onLongPress,
+    this.showFullBody = false,
   });
 
   final DiaryEntry entry;
   final bool selected;
   final ValueChanged<BuildContext> onTap;
   final VoidCallback onLongPress;
+  final bool showFullBody;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final title = entry.title;
     return Card(
       elevation: 0,
+      color: diaryBackground(context, entry.backgroundColor),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () => onTap(context),
@@ -1499,26 +1700,36 @@ class _ReviewEntryCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      entry.title ?? entry.bodyPreview,
-                      maxLines: entry.title == null ? 5 : 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        height: 1.28,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    if (entry.title != null) ...[
-                      const SizedBox(height: 6),
+                    if (showFullBody) ...[
+                      if (title != null && title.trim().isNotEmpty) ...[
+                        Text(title, style: theme.textTheme.titleMedium),
+                        if (entry.content.trim().isNotEmpty)
+                          const SizedBox(height: 8),
+                      ],
+                      if (entry.content.trim().isNotEmpty)
+                        SimpleMarkdownText(text: entry.content),
+                    ] else ...[
                       Text(
-                        entry.bodyPreview,
-                        maxLines: 5,
+                        title ?? entry.bodyPreview,
+                        maxLines: title == null ? 5 : 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          height: 1.4,
-                          color: colorScheme.onSurfaceVariant,
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          height: 1.28,
+                          fontWeight: FontWeight.w500,
                         ),
                       ),
+                      if (title != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          entry.bodyPreview,
+                          maxLines: 5,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            height: 1.4,
+                            color: colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ],
                   ],
                 ),
@@ -1619,7 +1830,6 @@ class _PeriodSummaryCard extends StatefulWidget {
     required this.summaryKey,
     required this.type,
     required this.period,
-    required this.entries,
     DeveloperSettingsRepository? developerSettings,
   }) : _developerSettings =
             developerSettings ?? const DeveloperSettingsRepository();
@@ -1627,7 +1837,6 @@ class _PeriodSummaryCard extends StatefulWidget {
   final String summaryKey;
   final PeriodSummaryType type;
   final DateTime period;
-  final List<DiaryEntry> entries;
   final DeveloperSettingsRepository _developerSettings;
 
   @override
@@ -1639,7 +1848,8 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
   final _queueRepository = const AiAnalysisQueueRepository();
   final _runner = const AiAnalysisQueueRunner();
   late Future<_PeriodSummaryCardData> _future;
-  bool _isRegenerating = false;
+  Object? _regeneration;
+  bool get _isRegenerating => _regeneration != null;
 
   @override
   void initState() {
@@ -1661,7 +1871,7 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.summaryKey != widget.summaryKey) {
       _future = _load();
-      _isRegenerating = false;
+      _regeneration = null;
     }
   }
 
@@ -1669,15 +1879,13 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
     final summary = await _repository.getSummary(widget.summaryKey);
     final status = await _repository.getStatus(widget.summaryKey);
     final job = await _queueRepository.getJob(widget.summaryKey);
-    final note = summary == null
-        ? null
-        : await const MemoryRepository()
-            .getUserCorrection('period:${summary.id}');
     final versions =
         summary?.passageSourceVersions ?? const <String, DateTime>{};
     final proposals = summary?.narrativeProposals.toList() ?? const [];
     final sourceIds = {
       ...versions.keys,
+      ...?summary?.representativeEntryIds,
+      if (summary?.archiveOnly == true) ...summary!.coveredEntryIds,
       for (final proposal in proposals)
         for (final source in proposal.sources) source.entryId,
     };
@@ -1708,7 +1916,7 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
       summary: summary,
       status: status,
       job: job,
-      userNote: note?.summary ?? '',
+      sourceEntries: current,
       staleProposals: {
         ...changedEndings,
         for (final proposal in proposals)
@@ -1729,65 +1937,28 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
   }
 
   Future<void> _regenerate() async {
-    setState(() {
-      _isRegenerating = true;
-    });
+    final request = Object();
+    final period = widget.period;
+    final isYear = widget.type == PeriodSummaryType.year;
+    bool isCurrent() => mounted && identical(_regeneration, request);
+    setState(() => _regeneration = request);
     try {
-      await _enqueue(regenerate: true);
-      if (!mounted) return;
-      final title = widget.type == PeriodSummaryType.month ? '月度总结' : '年度总结';
+      if (isYear) {
+        await _queueRepository.enqueueYearSummary(period.year);
+      } else {
+        await _queueRepository.enqueueMonthSummary(period);
+      }
+      if (isCurrent()) setState(() => _future = _load());
+      await _runner.processUntilIdle(maxJobs: isYear ? 14 : 1);
+      if (!isCurrent()) return;
+      setState(() => _future = _load());
+      final title = isYear ? '年度总结' : '月度总结';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('已加入后台重新生成：$title')),
       );
     } finally {
-      if (mounted) {
-        setState(() => _isRegenerating = false);
-      }
+      if (isCurrent()) setState(() => _regeneration = null);
     }
-  }
-
-  Future<void> _enqueue({required bool regenerate}) async {
-    final version = _periodVersion(widget.entries, widget.type, widget.period);
-    if (widget.type == PeriodSummaryType.month) {
-      await _queueRepository.enqueueMonthSummary(
-        widget.period,
-        pipelineVersion:
-            regenerate ? DateTime.now().microsecondsSinceEpoch : version,
-      );
-    } else {
-      await _queueRepository.enqueueYearSummary(
-        widget.period.year,
-        pipelineVersion:
-            regenerate ? DateTime.now().microsecondsSinceEpoch : version,
-      );
-    }
-    setState(() {
-      _future = _load();
-    });
-    await _runner.processUntilIdle(
-        maxJobs: widget.type == PeriodSummaryType.year ? 14 : 1);
-    if (mounted) {
-      setState(() {
-        _future = _load();
-      });
-    }
-  }
-
-  int _periodVersion(
-    List<DiaryEntry> entries,
-    PeriodSummaryType type,
-    DateTime period,
-  ) {
-    final scoped = type == PeriodSummaryType.year
-        ? entries.where((entry) => entry.date.year == period.year)
-        : entries.where((entry) =>
-            entry.date.year == period.year && entry.date.month == period.month);
-    var version = 0;
-    for (final entry in scoped) {
-      final value = entry.updatedAt.microsecondsSinceEpoch;
-      if (value > version) version = value;
-    }
-    return version == 0 ? DateTime.now().microsecondsSinceEpoch : version;
   }
 
   @override
@@ -1796,11 +1967,12 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
       future: _future,
       builder: (context, snapshot) {
         final data = snapshot.data;
-        final summary = data?.summary;
+        final refreshing = _isRegenerating || data?.isActive == true;
+        final summary = refreshing ? null : data?.summary;
         if (summary == null) {
           final title =
               widget.type == PeriodSummaryType.month ? '月度总结' : '年度总结';
-          final message = data?.generationIssue ?? data?.status?.message ??
+          final message = _isRegenerating ? '正在生成$title' : data?.generationIssue ?? data?.status?.message ??
               (data?.isActive ?? false ? '${title}正在等待后台整理' : '等待生成$title');
           return Card(
             elevation: 0,
@@ -1808,7 +1980,7 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
               padding: const EdgeInsets.all(16),
               child: Row(
                 children: [
-                  if (data?.isActive ?? false)
+                  if (refreshing)
                     const SizedBox(
                         width: 18,
                         height: 18,
@@ -1860,7 +2032,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                             style: _quietIconButtonStyle(context),
                             buildText: () => periodSummaryCopyText(summary,
                                 update: updateMessage,
-                                userNote: data?.userNote ?? '',
                                 status: data?.status),
                           ),
                         IconButton(
@@ -1899,32 +2070,78 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
                         child: Text(reason,
                             style: Theme.of(context).textTheme.bodySmall),
                       ),
-                    if (summary.passages.isEmpty)
+                    if (summary.archiveOnly) ...[
+                      Text(summary.archiveNotice),
+                    ] else if (summary.passages.isEmpty)
                       Text(summary.brief)
                     else ...[
-                      if (summary.previousContext.isNotEmpty)
-                        _PeriodReadingParagraph(
-                            text: summary.previousContext
-                                .map((line) => '上一次回望留下一句：「$line」')
-                                .join('\n')),
-                      for (final continuation in summary.annualContinuations)
-                        _PeriodReadingParagraph(
-                          text: continuation.text,
-                          needsReview: data?.staleProposals
-                                  .contains(continuation.proposal?.id) ==
-                              true,
-                        ),
-                      for (final passage in summary.visiblePassages)
+                      for (final passage in summary.readerPassages)
                         _PeriodReadingParagraph(
                           text: passage.text,
                           needsReview: data?.staleProposals
-                                  .contains(passage.proposal?.id) ==
-                              true,
+                                  .contains(passage.proposal?.id) == true,
                         ),
-                      if (summary.evidenceBoundary.isNotEmpty)
-                        Text(summary.evidenceBoundary,
-                            style: Theme.of(context).textTheme.bodySmall),
+                      if (summary.type == PeriodSummaryType.month) ...[
+                        for (final line in summary.relationshipHighlights)
+                          _PeriodReadingParagraph(text: line),
+                        for (final line in summary.quietThreads)
+                          if (!summary.visiblePassages.any((passage) => passage.text.contains(line)))
+                            _PeriodReadingParagraph(text: line),
+                      ],
+                      if (summary.type == PeriodSummaryType.year) ...[
+                        if (summary.outlook.isNotEmpty) Text(summary.outlook),
+                        if (summary.evidenceBoundary.isNotEmpty && summary.representativeEntryIds.isEmpty)
+                          Text(summary.evidenceBoundary, style: Theme.of(context).textTheme.bodySmall),
+                      ],
                     ],
+                    if (data case final loaded? when summary.type == PeriodSummaryType.month) ...[
+                      for (final current in [true, false])
+                        DiaryEvidenceDisclosure(
+                          title: current ? '本月日记' : '跨期证据',
+                          note: current ? null : summary.evidenceBoundary,
+                          sources: [
+                            for (final proposal in summary.narrativeProposals)
+                              if (!loaded.staleProposals.contains(proposal.id))
+                                for (final anchor in proposal.sources)
+                                  if (loaded.sourceEntries[anchor.entryId] case final entry?
+                                      when (entry.date.year == summary.startDate.year && entry.date.month == summary.startDate.month) == current)
+                                    (entryId: entry.id, label: '${entry.dayKey} ${entry.title ?? ''}'.trim(), excerpt: anchor.quote),
+                            for (final id in {...summary.representativeEntryIds, ...summary.passageSourceVersions.keys})
+                              if (loaded.sourceEntries[id] case final entry?
+                                  when (entry.date.year == summary.startDate.year && entry.date.month == summary.startDate.month) == current &&
+                                      (summary.passageSourceVersions[id]?.isAtSameMomentAs(entry.updatedAt) ?? true) &&
+                                      !summary.narrativeProposals.any((proposal) => proposal.sources.any((anchor) => anchor.entryId == id)))
+                                (entryId: id, label: '${entry.dayKey} ${entry.title ?? ''}'.trim(), excerpt: null),
+                          ],
+                        ),
+                    ] else if (data case final loaded?)
+                      DiaryEvidenceDisclosure(
+                        note: !summary.archiveOnly && summary.representativeEntryIds.isNotEmpty
+                            ? summary.evidenceBoundary : null,
+                        sources: [
+                          if (!summary.archiveOnly)
+                          for (final proposal in summary.narrativeProposals)
+                            if (!loaded.staleProposals.contains(proposal.id))
+                              for (final anchor in proposal.sources)
+                                if (loaded.sourceEntries[anchor.entryId]
+                                    case final entry? when entry.date.year == summary.startDate.year)
+                                  (
+                                    entryId: entry.id,
+                                    label: '${entry.dayKey} ${entry.title ?? ''}'.trim(),
+                                    excerpt: anchor.quote,
+                                  ),
+                          if (summary.archiveOnly || summary.narrativeProposals.isEmpty ||
+                              summary.passages.any((p) => p.proposal == null))
+                            for (final id in summary.archiveOnly ? summary.coveredEntryIds : summary.representativeEntryIds)
+                              if (loaded.sourceEntries[id] case final entry? when entry.date.year == summary.startDate.year &&
+                                  (summary.passageSourceVersions[id]?.isAtSameMomentAs(entry.updatedAt) ?? true))
+                                (
+                                  entryId: id,
+                                  label: '${entry.dayKey} ${entry.title ?? ''}'.trim(),
+                                  excerpt: summary.archiveOnly ? String.fromCharCodes(entry.content.runes.take(90)) : null,
+                                ),
+                        ],
+                      ),
                     if (updateMessage.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 8),
@@ -1970,7 +2187,6 @@ class _PeriodSummaryCardState extends State<_PeriodSummaryCard> {
 
 class _PeriodReadingParagraph extends StatelessWidget {
   const _PeriodReadingParagraph({required this.text, this.needsReview = false});
-
   final String text;
   final bool needsReview;
 
@@ -1997,20 +2213,20 @@ class _PeriodSummaryCardData {
     this.status,
     this.job,
     this.staleProposals = const {},
-    this.userNote = '',
+    this.sourceEntries = const {},
   });
 
   final PeriodSummary? summary;
   final PeriodSummaryStatus? status;
   final AiAnalysisJob? job;
   final Set<String> staleProposals;
-  final String userNote;
+  final Map<String, DiaryEntry> sourceEntries;
 
   String? get generationIssue {
     if (job?.unresolvedError case final reason?) {
       return job!.state == AiAnalysisJobState.failed
-          ? '本次总结未更新\n$reason'
-          : '本次总结暂未更新，等待重试\n$reason';
+          ? '总结生成失败\n$reason'
+          : '总结生成暂未完成，等待重试\n$reason';
     }
     if (!isActive && status?.state == PeriodSummaryState.failed) {
       return status?.message;
@@ -2035,6 +2251,7 @@ class _PeriodSummaryDebugSources extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ExpansionTile(
+      key: PageStorageKey(('period-debug-sources', summary.id)),
       tilePadding: EdgeInsets.zero,
       childrenPadding: const EdgeInsets.only(bottom: 4),
       title: Text('开发者来源', style: Theme.of(context).textTheme.titleSmall),
@@ -2044,15 +2261,17 @@ class _PeriodSummaryDebugSources extends StatelessWidget {
             alignment: Alignment.centerLeft,
             child: Padding(
               padding: const EdgeInsets.only(bottom: 6),
-              child: SelectableText('context: ${summary.contextDebugSummary}'),
+              child: SelectableText('context: ${summary.contextDebugSummary}',
+                  key: const PageStorageKey('period-debug-context-text')),
             ),
           ),
-        for (final line in summary.contextSourceLines.take(8))
+        for (final (index, line) in summary.contextSourceLines.take(8).indexed)
           Align(
             alignment: Alignment.centerLeft,
             child: Padding(
               padding: const EdgeInsets.only(bottom: 6),
-              child: SelectableText('source: $line'),
+              child: SelectableText('source: $line',
+                  key: PageStorageKey(('period-debug-source-text', index))),
             ),
           ),
       ],
@@ -2764,10 +2983,11 @@ class _TimelineEntry extends StatelessWidget {
     final isPaper = shinen.cardStyle == ShinenCardStyle.paper;
     final isGlass = shinen.cardStyle == ShinenCardStyle.glass;
 
+    final background = diaryBackground(context, entry.backgroundColor);
     return Material(
-      color: selected
+      color: background ?? (selected
           ? colorScheme.primary.withValues(alpha: isDark ? 0.1 : 0.055)
-          : shinen.cardColor(colorScheme.surface, isDark),
+          : shinen.cardColor(colorScheme.surface, isDark)),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(radius),
         side: BorderSide(

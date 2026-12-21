@@ -4,13 +4,30 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/ai_embedding.dart';
 import '../models/diary_segment.dart';
+import '../models/diary_entry.dart';
 import '../models/entry_summary.dart';
 import '../services/ai_embedding_text_builder.dart';
 import '../services/embedding_service.dart';
 import 'ai_embedding_repository.dart';
+import 'diary_repository.dart';
 
 class EntrySummaryRepository {
   const EntrySummaryRepository();
+
+  Future<bool> verifyDayNarrative(EntrySummary? summary, DiaryEntry? source,
+      {DiaryRepository diaries = const DiaryRepository()}) async {
+    final proposal = summary?.dayProposal;
+    if (summary == null || source == null || proposal == null) return false;
+    final historicalIds = proposal.sources
+        .map((item) => item.entryId)
+        .where((id) => id != source.id)
+        .toSet();
+    return summary.hasVerifiedDayNarrative(source, historical: {
+      if (historicalIds.isNotEmpty)
+        for (final entry in await diaries.getEntriesByIds(historicalIds))
+          entry.id: entry,
+    });
+  }
 
   static const _summaryPrefix = 'ai.entrySummaries.';
   static const _summaryRevisionIndexPrefix = 'ai.entrySummaryRevisions.index.';

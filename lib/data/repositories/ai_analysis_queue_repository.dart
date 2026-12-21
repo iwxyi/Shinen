@@ -12,6 +12,7 @@ import '../models/diary_entry.dart';
 import 'diary_change_bus.dart';
 import 'diary_repository.dart';
 import 'entry_summary_repository.dart';
+import 'insight_repository.dart';
 import 'period_summary_repository.dart';
 import 'ai_analysis_queue_bus.dart';
 
@@ -51,8 +52,22 @@ class AiAnalysisQueueRepository {
   final EntrySummaryRepository _summaryRepository;
   final PeriodSummaryRepository _periodSummaryRepository;
 
+  // A fresh analysis replaces the reading, not the diary, its indexing
+  // data, revision history or user annotations. Never clear on retry.
+  Future<void> _clearReading(String id) async {
+    final summary = await _summaryRepository.getSummary(id);
+    if (summary != null) {
+      await _summaryRepository.saveSummary(summary.copyWith(
+        dayTitle: '', dayNarrative: '', dayQuote: '', dayAnchor: '',
+        clearDayProposal: true,
+      ));
+    }
+    await const InsightRepository().deleteForEntry(id);
+  }
+
   Future<AiAnalysisJob> enqueueEntry(
     DiaryEntry entry, {
+    bool refresh = false,
     String? batchId,
     String? batchLabel,
   }) async {
@@ -60,6 +75,7 @@ class AiAnalysisQueueRepository {
     final now = DateTime.now();
     final existing = await getJob(entry.id);
     if (_tracksVersion(existing, entry)) return existing!;
+    if (refresh) await _clearReading(entry.id);
     final job = AiAnalysisJob(
       id: entry.id,
       entryId: entry.id,
@@ -89,6 +105,7 @@ class AiAnalysisQueueRepository {
     Iterable<DiaryEntry> entries, {
     String? batchId,
     String? batchLabel,
+    bool refresh = false,
     int minimumGeneration = 0,
   }) async {
     final scoped = entries.toList(growable: false);
@@ -125,6 +142,7 @@ class AiAnalysisQueueRepository {
         batchId: batchId ?? existing?.batchId,
         batchLabel: batchLabel ?? existing?.batchLabel,
       );
+      if (refresh) await _clearReading(entry.id);
       changes[job.id] = jsonEncode(job.toJson());
       if (indexed.add(job.id)) index.add(job.id);
       jobs.add(job);
@@ -169,6 +187,7 @@ class AiAnalysisQueueRepository {
 
   Future<AiAnalysisJob> enqueueMonthSummary(
     DateTime month, {
+    bool refresh = true,
     int? pipelineVersion,
     String? batchId,
     String? batchLabel,
@@ -189,6 +208,7 @@ class AiAnalysisQueueRepository {
     return _enqueuePeriodSummary(
       id: PeriodSummaryRepository.monthId(target),
       type: AiAnalysisJobType.monthSummary,
+      refresh: refresh,
       targetId: PeriodSummaryRepository.monthId(target),
       pipelineVersion: targetPipelineVersion,
       batchId: targetBatchId,
@@ -210,7 +230,10 @@ class AiAnalysisQueueRepository {
         batchLabel ?? '年度总结前置月度总结 ${_dateTimeLabel(DateTime.now())}';
     if (includeMonthSummaries) {
       final dates = await _diaryRepository.listEntryDates();
-      final monthsWithEntries = dates.values
+      final ignored = await ignoredDiaryIds();
+      final monthsWithEntries = dates.entries
+          .where((row) => !ignored.contains(row.key))
+          .map((row) => row.value)
           .map(DateTime.parse)
           .where((date) => date.year == year)
           .map((date) => date.month)
@@ -228,6 +251,7 @@ class AiAnalysisQueueRepository {
         }
         await enqueueMonthSummary(
           date,
+          refresh: false,
           pipelineVersion: targetPipelineVersion,
           batchId: monthBatchId,
           batchLabel: monthBatchLabel,
@@ -237,6 +261,7 @@ class AiAnalysisQueueRepository {
     return _enqueuePeriodSummary(
       id: PeriodSummaryRepository.yearId(year),
       type: AiAnalysisJobType.yearSummary,
+      refresh: true,
       targetId: PeriodSummaryRepository.yearId(year),
       pipelineVersion: targetPipelineVersion,
       batchId: monthBatchId,
@@ -260,6 +285,7 @@ class AiAnalysisQueueRepository {
   }
 
   Future<AiAnalysisJob> _enqueuePeriodSummary({
+    bool refresh = false,
     required String id,
     required AiAnalysisJobType type,
     required String targetId,
@@ -274,6 +300,7 @@ class AiAnalysisQueueRepository {
         (existing.canRun || existing.state == AiAnalysisJobState.running)) {
       return existing;
     }
+    if (refresh) await _periodSummaryRepository.deleteSummary(id);
     final job = AiAnalysisJob(
       id: id,
       entryId: targetId,
@@ -326,8 +353,11 @@ class AiAnalysisQueueRepository {
       if (job.type == AiAnalysisJobType.yearSummary) {
         final year = _yearFromId(job.targetId);
         if (year == null) continue;
+        final ignored = await ignoredDiaryIds(jobs: jobs);
         final months = (await _diaryRepository.listEntryDates())
-            .values
+            .entries
+            .where((row) => !ignored.contains(row.key))
+            .map((row) => row.value)
             .map(DateTime.parse)
             .where((date) => date.year == year)
             .map((date) => date.month)
@@ -414,6 +444,19 @@ class AiAnalysisQueueRepository {
 
     return existing.pipelineVersion != entry.updatedAt.microsecondsSinceEpoch ||
         existing.state == AiAnalysisJobState.completed;
+  }
+
+  Future<Set<String>> ignoredDiaryIds({List<AiAnalysisJob>? jobs}) async {
+    final ignored = {
+      for (final job in jobs ?? await listJobs())
+        if (job.type == AiAnalysisJobType.diary && job.state == AiAnalysisJobState.ignored)
+          job.entryId: job,
+    };
+    if (ignored.isEmpty) return {};
+    return {
+      for (final entry in await _diaryRepository.getEntriesByIds(ignored.keys))
+        if (ignored[entry.id]!.isIgnoredFor(entry.updatedAt.microsecondsSinceEpoch)) entry.id,
+    };
   }
 
   Future<void> saveJob(AiAnalysisJob job) async {
@@ -918,9 +961,107 @@ class AiAnalysisQueueRepository {
         return count;
       });
 
+  Future<AiAnalysisJob?> retryJob(String id) => AiQueueStorage.run(() async {
+        final job = await getJob(id);
+        if (job == null) return null;
+        final scheduled = job.canRun && job.nextRetryAt != null;
+        final ignored = job.state == AiAnalysisJobState.ignored;
+        if (job.state != AiAnalysisJobState.failed && !scheduled && !ignored) return job;
+        final now = DateTime.now();
+        final retried = job.copyWith(
+          state: AiAnalysisJobState.incomplete,
+          updatedAt: now,
+          retryCount: scheduled ? job.retryCount : 0,
+          idempotencyGeneration:
+              job.idempotencyGeneration + (scheduled ? 0 : 1),
+          clearLastError: !scheduled,
+          clearNextRetryAt: true,
+          retryWhenAiAvailable: false,
+          stageLogs: _appendStageLog(job.stageLogs, AiAnalysisStageLog(
+            stage: job.currentStage,
+            startedAt: now,
+            message: ignored ? '取消忽略，重新加入整理' : '手动重试单条任务',
+          )),
+        );
+        await saveJob(retried);
+        if (ignored) await _reconcileDiaryPeriods(job.entryId, ignoring: false);
+        return retried;
+      });
+
+  Future<AiAnalysisJob?> ignoreFailedDiary(String id) => AiQueueStorage.run(() async {
+        final job = await getJob(id);
+        if (job == null || job.type != AiAnalysisJobType.diary ||
+            job.state != AiAnalysisJobState.failed) return null;
+        final entry = await _diaryRepository.getEntryById(job.entryId);
+        if (entry == null || job.pipelineVersion != entry.updatedAt.microsecondsSinceEpoch) return null;
+        final now = DateTime.now();
+        final ignored = job.copyWith(
+          state: AiAnalysisJobState.ignored,
+          updatedAt: now,
+          clearNextRetryAt: true,
+          retryWhenAiAvailable: false,
+          stageLogs: _appendStageLog(job.stageLogs, AiAnalysisStageLog(
+            stage: job.currentStage,
+            startedAt: now,
+            message: '已忽略本次日记整理',
+          )),
+        );
+        await saveJob(ignored);
+        await _reconcileDiaryPeriods(job.entryId, ignoring: true);
+        return ignored;
+      });
+
+  Future<void> _reconcileDiaryPeriods(String entryId, {required bool ignoring}) async {
+    final entry = await _diaryRepository.getEntryById(entryId);
+    if (entry == null) return;
+    final ignored = await ignoredDiaryIds();
+    final yearEntries = await _diaryRepository.listEntriesForYear(entry.date.year);
+    final included = yearEntries.where((entry) => entry.content.trim().isNotEmpty && !ignored.contains(entry.id));
+    final month = PeriodSummaryRepository.monthId(entry.date);
+    final year = PeriodSummaryRepository.yearId(entry.date.year);
+    for (final (id, type, count) in [
+      (month, AiAnalysisJobType.monthSummary, included.where((item) => item.date.month == entry.date.month).length),
+      (year, AiAnalysisJobType.yearSummary, included.length),
+    ]) {
+      final summary = await _periodSummaryRepository.getSummary(id);
+      final periodJob = await getJob(id);
+      final coverageChanged = summary != null &&
+          (summary.coveredEntryIds.isEmpty ||
+              summary.coveredEntryIds.contains(entryId) == ignoring ||
+              (ignoring && summary.passageSourceVersions.containsKey(entryId)));
+      if (coverageChanged) {
+        await _periodSummaryRepository.markEntriesChangedForPeriod(
+          id: id, entryIds: [entryId], currentEntryCount: count,
+        );
+      }
+      // A running attempt checks the input set at publish time. Pending jobs
+      // already recalculate dependencies from the current diary versions.
+      if (periodJob?.state == AiAnalysisJobState.running || periodJob?.canRun == true) continue;
+      if (count > 0 && (coverageChanged || periodJob?.state == AiAnalysisJobState.failed)) {
+        final now = DateTime.now();
+        await _enqueuePeriodSummary(
+          id: id, type: type, targetId: id,
+          pipelineVersion: now.microsecondsSinceEpoch,
+          batchId: 'diary-coverage:${now.microsecondsSinceEpoch}',
+          batchLabel: '更新日记取材范围',
+        );
+      }
+    }
+  }
+
+  Future<AiAnalysisJob?> cancelQueuedJob(String id) =>
+      AiQueueStorage.run(() async {
+        final job = await getJob(id);
+        if (job == null || job.state == AiAnalysisJobState.completed ||
+            job.state == AiAnalysisJobState.running || job.state == AiAnalysisJobState.ignored) return null;
+        await deleteJob(id);
+        return job;
+      });
+
   bool _tracksVersion(AiAnalysisJob? job, DiaryEntry entry) =>
       job?.pipelineVersion == entry.updatedAt.microsecondsSinceEpoch &&
-      (job!.canRun || job.state == AiAnalysisJobState.running);
+      (job!.canRun || job.state == AiAnalysisJobState.running ||
+          job.state == AiAnalysisJobState.ignored);
 
   Future<void> markStaleRunningIncomplete() async {
     await _recoverInterruptedJobs(await listJobs(), reservedIds: const {});
@@ -989,6 +1130,8 @@ class AiAnalysisQueueRepository {
         return 3;
       case AiAnalysisJobState.completed:
         return 4;
+      case AiAnalysisJobState.ignored:
+        return 5;
     }
   }
 
@@ -1027,6 +1170,7 @@ class AiAnalysisQueueRepository {
     }
     if (periodJobs.isEmpty) return reasons;
     final dates = await _diaryRepository.listEntryDates();
+    final ignored = await ignoredDiaryIds(jobs: jobs);
     final monthJobs = <String, AiAnalysisJob>{
       for (final job
           in jobs.where((job) => job.type == AiAnalysisJobType.monthSummary))
@@ -1052,7 +1196,7 @@ class AiAnalysisQueueRepository {
         final failedEntries = <AiAnalysisJob>[];
         final monthEntries = await _diaryRepository.listEntriesForMonth(month);
         for (final entry in monthEntries) {
-          if (entry.content.trim().isEmpty) continue;
+          if (entry.content.trim().isEmpty || ignored.contains(entry.id)) continue;
           final diaryJob = diaryJobs[entry.id];
           final waitingOnDiary = diaryJob?.canRun == true ||
               diaryJob?.state == AiAnalysisJobState.running ||
@@ -1083,7 +1227,9 @@ class AiAnalysisQueueRepository {
       } else if (job.type == AiAnalysisJobType.yearSummary) {
         final year = _yearFromId(job.targetId);
         if (year == null) continue;
-        final monthIndexes = dates.values
+        final monthIndexes = dates.entries
+            .where((row) => !ignored.contains(row.key))
+            .map((row) => row.value)
             .map(DateTime.parse)
             .where((date) => date.year == year)
             .map((date) => date.month)

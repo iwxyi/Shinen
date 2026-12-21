@@ -1,5 +1,6 @@
 import 'diary_entry.dart';
 import 'narrative_proposal.dart';
+import 'narrative_thread.dart';
 
 class EntrySummary {
   const EntrySummary({
@@ -55,9 +56,18 @@ class EntrySummary {
   final NarrativeProposal? dayProposal;
 
   /// Older entries stored a recap and an interpretation separately.
-  String get dayAnalysisText => dayProposal?.claim ?? '';
+  String get dayAnalysisText {
+    final proposal = dayProposal;
+    if (proposal == null) return '';
+    final claim = proposal.claim.trimRight();
+    final question = proposal.question;
+    return question.isNotEmpty && claim != question && claim.endsWith(question)
+        ? claim.substring(0, claim.length - question.length).trimRight()
+        : claim;
+  }
 
-  bool hasVerifiedDayNarrative(DiaryEntry? source) {
+  bool hasVerifiedDayNarrative(DiaryEntry? source,
+      {Map<String, DiaryEntry> historical = const {}}) {
     final proposal = dayProposal;
     return source != null &&
         source.id == entryId &&
@@ -68,7 +78,12 @@ class EntrySummary {
         (dayQuote.isEmpty || source.content.contains(dayQuote)) &&
         proposal != null &&
         proposal.sources.isNotEmpty &&
-        proposal.sources.every((anchor) => anchor.matches(source));
+        // Older merged readings marked other entries as the primary scene.
+        // Keep historical comparisons, but don't present a merged draft as this entry.
+        proposal.sources.every((anchor) =>
+            anchor.entryId == entryId || anchor.role != EvidenceRole.dayObservation) &&
+        proposal.sources.every((anchor) => anchor.matches(
+            anchor.entryId == entryId ? source : historical[anchor.entryId]));
   }
 
   EntrySummary copyWith({

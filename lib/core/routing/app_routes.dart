@@ -19,6 +19,8 @@ import '../../features/settings/presentation/diary_import_export_page.dart';
 import '../../features/settings/presentation/memory_management_page.dart';
 import '../../features/settings/presentation/recycle_bin_page.dart';
 import '../../features/settings/presentation/settings_page.dart';
+import '../../features/settings/presentation/shinen_mcp_page.dart';
+import '../../features/settings/presentation/profile_page.dart';
 import '../../features/settings/presentation/webdav_sync_page.dart';
 import '../../features/shaping_stone/presentation/shaping_stone_page.dart';
 import '../theme/app_motion.dart';
@@ -51,6 +53,8 @@ class AppRoutes {
   static const search = '/search';
   static const relationships = '/relationships';
   static const settings = '/settings';
+  static const mcp = '/settings/mcp';
+  static const profile = '/profile';
   static const login = '/login';
   static const account = '/account';
   static const customAi = '/settings/custom-ai';
@@ -91,14 +95,17 @@ class AppRoutes {
       );
     }
     final builder = routes[settings.name];
-    if (builder == null) {
-      return MaterialPageRoute(
+    // A deep link is expanded into path prefixes by Navigator. A prefix like
+    // /diary must be skipped so Back can return to the real previous page.
+    if (builder == null) return null;
+    return MaterialPageRoute(settings: settings, builder: builder);
+  }
+
+  static Route<dynamic> onUnknownRoute(RouteSettings settings) =>
+      MaterialPageRoute(
         settings: settings,
         builder: (_) => _UnknownRoutePage(routeName: settings.name),
       );
-    }
-    return MaterialPageRoute(settings: settings, builder: builder);
-  }
 
   static Map<String, WidgetBuilder> get routes => {
         home: (_) => const DiaryHomePage(),
@@ -106,11 +113,16 @@ class AppRoutes {
         shapingStone: (_) => const ShapingStonePage(),
         companion: (_) => const CompanionPage(),
         review: (_) => const ReviewPage(),
-        search: (_) => const SearchPage(),
+        search: (context) {
+          final query = ModalRoute.of(context)?.settings.arguments;
+          return SearchPage(initialQuery: query is String ? query : '');
+        },
         relationships: (_) => const RelationshipsPage(),
         login: (_) => const LoginPage(),
         account: (_) => const AccountPage(),
         settings: (_) => const SettingsPage(),
+        mcp: (_) => const ShinenMcpPage(),
+        profile: (_) => const Scaffold(body: SafeArea(child: ProfilePage())),
         customAi: (_) => const CustomAiPage(),
         calendarMemory: (_) => const CalendarMemoryPage(),
         memoryManagement: (_) => const MemoryManagementPage(),

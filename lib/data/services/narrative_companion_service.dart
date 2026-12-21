@@ -186,7 +186,7 @@ class NarrativeCompanionService {
   Future<CompanionAnswer?> answer(String question,
       {List<String> priorThreadIds = const [],
       String? questionBeforeSelection,
-      NarrativeTimeRange? priorTimeRange}) async {
+      NarrativeTimeRange? priorTimeRange, bool threadOnly = false}) async {
     final isFollowUp =
         priorThreadIds.isNotEmpty && refersToPriorThread(question);
     final kind = questionBeforeSelection != null
@@ -196,6 +196,7 @@ class NarrativeCompanionService {
                 ? NarrativeQuestionKind.pattern
                 : NarrativeQuestionKind.threadState
             : classify(question);
+    if (threadOnly && kind != NarrativeQuestionKind.threadState) return null;
     if (kind == NarrativeQuestionKind.factual ||
         RegExp(r'自杀|自伤|想死|不想活|伤害自己|杀了').hasMatch(question)) return null;
     final now = DateTime.now();

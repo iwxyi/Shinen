@@ -83,7 +83,7 @@ class AiContextPackage {
       if (currentSegments.isNotEmpty) 'segments=${currentSegments.length}',
       if (periodEntries.isNotEmpty) 'periodEntries=${periodEntries.length}',
       if (periodSummaries.isNotEmpty)
-        'periodSummaries=${periodSummaries.length}',
+        'entrySummaries=${periodSummaries.length}',
       if (relatedMemories.isNotEmpty) 'memories=${relatedMemories.length}',
       if (recentEntries.isNotEmpty) 'recent=${recentEntries.length}',
       if (recentSummaries.isNotEmpty)

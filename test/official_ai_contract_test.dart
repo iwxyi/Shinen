@@ -8,6 +8,7 @@ import 'package:trace_stone/data/repositories/app_auth_repository.dart';
 import 'package:trace_stone/data/repositories/insight_repository.dart';
 import 'package:trace_stone/data/services/official_ai_service.dart';
 import 'package:trace_stone/data/services/ai_client_service.dart';
+import 'package:trace_stone/data/services/app_backend_client.dart';
 import 'package:trace_stone/data/services/diary_analysis_service.dart';
 import 'package:trace_stone/data/services/embedding_service.dart';
 
@@ -271,7 +272,8 @@ void main() {
       final secondMessages = second['messages'] as List;
       expect(secondMessages.first, firstMessages.first);
       expect(secondMessages.last['content'], contains('今天散步十分钟。'));
-      expect(secondMessages.last['content'], contains('每个数组最多一项'));
+      expect(secondMessages.last['content'], contains('只返回完整 JSON'));
+      expect(secondMessages.last['content'], contains('仍须读完整篇'));
     });
   }
 
@@ -353,6 +355,10 @@ void main() {
     test('official chat classifies HTTP $status / $code / $message', () async {
       chatFailureStatuses.add(status);
       chatFailureBody = {'code': code, 'message': message};
+      final warnings = <OfficialAiBalanceWarning>[];
+      final subscription =
+          AppBackendClient.balanceWarnings.listen(warnings.add);
+      addTearDown(subscription.cancel);
 
       await expectLater(
         const AiClientService().completeJsonWithConfig(
@@ -369,6 +375,13 @@ void main() {
                 contains('$message（HTTP $status，code=$code）'))),
       );
       expect(requests, hasLength(1));
+      await Future<void>.delayed(Duration.zero);
+      if (message == '余额不足') {
+        expect(AppBackendClient.isBalanceExhausted(status, message), isTrue);
+        expect(warnings.map((warning) => warning.session.userId), [42]);
+      } else {
+        expect(warnings, isEmpty);
+      }
     });
   }
 

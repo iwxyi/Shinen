@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kIsWeb, setEquals;
 
+import '../../core/constants/retry_backoff.dart';
 import '../models/ai_embedding.dart';
 import '../../core/errors/app_error_reporter.dart';
 import '../models/ai_analysis_job.dart';
@@ -121,7 +122,10 @@ class AiAnalysisQueueRunner {
 
   Future<void> enqueue(DiaryEntry entry, {bool start = true}) async {
     if (entry.content.trim().isEmpty) return;
-    await _queueRepository.enqueueEntry(entry);
+    final job = await _queueRepository.enqueueEntry(entry, refresh: true);
+    if (job.state == AiAnalysisJobState.ignored) {
+      await _queueRepository.retryJob(job.id);
+    }
     await _insightRepository.saveStatus(DiaryAnalysisStatus(
       entryId: entry.id,
       state: DiaryAnalysisState.queued,
@@ -197,6 +201,7 @@ class AiAnalysisQueueRunner {
         entries,
         batchId: batchId,
         batchLabel: label,
+        refresh: !onlyMissing,
         minimumGeneration: generation,
       );
       count += jobs.length;
@@ -221,6 +226,10 @@ class AiAnalysisQueueRunner {
     final jobs = <AiAnalysisJob>[];
     final periods = <String, Map<String, DateTime>>{};
     final previous = await _queueRepository.listJobs();
+    final ignoredById = {
+      for (final job in previous)
+        if (job.state == AiAnalysisJobState.ignored) job.entryId: job,
+    };
     final forcedEmbeddings = {
       for (final job in previous)
         if (job.type == AiAnalysisJobType.embeddingRebuild &&
@@ -247,6 +256,11 @@ class AiAnalysisQueueRunner {
     await for (final page in _diaryRepository.scanEntries()) {
       for (final entry in page) {
         if (entry.content.trim().isEmpty) continue;
+        final ignored = ignoredById[entry.id];
+        if (ignored?.isIgnoredFor(entry.updatedAt.microsecondsSinceEpoch) == true) {
+          jobs.add(ignored!);
+          continue;
+        }
         final date = entry.date;
         periods.putIfAbsent(
                 PeriodSummaryRepository.monthId(date), () => {})[entry.id] =
@@ -345,6 +359,8 @@ class AiAnalysisQueueRunner {
 
   Future<AiAnalysisJobType?> _missingDiaryWork(DiaryEntry entry,
       {bool forceIndex = false}) async {
+    if ((await _queueRepository.getJob(entry.id))?.isIgnoredFor(
+          entry.updatedAt.microsecondsSinceEpoch) == true) return null;
     final summary = await _summaryRepository.getSummary(entry.id);
     final insight = await _insightRepository.getInsight(entry.id);
     final segments = await _summaryRepository.listSegments(entry.id);
@@ -665,7 +681,8 @@ class AiAnalysisQueueRunner {
   Future<bool> _needsBackfill(DiaryEntry entry) async {
     final job = await _queueRepository.getJob(entry.id);
     if (job != null &&
-        (job.state == AiAnalysisJobState.running || job.canRun)) {
+        (job.state == AiAnalysisJobState.running || job.canRun ||
+            job.isIgnoredFor(entry.updatedAt.microsecondsSinceEpoch))) {
       return false;
     }
     final pipelineVersion = entry.updatedAt.microsecondsSinceEpoch;
@@ -1292,14 +1309,15 @@ class AiAnalysisQueueRunner {
       await _failJob(job, '周期任务目标无效：${job.targetId}');
       throw StateError('周期任务目标无效：${job.targetId}');
     }
-    Future<List<DiaryEntry>> loadInputs() async {
+    Future<List<DiaryEntry>> loadInputs(Set<String> ignored) async {
       final entries = job.type == AiAnalysisJobType.yearSummary
           ? await _diaryRepository.listEntriesForYear(period.year)
           : await _diaryRepository.listEntriesForMonth(period);
-      return entries.where((entry) => entry.content.trim().isNotEmpty).toList();
+      return entries.where((entry) => entry.content.trim().isNotEmpty && !ignored.contains(entry.id)).toList();
     }
 
-    final entries = await loadInputs();
+    final ignored = await _queueRepository.ignoredDiaryIds();
+    final entries = await loadInputs(ignored);
     if (entries.isEmpty) {
       if (_matchesAttempt(await _queueRepository.getJob(job.id), job)) {
         await _queueRepository.deleteJob(job.id);
@@ -1312,7 +1330,9 @@ class AiAnalysisQueueRunner {
       final latest = await _queueRepository.getJob(job.id);
       if (!_matchesAttempt(latest, job) ||
           latest?.state != AiAnalysisJobState.running) return false;
-      final active = await loadInputs();
+      final currentIgnored = await _queueRepository.ignoredDiaryIds();
+      if (!setEquals(currentIgnored, ignored)) return false;
+      final active = await loadInputs(currentIgnored);
       return !isCancelled() &&
           active.length == revisions.length &&
           active.every((entry) =>
@@ -1342,7 +1362,7 @@ class AiAnalysisQueueRunner {
       );
       if (job.type == AiAnalysisJobType.yearSummary) {
         await _ensureMonthlySummariesForYear(job, period.year, entries,
-            canPublish: canPublish);
+            canPublish: canPublish, excludedEntryIds: ignored);
       }
       if (!await canPublish()) throw const PeriodSummaryInputsChanged();
       await _savePeriodStage(
@@ -1357,9 +1377,19 @@ class AiAnalysisQueueRunner {
       );
       final summary = job.type == AiAnalysisJobType.monthSummary
           ? await _periodSummaryService.buildMonthSummary(period, entries,
-              canPublish: canPublish)
+              canPublish: canPublish, excludedEntryIds: ignored)
           : await _periodSummaryService.buildYearSummary(period.year, entries,
-              canPublish: canPublish);
+              canPublish: canPublish, excludedEntryIds: ignored);
+      // Preserving a previous AI draft does not mean this attempt succeeded.
+      final published = await _periodSummaryRepository.getStatus(job.targetId);
+      if (published?.state == PeriodSummaryState.failed &&
+          !summary.generator.startsWith('local-fallback')) {
+        if (!isCancelled() && _matchesAttempt(await _queueRepository.getJob(job.id), job)) {
+          await _handlePeriodSummaryError(job, published!.message ?? '未能保存新版总结', DateTime.now(),
+              incrementRetryCount: false);
+        }
+        return;
+      }
       completedStages = _markCompleted(
         completedStages,
         AiAnalysisStage.generatingSummary,
@@ -1389,7 +1419,7 @@ class AiAnalysisQueueRunner {
             latest!.state != AiAnalysisJobState.running) {
           return;
         }
-        if ((await loadInputs()).isEmpty) {
+        if ((await loadInputs(await _queueRepository.ignoredDiaryIds())).isEmpty) {
           await _queueRepository.deleteJob(job.id);
           return;
         }
@@ -1542,6 +1572,7 @@ class AiAnalysisQueueRunner {
     int year,
     List<DiaryEntry> entries, {
     required Future<bool> Function() canPublish,
+    required Set<String> excludedEntryIds,
   }) async {
     final months = entries
         .where((entry) => entry.date.year == year)
@@ -1570,7 +1601,7 @@ class AiAnalysisQueueRunner {
         clearLastError: true,
       );
       await _periodSummaryService.buildMonthSummary(month, entries,
-          canPublish: canPublish);
+          canPublish: canPublish, excludedEntryIds: excludedEntryIds);
     }
   }
 
@@ -1781,34 +1812,19 @@ class AiAnalysisQueueRunner {
   Future<void> _scheduleAutomaticRetry(
     AiAnalysisJob job,
     AiClientException error,
-  ) async {
+  ) => AiQueueStorage.run(() async {
     final current = await _queueRepository.getJob(job.id);
     if (!_matchesAttempt(current, job) ||
         current?.state != AiAnalysisJobState.running) return;
     final latest = current!;
     final now = DateTime.now();
-    if (latest.retryCount >= AiAnalysisJob.maxAutomaticRetries) {
-      if (job.type == AiAnalysisJobType.monthSummary ||
-          job.type == AiAnalysisJobType.yearSummary) {
-        await _handlePeriodSummaryError(job, error, now,
-            incrementRetryCount: false);
-      } else {
-        await _handleUnexpectedStageError(job, error, now,
-            incrementRetryCount: false);
-      }
-      await _markFailureRecoverable(job);
-      return;
-    }
-    final seconds = 5 * (1 << latest.retryCount.clamp(0, 4));
-    final jitter = DateTime.now().microsecond % ((seconds ~/ 4) + 1);
-    final delay = error.retryAfter ?? Duration(seconds: seconds + jitter);
-    final next = now.add(delay > const Duration(minutes: 5)
-        ? const Duration(minutes: 5)
-        : delay);
+    final attempt = latest.retryCount + 1;
+    final delay = RetryBackoff.delayFor(attempt, retryAfter: error.retryAfter);
+    final next = now.add(delay);
     await _queueRepository.saveJob(latest.copyWith(
       state: AiAnalysisJobState.incomplete,
       updatedAt: now,
-      retryCount: latest.retryCount + 1,
+      retryCount: attempt,
       nextRetryAt: next,
       lastError: error.message,
       stageLogs: _appendStageLog(
@@ -1819,9 +1835,9 @@ class AiAnalysisQueueRunner {
             message: 'AI 暂时不可用，稍后自动重试',
             inputSummary: 'entryId=${job.entryId}',
             outputSummary:
-                'retry=${latest.retryCount + 1}/${AiAnalysisJob.maxAutomaticRetries} nextAt=${next.toIso8601String()}',
+                'retry=$attempt delaySeconds=${delay.inSeconds} nextAt=${next.toIso8601String()}',
             error: error.message,
-            retryCount: latest.retryCount + 1,
+            retryCount: attempt,
           )),
     ));
     if (job.type == AiAnalysisJobType.diary ||
@@ -1830,10 +1846,10 @@ class AiAnalysisQueueRunner {
         entryId: job.entryId,
         state: DiaryAnalysisState.incomplete,
         updatedAt: now,
-        message: 'AI 暂时不可用，稍后自动重试',
+        message: 'AI 暂时不可用，稍后自动重试。\n${error.message}',
       ));
     }
-  }
+  });
 
   Future<void> _handleUnexpectedStageError(
     AiAnalysisJob job,

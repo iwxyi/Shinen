@@ -25,18 +25,23 @@ class AnnualThreadContinuation {
     required this.note,
     required this.entryIds,
     this.proposal,
+    this.completionVerified = false,
   });
 
   final String threadId, threadName, firstSeen, lastSeen, priorQuote, note;
   final AnnualThreadFate fate;
   final List<String> entryIds;
   final NarrativeProposal? proposal;
+  final bool completionVerified;
 
-  String get text => describe(threadName, fate, priorQuote, note);
+  String get text => describe(threadName, fate, priorQuote, note,
+      evidenceDate: lastSeen);
 
   static String describe(String threadName, AnnualThreadFate fate,
-          String priorQuote, String note) =>
-      '$threadName · ${fate.label}\n上一年留下：「$priorQuote」\n$note';
+          String priorQuote, String note, {String? evidenceDate}) =>
+      fate == AnnualThreadFate.silent && evidenceDate != null
+          ? '$threadName · $evidenceDate\n「$priorQuote」'
+          : '$threadName · ${fate.label}\n上一年留下：「$priorQuote」\n$note';
 
   Map<String, Object> toJson() => {
         'thread_id': threadId,
@@ -47,6 +52,7 @@ class AnnualThreadContinuation {
         'fate': fate.name,
         'note': note,
         'entry_ids': entryIds,
+        if (completionVerified) 'completion_verified': true,
         if (proposal case final candidate?) 'proposal': candidate.toJson(),
       };
 
@@ -78,6 +84,7 @@ class AnnualThreadContinuation {
       fate: fate,
       entryIds: PeriodSummary._stringList(json['entry_ids']),
       proposal: NarrativeProposal.tryFromJson(json['proposal']),
+      completionVerified: json['completion_verified'] == true,
     );
   }
 }
@@ -90,25 +97,83 @@ enum PeriodSummaryState {
 }
 
 class PeriodPassage {
+  // Older drafts sometimes put the reader prompt in the prose itself.
+  // Keep quoted questions, a diary's own words and standalone passages.
+  PeriodPassage withoutReviewPrompt() {
+    final reading = proposal;
+    if (reading == null) return this;
+    var body = text.trimRight();
+    if (body.endsWith('？') || body.endsWith('?')) {
+      var start = 0;
+      final quotes = <String>[];
+      const pairs = {'「':'」', '“':'”', '『':'』', '‘':'’'};
+      for (var i = 0; i < body.length; i++) {
+        final c = body[i];
+        if (pairs.containsKey(c)) {
+          quotes.add(pairs[c]!);
+        } else if (quotes.isNotEmpty && quotes.last == c) {
+          quotes.removeLast();
+        } else if (quotes.isEmpty && '。！!'.contains(c)) {
+          start = i + 1;
+        }
+      }
+      final tail = body.substring(start).trim();
+      if (start > 0 && quotes.isEmpty && tail.length > 1 &&
+          !reading.sources.any((s) => s.quote.contains(tail))) {
+        body = body.substring(0,start).trimRight();
+      }
+    }
+    if (body == text && reading.question.isEmpty) return this;
+    return PeriodPassage(text:body, entryIds:entryIds,
+        proposal:reading.revised(claim:body,question:''),
+        direction:direction,evidenceLevel:evidenceLevel,userEndings:userEndings);
+  }
+
   const PeriodPassage({
     required this.text,
     required this.entryIds,
     this.proposal,
     this.direction = '',
     this.evidenceLevel = '',
+    this.directSources = const [],
     this.userEndings = const {},
   });
 
   final String text;
   final List<String> entryIds;
   final NarrativeProposal? proposal;
+  // Direct observations can precede the creation of any long-lived thread.
+  final List<ThreadEvidence> directSources;
+  List<ThreadEvidence> get sources => proposal?.sources ?? directSources;
   final String direction, evidenceLevel;
   final Map<String, DateTime> userEndings;
+
+  String get localBoundary {
+    final dates = sources.map((s) => s.date.toIso8601String().split('T').first).toSet().toList()..sort();
+    if (dates.isEmpty) return '';
+    final range = dates.length == 1 ? dates.first : '${dates.first} 至 ${dates.last}';
+    return '本段依据 $range 的 ${sources.map((s) => s.entryId).toSet().length} 篇日记。';
+  }
 
   Map<String, dynamic> toJson() => {
         'text': text,
         'entryIds': entryIds,
-        if (proposal case final reading?) 'proposal': reading.toJson(),
+        if (directSources.isNotEmpty) 'direct_sources': directSources.map((s)=>s.toJson()).toList(),
+        if (localBoundary.isNotEmpty) 'evidence_boundary': localBoundary,
+        if (proposal case final reading?) 'proposal': {
+          ...reading.toJson(),
+          if (localBoundary.isNotEmpty && reading.evidenceBoundary == null) ...{
+            'evidence_boundary': localBoundary,
+            'silence_ranges': reading.silenceRanges.map((s) => s.toJson()).toList(),
+          },
+          'evidence': [
+            for (final source in reading.sources)
+              if (source.increment == ThreadIncrement.none)
+                (source.withRole(source.role ?? EvidenceRole.historicalComparison).toJson()
+                  ..remove('increment_type')..['kind'] = 'citation')
+              else source.toJson(),
+          ],
+        },
         if (direction.isNotEmpty) 'direction': direction,
         if (evidenceLevel.isNotEmpty) 'evidence_level': evidenceLevel,
         if (userEndings.isNotEmpty)
@@ -272,6 +337,7 @@ class PeriodSummary {
     this.growthHighlights = const [],
     this.notableChanges = const [],
     this.outlook = '',
+    this.editorialTrace,
     this.contextDebugSummary = '',
     this.contextSourceLines = const [],
     this.quietThreads = const [],
@@ -302,6 +368,7 @@ class PeriodSummary {
   final List<String> growthHighlights;
   final List<String> notableChanges;
   final String outlook;
+  final Map<String,dynamic>? editorialTrace;
   final String contextDebugSummary;
   final List<String> contextSourceLines;
   final List<String> quietThreads;
@@ -313,6 +380,14 @@ class PeriodSummary {
   final String? annualMainProposalId;
   final PeriodPassage? monthlyContext;
   final List<PeriodThreadCrossing> threadCrossings;
+
+  // Old archive-only annual reports stored index cards in the reading body.
+  // Keep their evidence for diagnostics without presenting it as this year's story.
+  bool get archiveOnly => type == PeriodSummaryType.year && passages.isNotEmpty &&
+      passages.every((p) => p.direction == 'dormant');
+  String get archiveNotice => '${startDate.year} 年留下了 $entryCount 篇日记。旧版回顾只整理了往年的线索，可以在下方查看今年的原文。';
+  Iterable<PeriodPassage> get readerPassages => visiblePassages.where(
+      (p) => type != PeriodSummaryType.year || p.direction != 'dormant');
 
   Iterable<PeriodPassage> get visiblePassages sync* {
     if (monthlyContext case final context?) yield context;
@@ -349,19 +424,24 @@ class PeriodSummary {
         'generatedAt': generatedAt.toIso8601String(),
         'entryCount': entryCount,
         'brief': brief,
-        'themes': themes,
-        'emotions': emotions,
+        if (themes.isNotEmpty) 'themes': themes,
+        if (emotions.isNotEmpty) 'emotions': emotions,
         'representativeEntryIds': representativeEntryIds,
         'generator': generator,
         'coveredEntryIds': coveredEntryIds,
-        'relationshipHighlights': relationshipHighlights,
-        'stoneHighlights': stoneHighlights,
-        'growthHighlights': growthHighlights,
-        'notableChanges': notableChanges,
+        if (relationshipHighlights.isNotEmpty) 'relationshipHighlights': relationshipHighlights,
+        if (stoneHighlights.isNotEmpty) 'stoneHighlights': stoneHighlights,
+        if (growthHighlights.isNotEmpty) 'growthHighlights': growthHighlights,
+        if (notableChanges.isNotEmpty) 'notableChanges': notableChanges,
         'outlook': outlook,
+        if(editorialTrace!=null) 'editorial_trace':editorialTrace,
         'contextDebugSummary': contextDebugSummary,
         'contextSourceLines': contextSourceLines,
-        if (quietThreads.isNotEmpty) 'quietThreads': quietThreads,
+        if (type == PeriodSummaryType.month && quietThreads.isNotEmpty) 'quietThreads': quietThreads,
+        if (type == PeriodSummaryType.year) ...{
+          'silences': quietThreads,
+          'previous_year_threads': annualContinuations.map((c) => c.toJson()).toList(),
+        },
         if (passages.isNotEmpty)
           'passages': passages.map((it) => it.toJson()).toList(),
         if (passageSourceVersions.isNotEmpty)
@@ -386,6 +466,15 @@ class PeriodSummary {
         ? json['type'] as String
         : PeriodSummaryType.month.name;
     final entryCount = json['entryCount'];
+    final passages = _passages(json['passages']);
+    var brief = json['brief'] is String ? json['brief'] as String : '';
+    if (typeName == 'month' && json['generator'].toString().startsWith('ai-')) {
+      for (final (i, p) in passages.indexed) {
+        final clean = p.withoutReviewPrompt();
+        if (clean.text != p.text) brief = brief.replaceFirst(p.text, clean.text);
+        passages[i] = clean;
+      }
+    }
     return PeriodSummary(
       id: json['id'] is String ? json['id'] as String : '',
       type: PeriodSummaryType.values.firstWhere(
@@ -422,7 +511,7 @@ class PeriodSummary {
             if (PeriodThreadCrossing.fromJson(value) case final crossing?)
               crossing,
       ],
-      brief: json['brief'] is String ? json['brief'] as String : '',
+      brief: brief,
       themes: _stringList(json['themes']),
       emotions: _stringList(json['emotions']),
       representativeEntryIds: _stringList(json['representativeEntryIds']),
@@ -434,12 +523,13 @@ class PeriodSummary {
       growthHighlights: _stringList(json['growthHighlights']),
       notableChanges: _stringList(json['notableChanges']),
       outlook: json['outlook'] is String ? json['outlook'] as String : '',
+      editorialTrace: json['editorial_trace'] is Map ? Map<String,dynamic>.from(json['editorial_trace']) : null,
       contextDebugSummary: json['contextDebugSummary'] is String
           ? json['contextDebugSummary'] as String
           : '',
       contextSourceLines: _stringList(json['contextSourceLines']),
-      quietThreads: _stringList(json['quietThreads']),
-      passages: _passages(json['passages']),
+      quietThreads: _stringList(json['silences'] ?? json['quietThreads']),
+      passages: passages,
       passageSourceVersions: _versions(json['passageSourceVersions']),
     );
   }
@@ -458,6 +548,11 @@ class PeriodSummary {
                   text: text,
                   entryIds: _stringList(item['entryIds']),
                   proposal: NarrativeProposal.tryFromJson(item['proposal']),
+                  directSources: [
+                    if (item['direct_sources'] is List)
+                      for (final row in (item['direct_sources'] as List).whereType<Map>())
+                        ThreadEvidence.fromJson(Map<String,dynamic>.from(row)),
+                  ],
                   direction: item['direction'] is String
                       ? item['direction'] as String
                       : '',

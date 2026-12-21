@@ -1,0 +1,202 @@
+import 'dart:convert';
+
+import '../models/diary_entry.dart';
+import '../models/narrative_thread.dart';
+import '../models/period_summary.dart';
+import 'narrative_voice.dart';
+import 'period_editor.dart';
+
+/// Survey originals independently of the archive ranking. A one-off decision
+/// should be discoverable even if no thread or daily insight was created.
+class PeriodSurvey {
+  PeriodSurvey(this.editor);
+  final PeriodEditor editor;
+  final picks = <String, ({DiaryEntry entry, String text, String why})>{};
+  final priorities = <String>{};
+  int unique = 0, batches = 0, failures = 0;
+  bool get yearly => editor.yearly;
+
+  // Bound individual calls by material, not number of diaries. Long paragraphs
+  // are split on Unicode scalar boundaries; every excerpt is still verbatim.
+  Future<void> collect(List<DiaryEntry> entries) async {
+    final ordered = [...entries]..sort((a, b) => a.date.compareTo(b.date));
+    final seen = <String>{};
+    final windows =
+        <int, List<({DiaryEntry entry, String text, bool repeated})>>{};
+    for (final e in ordered) {
+      for (final raw in e.content.split('\n')) {
+        final line = raw.trim();
+        final key = PeriodEditor.identity(line);
+        if (key.isEmpty || !seen.add(key)) continue;
+        final repeated = (editor.dates[key]?.length ?? 0) > 1;
+        final window = yearly ? (e.date.month - 1) ~/ 3 : 0;
+        final rows = windows.putIfAbsent(window, () => []);
+        final chars = line.runes.toList();
+        for (var i = 0; i < chars.length; i += 3600) {
+          rows.add((
+            entry: e,
+            text: String.fromCharCodes(
+                chars, i, (i + 3600).clamp(0, chars.length)),
+            repeated: repeated
+          ));
+        }
+      }
+    }
+    unique = seen.length;
+    if (unique < 5) return;
+    final byWindow =
+        <int, List<({DiaryEntry entry, String text, String why, int rank})>>{};
+    for (final window in windows.entries) {
+      final rows = window.value;
+      for (var i = 0; i < rows.length;) {
+        final start = i;
+        var size = 0;
+        while (i < rows.length &&
+            size + rows[i].text.length <= 14000 &&
+            i - start < 100) {
+          size += rows[i++].text.length;
+        }
+        batches++;
+        final input = [
+          for (var j = start; j < i; j++)
+            {
+              'id': j,
+              'text': rows[j].text,
+              if (rows[j].repeated)
+                'repeated_text': true
+              else
+                'recorded': rows[j].entry.dayKey
+            }
+        ];
+        try {
+          final result = jsonDecode(await editor.client.completeJson(
+              systemPrompt:
+                  '拾年分批选材。${PeriodEditor.rules} 读完这一批，挑出值得带入${editor.period}回顾的经历，按重要性排序。'
+                  '优先影响后续选择的事件、关系或生活条件的转变、持续投入与代价、反例和未解决的关键问题。'
+                  '只出现一次也可能比高频琐事重要。别只挑容易解释的心理模式。标题、日志、重复日常不单独成篇。'
+                  '仅返回 JSON {"picks":[{"id":原文整数编号,"why":"对本人有何分量或与什么形成对照"}]}，最多12项，允许空数组。不要写正文。',
+              userPrompt: jsonEncode(input),
+              maxTokens: 1400,
+              retryTransientFailures: false));
+          if (result is! Map || result['picks'] is! List)
+            throw const FormatException();
+          final used = <int>{};
+          for (final item
+              in (result['picks'] as List).whereType<Map>().take(12)) {
+            final id = item['id'], why = item['why'];
+            if (id is! int ||
+                id < start ||
+                id >= i ||
+                !used.add(id) ||
+                why is! String ||
+                why.trim().isEmpty) continue;
+            byWindow.putIfAbsent(window.key, () => []).add((
+              entry: rows[id].entry,
+              text: rows[id].text,
+              why: String.fromCharCodes(why.runes.take(120)),
+              rank: used.length
+            ));
+          }
+        } on Exception {
+          failures++;
+        }
+      }
+    }
+    // Interleave quarters and batches, so January cannot exhaust the budget.
+    for (final rows in byWindow.values) {
+      rows.sort((a, b) => a.rank.compareTo(b.rank));
+    }
+    var remaining = yearly ? 26000 : 14000;
+    for (var i = 0; byWindow.values.any((r) => r.length > i); i++) {
+      for (final rows in byWindow.values) {
+        if (i >= rows.length || picks.length >= (yearly ? 48 : 20)) continue;
+        final row = rows[i];
+        if (row.text.length > remaining) continue;
+        remaining -= row.text.length;
+        picks['D${picks.length + 1}'] =
+            (entry: row.entry, text: row.text, why: row.why);
+        priorities.add(PeriodEditor.identity(row.text));
+      }
+    }
+    editor.notes.add(
+        '原文初筛 ${entries.length} 篇，去重后 $unique 段，$batches 批，失败 $failures 批，保留 ${picks.length} 个重点候选');
+  }
+
+  List<Map<String, Object>> get material => [
+        for (final row in picks.entries)
+          {
+            ...editor.scene(row.value.text, row.value.entry.dayKey),
+            'ref': row.key,
+            'why': row.value.why
+          }
+      ];
+
+  /// Ask the author to assess actual prose, not the number of attached
+  /// references. A cited diary may contain several unrelated scenes.
+  Future<void> fill(List<PeriodPassage> parts) async {
+    if (picks.isEmpty || parts.isEmpty) return;
+    final body = parts.map((p) => p.text).join('\n\n');
+    if (body.runes.length >= editor.ceiling) return;
+    try {
+      final response = jsonDecode(await editor.client.completeJson(
+          systemPrompt: '拾年重要经历复查。$narrativeVoice ${PeriodEditor.rules} ${editor.lengthGuide} '
+              '对照整篇草稿、提纲和独立选出的重点原文，检查有没有漏掉影响后续选择的重要事、人物、持续投入或转折。'
+              '每个补段只讲一个发现。若两幕之间没有具体联系，挑更重要的一幕写出它如何改变全文的理解。不要并列无关的经历。只为真正缺失的发现写完整自然段。相似材料合并，正文已有的不要改写。小事仅在能改变理解时带入，宁缺毋滥。不用每条都提。'
+              '第二人称，写出这件事的分量和前后呼应。可写有据可查的具体场景，也可引用「原文短句」。直引须逐字准确。只用本段 refs 的原文，why 和提纲不能作证。'
+              '返回 JSON {"additions":[{"after":草稿段落整数索引,"refs":["D1"],"text":"完整段落"}]}。没有遗漏返回空数组。',
+          userPrompt: jsonEncode({
+            'outline': editor.outline,
+            'candidates': material,
+            'draft': [
+              for (final (i, p) in parts.indexed) {'index': i, 'text': p.text}
+            ]
+          }),
+          maxTokens: yearly ? 4500 : 2400,
+          retryTransientFailures: false));
+      if (response is! Map || response['additions'] is! List)
+        throw const FormatException();
+      final added = <int, List<PeriodPassage>>{};
+      final used = <String>{};
+      for (final row in (response['additions'] as List).whereType<Map>()) {
+        final index = row['after'], text = row['text'], refs = row['refs'];
+        if (index is! int ||
+            index < 0 ||
+            index >= parts.length ||
+            text is! String ||
+            text.trim().isEmpty ||
+            refs is! List ||
+            refs.isEmpty ||
+            refs.any((id) => !picks.containsKey(id) || used.contains(id)))
+          continue;
+        final sources = [for (final id in refs.toSet()) picks[id]!];
+        final quotes = RegExp('「([^」]+)」|“([^”]+)”')
+            .allMatches(text)
+            .map((m) => m[1] ?? m[2]!)
+            .toList();
+        // The validated refs anchor a paraphrase even without inline quotes.
+        if (quotes.any((q) => !sources.any((s) => s.text.contains(q))))
+          continue;
+        used.addAll(refs.cast<String>());
+        added.putIfAbsent(index, () => []).add(PeriodPassage(
+                text: text.trim(),
+                entryIds: sources.map((s) => s.entry.id).toSet().toList(),
+                direction: 'observing',
+                evidenceLevel: 'inferred',
+                directSources: [
+                  for (final s in sources)
+                    ThreadEvidence.anchor(s.entry, s.text, ThreadIncrement.none,
+                        '分批选材原文', DateTime.now(),
+                        role: yearly
+                            ? EvidenceRole.historicalComparison
+                            : EvidenceRole.dayObservation)
+                ]));
+      }
+      for (final i in added.keys.toList()..sort((a, b) => b.compareTo(a))) {
+        parts.insertAll(i + 1, added[i]!);
+      }
+      editor.notes.add('整篇查漏补写 ${added.values.expand((e) => e).length} 段');
+    } on Exception {
+      editor.notes.add('查漏未完成，保留已写段落');
+    }
+  }
+}

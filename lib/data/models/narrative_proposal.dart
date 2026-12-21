@@ -55,7 +55,8 @@ class NarrativeProposal {
         claim.trim().isEmpty ||
         sortedIds.isEmpty ||
         sources.isEmpty ||
-        !isQuestion(question)) {
+        !(isQuestion(question) ||
+            ((scope.startsWith('day:') || scope.startsWith('month:') || scope.startsWith('year:') || scope == 'profile') && question.isEmpty))) {
       throw const FormatException('提案需要可核对的线索、证据和一个裁决问句');
     }
     return NarrativeProposal(
@@ -81,6 +82,23 @@ class NarrativeProposal {
   final String? evidenceBoundary;
   final bool noCounterFound;
   final List<NarrativeSilenceRange> silenceRanges;
+
+  NarrativeProposal withQuestion(String value) => revised(question: value);
+
+  NarrativeProposal revised({String? claim, String? question, List<ThreadEvidence>? sources}) => NarrativeProposal(
+        id: id,
+        claim: claim ?? this.claim,
+        question: question ?? this.question,
+        threadIds: threadIds,
+        sources: sources ?? this.sources,
+        counterEvidenceIds: counterEvidenceIds,
+        hypothesisKey: hypothesisKey,
+        priorVerdicts: priorVerdicts,
+        evidenceBoundary: evidenceBoundary,
+        noCounterFound: noCounterFound,
+        silenceRanges: silenceRanges,
+      );
+
   String? get counterSearchNote =>
       noCounterFound ? '在这次能核对的日记里没有找到反例。其他情境仍可能有不同的经历。' : null;
 
@@ -164,12 +182,19 @@ class NarrativeProposal {
   Map<String, Object?> toJson() => {
         'proposal_id': id,
         'claim': claim,
-        'verdict_question': question,
+        if (question.isNotEmpty) 'verdict_question': question,
         'thread_ids': threadIds,
         if (hypothesisKey != null) 'hypothesis_key': hypothesisKey,
         if (priorVerdicts.isNotEmpty)
           'prior_verdicts': priorVerdicts.map((item) => item.toJson()).toList(),
-        'evidence': sources.map((item) => item.toJson()).toList(),
+        'evidence': sources.map((item) {
+          final json = item.toJson();
+          if (item.role != null && item.increment == ThreadIncrement.none) {
+            json.remove('increment_type');
+            json['kind'] = 'citation';
+          }
+          return json;
+        }).toList(),
         if (counterEvidenceIds.isNotEmpty)
           'counter_evidence_ids': counterEvidenceIds.toList(),
         if (evidenceBoundary != null) ...{
@@ -186,7 +211,7 @@ class NarrativeProposal {
       return NarrativeProposal(
         id: value['proposal_id'] as String,
         claim: value['claim'] as String,
-        question: value['verdict_question'] as String,
+        question: value['verdict_question'] as String? ?? '',
         threadIds: List<String>.from(value['thread_ids'] as List),
         hypothesisKey: value['hypothesis_key'] as String?,
         evidenceBoundary: value['evidence_boundary'] as String?,

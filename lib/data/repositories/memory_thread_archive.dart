@@ -379,6 +379,11 @@ class MemoryThreadArchive {
     required DateTime asOf,
     Set<String>? sourceIds,
     Set<String>? threadIds,
+    Set<String> excludedEntryIds = const {},
+    DiaryEntry? throughEntry,
+    bool includeThroughEntry = true,
+    bool includeRepeatedScenes = false,
+    Iterable<ThreadObservation> additionalObservations = const [],
   }) async {
     final storage = await diaries.synchronizationStorage();
     final keys = sourceIds == null
@@ -388,11 +393,23 @@ class MemoryThreadArchive {
     final observations = [
       for (final row in rows.entries)
         for (final item in _decodeObservations(row.value))
-          if ((threadIds == null || threadIds.contains(item.threadId)) &&
+          if (!excludedEntryIds.contains(item.evidence.entryId) &&
+              (threadIds == null || threadIds.contains(item.threadId) ||
+                  (includeRepeatedScenes && throughEntry != null &&
+                      item.evidence.quote.runes.length >= 12 &&
+                      throughEntry.content.contains(item.evidence.quote))) &&
               !dayAfter(item.evidence.date, asOf) &&
               item.evidence.entryId == row.key.substring(_observations.length))
             item,
     ];
+    if (additionalObservations.isNotEmpty) {
+      final stored = observations.map((item) => (item.threadId, item.evidence.entryId)).toSet();
+      observations.addAll(additionalObservations.where((item) =>
+          !excludedEntryIds.contains(item.evidence.entryId) &&
+          (threadIds == null || threadIds.contains(item.threadId)) &&
+          !dayAfter(item.evidence.date, asOf) &&
+          stored.add((item.threadId, item.evidence.entryId))));
+    }
     final currentEntries = {
       for (final entry in await diaries.getEntriesByIds(
           observations.map((item) => item.evidence.entryId).toSet()))
@@ -401,9 +418,16 @@ class MemoryThreadArchive {
     final byThread = <String, List<ThreadObservation>>{};
     final byEntry = <String, Set<String>>{};
     for (final item in observations) {
+      final source = currentEntries[item.evidence.entryId];
       if (item.evidence.increment == ThreadIncrement.none ||
-          !item.evidence.matches(currentEntries[item.evidence.entryId])) {
+          !item.evidence.matches(source)) {
         continue;
+      }
+      if (throughEntry != null && source!.dayKey == throughEntry.dayKey) {
+        final order = DiaryRepository.compareWithinDay(
+            source.firstSavedAt ?? source.createdAt, source.id,
+            throughEntry.firstSavedAt ?? throughEntry.createdAt, throughEntry.id);
+        if (order > 0 || (order == 0 && !includeThroughEntry)) continue;
       }
       byThread.putIfAbsent(item.threadId, () => []).add(item);
       byEntry.putIfAbsent(item.evidence.entryId, () => {}).add(item.threadId);

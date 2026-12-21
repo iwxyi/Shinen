@@ -10,7 +10,10 @@ import 'package:trace_stone/features/diary/presentation/diary_edit_page.dart';
 import 'flutter_test_config.dart' show TestDiaryStorage;
 
 DiaryEntry _entry(int day, int hour, String content,
-        {String id = 'diary', DateTime? updatedAt}) =>
+        {String id = 'diary',
+        DateTime? updatedAt,
+        String location = '',
+        String weather = ''}) =>
     DiaryEntry(
       id: id,
       date: DateTime(2026, 12, 18),
@@ -18,8 +21,8 @@ DiaryEntry _entry(int day, int hour, String content,
       updatedAt: updatedAt ?? DateTime(2026, 12, day, hour),
       title: '日记标题',
       content: content,
-      location: '',
-      weather: '',
+      location: location,
+      weather: weather,
       temperature: null,
     );
 
@@ -154,12 +157,18 @@ void main() {
     const id = 'history-in-reader';
     final now = DateTime.now();
     await repository.saveEntry(_entry(20, 12, '当前的正文',
-        id: id, updatedAt: DateTime(now.year, now.month, now.day)));
+        id: id,
+        updatedAt: DateTime(now.year, now.month, now.day),
+        location: '未选择地点',
+        weather: '天气'));
     await repository.saveBeforeAiRepair(_entry(20, 11, '修复之前的正文', id: id));
     await tester.pumpWidget(const MaterialApp(
       home: DiaryEditPage(entryId: id),
     ));
     await tester.pumpAndSettle();
+    expect(find.text('未选择地点'), findsNothing);
+    expect(find.text('地点'), findsNothing);
+    expect(find.text('天气'), findsNothing);
     Future<void> openHistory() async {
       await tester.tap(find.byTooltip('更多'));
       await tester.pumpAndSettle();
@@ -188,10 +197,13 @@ void main() {
 
     await tester.tap(find.byType(FloatingActionButton));
     await tester.pumpAndSettle();
+    expect(find.text('地点'), findsOneWidget);
+    expect(find.text('天气'), findsOneWidget);
     final body = find.byWidgetPredicate(
         (widget) => widget is EditableText && widget.maxLines == null);
     expect(tester.widget<EditableText>(body).controller.text, '修复之前的正文');
-    await tester.tap(find.text('完成'));
+    expect(find.text('完成'), findsNothing);
+    await tester.tap(find.byTooltip('返回'));
     await tester.pumpAndSettle();
     expect((await repository.listVersions(id)).length, 1);
     expect(find.text('修复之前的正文'), findsOneWidget);
@@ -199,7 +211,9 @@ void main() {
     await tester.tap(find.byType(FloatingActionButton));
     await tester.pumpAndSettle();
     await tester.enterText(body, '从旧版本改写的正文');
-    await tester.tap(find.text('完成'));
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存'));
     for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.runAsync(

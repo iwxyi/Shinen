@@ -122,6 +122,8 @@ flutter run -d chrome  # Web 开发版
 
 首次在 macOS 构建需要 Xcode 和 CocoaPods。`macos/` 与 `windows/` 是各平台工程，均属于项目代码。
 
+需要让 Agent 访问运行中的拾年时，可在开发者模式中连接[本机 MCP 桥接](docs/LOCAL_MCP.md)。
+
 ### Web 发布构建与 AI 队列
 
 Web 队列将日记分段、本地摘要、本地向量和队列耗时统计放在独立 Web Worker 中执行，页面主线程负责界面、存储访问和网络请求。发布构建前需要先编译 Worker：

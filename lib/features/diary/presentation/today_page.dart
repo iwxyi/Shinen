@@ -8,15 +8,17 @@ import 'package:flutter/services.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
+import '../../../core/widgets/simple_markdown_text.dart';
 import 'diary_edit_page.dart';
 import 'diary_preview_dialog.dart';
+import '../../../data/models/narrative_proposal.dart';
 import 'diary_surface_transition.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/animated_queue_progress.dart';
-import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_entry.dart';
+import 'diary_color_picker.dart';
 import '../../../data/utils/diary_queue_display.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/period_summary.dart';
@@ -233,7 +235,7 @@ class _TodayPageState extends State<TodayPage> {
             ? null
             : DiaryReadingSequence(
                 entryId,
-                entries.map((entry) => entry.id).toList(),
+                entries.reversed.map((entry) => entry.id).toList(),
                 onEntryEdited: () {
                   if (mounted) unawaited(_runQueuedAnalysis());
                 },
@@ -335,7 +337,8 @@ class _TodayPageState extends State<TodayPage> {
     final insight = await insightRepository.getInsight(entry.id);
     final summary = await const EntrySummaryRepository().getSummary(entry.id);
     final proposal = summary?.dayProposal;
-    final verified = summary?.hasVerifiedDayNarrative(entry) ?? false;
+    final verified = await const EntrySummaryRepository()
+        .verifyDayNarrative(summary, entry, diaries: repository);
     final replaced = verified &&
         (await const MemoryRepository()
                 .threads(diaries: repository)
@@ -345,9 +348,13 @@ class _TodayPageState extends State<TodayPage> {
     return _AnalysisData(
       status: status,
       insight: insight,
+      proposal: verified && !replaced ? proposal : null,
       relatedEntries: proposal != null && (!verified || replaced)
           ? const []
-          : await RelatedDiaryList.load(insight, repository),
+          : await RelatedDiaryList.load(insight, repository,
+              referencedIds:
+                  proposal?.sources.map((item) => item.entryId) ?? const [],
+              currentId: entry.id),
       text: verified && !replaced
           ? summary!.dayAnalysisText
           : proposal != null
@@ -375,9 +382,11 @@ class _TodayPageState extends State<TodayPage> {
       for (final job in queue?.jobs ?? await queueRepository.listJobs())
         job.id: job,
     };
+    final ignored = await queueRepository.ignoredDiaryIds(jobs: jobs.values.toList());
     final months = <String, _PeriodScope>{};
     final years = <String, _PeriodScope>{};
     for (final item in entries.entries) {
+      if (ignored.contains(item.key)) continue;
       final date = DateTime.parse(item.value);
       final monthId = PeriodSummaryRepository.monthId(date);
       months
@@ -698,19 +707,13 @@ class _TodayPageState extends State<TodayPage> {
       builder: (context, snapshot) {
         if (resultOnly) {
           final status = snapshot.data?.status;
-          if (status?.state == DiaryAnalysisState.failed ||
-              status?.state == DiaryAnalysisState.incomplete) {
-            return _AnalysisErrorCard(message: status?.message ?? '分析未完成');
+          if (status?.state != DiaryAnalysisState.failed &&
+              status?.state != DiaryAnalysisState.incomplete &&
+              (snapshot.data?.insight == null ||
+                  status?.state == DiaryAnalysisState.analyzing ||
+                  status?.state == DiaryAnalysisState.queued)) {
+            return const SizedBox.shrink();
           }
-          final insight = snapshot.data?.insight;
-          return insight == null ||
-                  status?.state == DiaryAnalysisState.analyzing
-              ? const SizedBox.shrink()
-              : _AnalysisResultCard(
-                  insight: insight,
-                  text: snapshot.data!.text,
-                  relatedEntries: snapshot.data!.relatedEntries,
-                  developerModeFuture: _developerModeFuture);
         }
         return _TodayAnalysisCard(
           entry: entry,
@@ -843,11 +846,13 @@ class _AnalysisData {
       {required this.status,
       required this.insight,
       required this.text,
+      this.proposal,
       required this.relatedEntries});
 
   final DiaryAnalysisStatus? status;
   final DiaryInsight? insight;
   final String text;
+  final NarrativeProposal? proposal;
   final List<DiaryEntry> relatedEntries;
 }
 
@@ -1338,7 +1343,8 @@ class _TodayTitle extends StatelessWidget {
 }
 
 class _DiaryPreviewCard extends StatelessWidget {
-  const _DiaryPreviewCard({super.key, required this.entry, required this.onTap});
+  const _DiaryPreviewCard(
+      {super.key, required this.entry, required this.onTap});
 
   final DiaryEntry entry;
   final ValueChanged<BuildContext> onTap;
@@ -1348,6 +1354,7 @@ class _DiaryPreviewCard extends StatelessWidget {
     final theme = Theme.of(context);
     final title = entry.title;
     return _HomeCard(
+      color: diaryBackground(context, entry.backgroundColor),
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1415,7 +1422,7 @@ class _AiQueueCardState extends State<_AiQueueCard> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final jobs = snapshot.jobs;
+    final jobs = snapshot.jobs.where((job) => job.state != AiAnalysisJobState.ignored).toList();
     final job = snapshot.currentJob ?? jobs.where((j) => j.canRun).firstOrNull;
     final runningJobs = snapshot.runningJobs;
     final running = AiAnalysisQueueRunner.isRunning || runningJobs.isNotEmpty;
@@ -1569,6 +1576,7 @@ class _AiQueueCardState extends State<_AiQueueCard> {
               child: const Text('查看整理详情 →'))),
       if (developerMode)
         ExpansionTile(
+            key: const PageStorageKey('today-queue-diagnostics'),
             tilePadding: EdgeInsets.zero,
             title: Text('开发者队列诊断', style: theme.textTheme.bodySmall),
             children: [
@@ -1786,16 +1794,19 @@ class _TodayAnalysisCard extends StatelessWidget {
     if (status?.state == DiaryAnalysisState.queued) {
       return const _AnalysisEmptyCard(message: '等待整理');
     }
-    if (status?.state == DiaryAnalysisState.failed ||
-        status?.state == DiaryAnalysisState.incomplete) {
+    final failed = status?.state == DiaryAnalysisState.failed ||
+        status?.state == DiaryAnalysisState.incomplete;
+    if (failed && (insight == null || data?.proposal == null)) {
       return _AnalysisErrorCard(message: status?.message ?? '分析未完成');
     }
     if (insight == null) return const _AnalysisEmptyCard();
     return _AnalysisResultCard(
       insight: insight,
       text: data!.text,
+      proposal: data!.proposal,
       relatedEntries: data!.relatedEntries,
       developerModeFuture: developerModeFuture,
+      failureMessage: failed ? status?.message ?? '分析未完成' : null,
     );
   }
 }
@@ -1904,14 +1915,18 @@ class _AnalysisResultCard extends StatelessWidget {
   const _AnalysisResultCard({
     required this.insight,
     required this.text,
+    this.proposal,
     required this.relatedEntries,
     required this.developerModeFuture,
+    this.failureMessage,
   });
 
   final DiaryInsight insight;
   final String text;
+  final NarrativeProposal? proposal;
   final List<DiaryEntry> relatedEntries;
   final Future<bool> developerModeFuture;
+  final String? failureMessage;
 
   @override
   Widget build(BuildContext context) {
@@ -1919,10 +1934,11 @@ class _AnalysisResultCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text('今日日记分析',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 10),
-          SimpleMarkdownText(
+          if (failureMessage case final message?) ...[
+            Text(message),
+            const SizedBox(height: 12),
+          ],
+          SimpleMarkdownText.boldOnly(
             text: text,
             emptyText: '这篇日记暂时没有可核对的分析。',
           ),
@@ -2061,10 +2077,11 @@ class _UpdateDebugGroup extends StatelessWidget {
 }
 
 class _HomeCard extends StatelessWidget {
-  const _HomeCard({required this.child, this.onTap});
+  const _HomeCard({required this.child, this.onTap, this.color});
 
   final Widget child;
   final ValueChanged<BuildContext>? onTap;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
@@ -2072,7 +2089,7 @@ class _HomeCard extends StatelessWidget {
     final shinen = theme.shinenColors;
     return Card(
       elevation: theme.cardTheme.elevation ?? 0,
-      color: theme.cardTheme.color,
+      color: color ?? theme.cardTheme.color,
       clipBehavior: Clip.antiAlias,
       shape: theme.cardTheme.shape ??
           RoundedRectangleBorder(

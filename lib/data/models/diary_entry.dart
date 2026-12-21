@@ -1,4 +1,7 @@
 import 'diary_attachment.dart';
+import 'diary_topic.dart';
+
+enum DiaryColor { none, rose, apricot, honey, mint, teal, blue, lavender, sand }
 
 class DiaryEntry {
   const DiaryEntry({
@@ -14,6 +17,8 @@ class DiaryEntry {
     required this.updatedAt,
     this.locationDetails = const {},
     this.attachments = const [],
+    this.backgroundColor = DiaryColor.none,
+    this.colorUpdatedAt,
   });
 
   final String id;
@@ -30,7 +35,8 @@ class DiaryEntry {
   final DateTime updatedAt;
   final Map<String, dynamic> locationDetails;
   final List<DiaryAttachment> attachments;
-
+  final DiaryColor backgroundColor;
+  final DateTime? colorUpdatedAt;
   String get dayKey => dateKey(date);
 
   List<String> get _nonEmptyLines => content
@@ -69,6 +75,10 @@ class DiaryEntry {
         'weather': weather,
         'temperature': temperature,
         'updatedAt': updatedAt.toIso8601String(),
+        if (backgroundColor != DiaryColor.none)
+          'backgroundColor': backgroundColor.name,
+        if (colorUpdatedAt case final time?)
+          'colorUpdatedAt': time.toIso8601String(),
         'locationDetails': locationDetails,
         'attachments':
             attachments.map((attachment) => attachment.toJson()).toList(),
@@ -85,7 +95,8 @@ class DiaryEntry {
       createdAt:
           DateTime.tryParse(json['createdAt'] as String? ?? '') ?? updatedAt,
       firstSavedAt: DateTime.tryParse(json['firstSavedAt'] as String? ?? ''),
-      content: json['content'] as String? ?? '',
+      content: DiaryTopic.migrateLegacy(
+          json['content'] as String? ?? '', json['topics']),
       title: (json['title'] as String?)?.trim().isNotEmpty == true
           ? (json['title'] as String).trim()
           : null,
@@ -93,6 +104,12 @@ class DiaryEntry {
       weather: json['weather'] as String? ?? '天气',
       temperature: json['temperature'] as String?,
       updatedAt: updatedAt,
+      backgroundColor: DiaryColor.values
+              .where((color) => color.name == json['backgroundColor'])
+              .firstOrNull ??
+          DiaryColor.none,
+      colorUpdatedAt:
+          DateTime.tryParse(json['colorUpdatedAt']?.toString() ?? ''),
       locationDetails: json['locationDetails'] is Map
           ? Map<String, dynamic>.from(json['locationDetails'] as Map)
           : const {},

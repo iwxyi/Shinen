@@ -8,11 +8,13 @@ class AppLockGate extends StatefulWidget {
   const AppLockGate({
     super.key,
     required this.child,
+    this.onUnlocked,
     this.repository = const AppLockRepository(),
     this.authenticator = const LocalAppLockAuthenticator(),
   });
 
   final Widget child;
+  final VoidCallback? onUnlocked;
   final AppLockRepository repository;
   final AppLockAuthenticator authenticator;
 
@@ -29,6 +31,14 @@ class AppLockGateState extends State<AppLockGate> {
   bool _authenticating = false;
   String _error = '';
   DateTime? _backgroundedAt;
+
+  bool get allowsLocalBridge =>
+      !_loading &&
+      !_locked &&
+      (!_settings.enabled ||
+          _backgroundedAt == null ||
+          DateTime.now().difference(_backgroundedAt!).inSeconds <
+              _settings.requireAfterSeconds);
 
   @override
   void initState() {
@@ -48,6 +58,7 @@ class AppLockGateState extends State<AppLockGate> {
         _locked = true;
       }
     });
+    if (allowsLocalBridge) widget.onUnlocked?.call();
   }
 
   void markBackgrounded(DateTime now) {
@@ -59,6 +70,7 @@ class AppLockGateState extends State<AppLockGate> {
     final settings = _settings;
     if (!settings.enabled) return;
     final backgroundedAt = _backgroundedAt;
+    _backgroundedAt = null;
     if (backgroundedAt == null) {
       setState(() => _locked = true);
       return;
@@ -82,6 +94,7 @@ class AppLockGateState extends State<AppLockGate> {
       _locked = !ok;
       _error = ok ? '' : '没有完成系统认证';
     });
+    if (ok) widget.onUnlocked?.call();
   }
 
   Future<void> _unlockWithSecret(String secret) async {
@@ -97,6 +110,7 @@ class AppLockGateState extends State<AppLockGate> {
       _locked = !ok;
       _error = ok ? '' : '密码不正确';
     });
+    if (ok) widget.onUnlocked?.call();
   }
 
   @override

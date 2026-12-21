@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../data/models/ai_analysis_job.dart';
+import '../constants/retry_backoff.dart';
 
 class AiQueueRetryCountdown extends StatefulWidget {
   const AiQueueRetryCountdown({super.key, required this.job});
@@ -50,16 +51,21 @@ class _AiQueueRetryCountdownState extends State<AiQueueRetryCountdown> {
     if (retryAt == null) return const SizedBox.shrink();
     final milliseconds = retryAt.difference(DateTime.now()).inMilliseconds;
     final seconds = (milliseconds / 1000).ceil();
-    final countdown = seconds <= 0
-        ? '即将继续'
-        : seconds >= 60
-            ? '等待 ${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}'
-            : '等待 $seconds 秒';
+    final remaining = Duration(seconds: seconds);
+    final countdown = switch (seconds) {
+      <= 0 => '即将继续',
+      >= 3600 => '等待 ${remaining.inHours} 小时 ${remaining.inMinutes % 60} 分钟',
+      >= 60 =>
+        '等待 ${remaining.inMinutes}:${(seconds % 60).toString().padLeft(2, '0')}',
+      _ => '等待 $seconds 秒',
+    };
     final attempt = widget.job.retryCount;
     final label =
         attempt == 0 || widget.job.lastError?.startsWith('上次任务中断') == true
             ? '等待恢复'
-            : '自动重试 $attempt/${AiAnalysisJob.maxAutomaticRetries}';
+            : attempt <= RetryBackoff.quickAttemptCount
+                ? '自动重试 $attempt/${RetryBackoff.quickAttemptCount}'
+                : '定时重试 · 第 $attempt 次';
     final time = TimeOfDay.fromDateTime(retryAt.toLocal()).format(context);
     return Text('$label · $countdown · 下次尝试 $time');
   }

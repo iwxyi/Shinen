@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart' as raw_preferences;
 import '../models/ai_embedding.dart';
 import '../models/diary_entry.dart';
 import '../models/diary_version.dart';
+import '../models/diary_topic.dart';
 import '../models/period_summary.dart';
 import '../services/ai_queue_storage.dart';
 import '../models/diary_analysis_status.dart';
@@ -19,6 +20,7 @@ import 'ai_retrieval_trace_repository.dart';
 import 'diary_change_bus.dart';
 import 'diary_media_repository.dart';
 import 'diary_media_store.dart';
+import 'diary_sample_scope.dart';
 import 'diary_storage.dart';
 import 'diary_storage_migration.dart';
 import 'entry_summary_repository.dart';
@@ -54,6 +56,7 @@ class DiaryRepository {
 
   Future<DiaryStorage> _storage() async {
     if (_injectedStorage case final storage?) return storage;
+    if (DiarySampleScope.current case final sample?) return sample.storage;
     final opening = _openingStorage ??= _openMigratedStorage();
     try {
       return await opening;
@@ -74,13 +77,24 @@ class DiaryRepository {
   Future<DiaryStorage> synchronizationStorage() => _storage();
 
   Future<void> saveEntry(DiaryEntry entry,
-      {bool notify = true, bool editingHistoricalVersion = false}) =>
-      _saveEntry(entry,
-          notify: notify, editingHistoricalVersion: editingHistoricalVersion);
+      {bool notify = true,
+      DateTime? expectedRevision,
+      bool preserveManualMetadata = false,
+      bool editingHistoricalVersion = false}) async {
+    await _saveEntry(entry,
+        notify: notify,
+        expectedRevision: expectedRevision,
+        preserveManualMetadata: preserveManualMetadata,
+        editingHistoricalVersion: editingHistoricalVersion);
+  }
 
-  Future<void> _saveEntry(DiaryEntry entry,
-      {required bool notify,
-      required bool editingHistoricalVersion,
+  Future<bool> createEntryIfAbsent(DiaryEntry entry) =>
+      _saveEntry(entry, notify: true, createIfAbsent: true);
+
+  Future<bool> _saveEntry(DiaryEntry entry,
+      {required bool notify, DateTime? expectedRevision,
+      bool createIfAbsent = false, bool preserveManualMetadata = false,
+      bool editingHistoricalVersion = false,
       int writeRetries = 2}) async {
     final prefs = await _storage();
     final key = '$_entryPrefix${entry.id}';
@@ -88,12 +102,23 @@ class DiaryRepository {
     final previous = previousRaw == null
         ? null
         : DiaryEntry.fromJson(jsonDecode(previousRaw) as Map<String, dynamic>);
+    final json = entry.toJson();
+    if (preserveManualMetadata && previous != null) {
+      if (previous.backgroundColor == DiaryColor.none) {
+        json.remove('backgroundColor');
+      } else {
+        json['backgroundColor'] = previous.backgroundColor.name;
+      }
+      if (previous.colorUpdatedAt case final time?) {
+        json['colorUpdatedAt'] = time.toIso8601String();
+      }
+    }
     final changes = {
-      key: jsonEncode(entry.toJson()),
+      key: jsonEncode(json),
       '$_recoveryPrefix${entry.id}': null,
     };
     final expected = {key: previousRaw};
-    if (previous != null &&
+    if (!createIfAbsent && previous != null &&
         (editingHistoricalVersion ||
             (entry.updatedAt.isAfter(previous.updatedAt) &&
                 _editDay(previous.updatedAt) != _editDay(entry.updatedAt)))) {
@@ -106,12 +131,22 @@ class DiaryRepository {
         changes[versionKey] = jsonEncode(version.toJson());
       }
     }
-    if (!await prefs.compareAndWrite(expected, changes)) {
-      if (writeRetries == 0) {
+    if (createIfAbsent) {
+      if (!await prefs.compareAndWrite(
+          {key: null, '$_trashPrefix${entry.id}': null}, changes)) {
+        return false;
+      }
+    } else if (expectedRevision != null &&
+        (previous == null ||
+            !previous.updatedAt.isAtSameMomentAs(expectedRevision))) {
+      throw StateError('日记已被修改，请重新读取');
+    } else if (!await prefs.compareAndWrite(expected, changes)) {
+      if (expectedRevision != null || writeRetries == 0) {
         throw StateError('日记已被修改，请重新读取');
       }
       return _saveEntry(entry,
           notify: notify,
+          preserveManualMetadata: preserveManualMetadata,
           editingHistoricalVersion: editingHistoricalVersion,
           writeRetries: writeRetries - 1);
     }
@@ -131,6 +166,7 @@ class DiaryRepository {
     } else {
       DiaryChangeBus.requestSync();
     }
+    return true;
   }
 
   static String _versionKeys(String id) =>
@@ -261,6 +297,49 @@ class DiaryRepository {
     }
   }
 
+  Future<List<DiaryEntry>> searchTopic(String value) async {
+    final topic = DiaryTopic.normalizeQuery(value).toLowerCase();
+    if (topic.isEmpty) return const [];
+    final matches = <DiaryEntry>[];
+    await for (final page in scanEntries()) {
+      matches.addAll(page.where(
+        (entry) => DiaryTopic.contains(entry.content, topic),
+      ));
+    }
+    matches.sort((a, b) => b.date.compareTo(a.date));
+    return matches;
+  }
+
+  Future<void> setBackgroundColor(Iterable<String> ids, DiaryColor color) async {
+    final keys = ids.map((id) => '$_entryPrefix$id').toSet();
+    if (keys.isEmpty) return;
+    final storage = await _storage();
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final records = await storage.readMany(keys);
+      final expected = <String, String?>{};
+      final changes = <String, String?>{};
+      final now = DateTime.now().toIso8601String();
+      for (final item in records.entries) {
+        final json = jsonDecode(item.value) as Map<String, dynamic>;
+        if ((json['backgroundColor'] ?? DiaryColor.none.name) == color.name) continue;
+        expected[item.key] = item.value;
+        if (color == DiaryColor.none) {
+          json.remove('backgroundColor');
+        } else {
+          json['backgroundColor'] = color.name;
+        }
+        json['colorUpdatedAt'] = now;
+        changes[item.key] = jsonEncode(json);
+      }
+      if (changes.isEmpty) return;
+      if (await storage.compareAndWrite(expected, changes)) {
+        DiaryChangeBus.bump();
+        return;
+      }
+    }
+    throw StateError('日记正在更新，请重试');
+  }
+
   Future<void> saveImportedEntries(List<DiaryEntry> entries) async {
     if (entries.isEmpty) return;
     final prefs = await _storage();
@@ -362,8 +441,13 @@ class DiaryRepository {
     return encodeDiaryExport(records, format, exportedAt);
   }
 
-  Future<Map<String, String>> listEntryDates() async {
-    return (await _storage()).dates('0000-01-01', '9999-12-32');
+  Future<Map<String, String>> listEntryDates({DateTime? from, DateTime? through}) async {
+    return (await _storage()).dates(
+      from == null ? '0000-01-01' : DiaryEntry.dateKey(from),
+      through == null || DiaryEntry.dateKey(through) == '9999-12-31'
+          ? '9999-12-32'
+          : DiaryEntry.dateKey(DateTime(through.year, through.month, through.day + 1)),
+    );
   }
 
   Future<Map<String, DiaryEntryOrder>> entryOrder(List<String> ids) async {
@@ -383,6 +467,27 @@ class DiaryRepository {
         if (dates[id] case final day?)
           id: (day: day, createdAt: creationTimes[id]),
     };
+  }
+
+  Future<List<String>> chronologicalIds(Map<String, String> dates) async {
+    final ids = dates.keys.toList();
+    final sharedDays = entriesOnSharedDays(ids, dates);
+    final times = {
+      if (sharedDays.isNotEmpty)
+        for (final entry in await getEntriesByIds(sharedDays))
+          entry.id: entry.createdAt,
+    };
+    return ids..sort((a, b) {
+        final day = dates[a]!.compareTo(dates[b]!);
+        if (day != 0) return day;
+        final first = times[a];
+        final second = times[b];
+        if (first == null || second == null) {
+          if (first == second) return a.compareTo(b);
+          return first == null ? -1 : 1;
+        }
+        return compareWithinDay(first, a, second, b);
+      });
   }
 
   Future<Map<String, String>> entryDatesForMonth(DateTime month) async {
@@ -498,22 +603,33 @@ class DiaryRepository {
     await _storage();
   }
 
-  Future<void> moveToTrash(String id) => AiQueueStorage.run(() async {
+  Future<void> moveToTrash(String id, {DateTime? expectedRevision}) =>
+      AiQueueStorage.run(() async {
         final prefs = await _storage();
-        final raw = await prefs.read('$_entryPrefix$id');
-        if (raw == null) return;
+        final key = '$_entryPrefix$id';
+        final raw = await prefs.read(key);
+        if (raw == null) {
+          if (expectedRevision != null) throw StateError('日记已被移除');
+          return;
+        }
+        final deletedEntry =
+            DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
         final deletedAt = DateTime.now();
         final trashPayload = {
           'entry': jsonDecode(raw),
           'deletedAt': deletedAt.toIso8601String(),
         };
-        await prefs.write({
+        final changes = {
           '$_trashPrefix$id': jsonEncode(trashPayload),
-          '$_entryPrefix$id': null,
+          key: null,
           '$_recoveryPrefix$id': null,
-        });
-        final deletedEntry =
-            DiaryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+        };
+        if (expectedRevision == null) {
+          await prefs.write(changes);
+        } else if (!deletedEntry.updatedAt.isAtSameMomentAs(expectedRevision) ||
+            !await prefs.compareAndWrite({key: raw}, changes)) {
+          throw StateError('日记已被修改，请重新读取');
+        }
         await _stopAiQueueForTrashedEntry(id);
         await _markPeriodSummaryChanged(deletedEntry);
         await _reconcilePeriodJobsAfterRemoval(deletedEntry);

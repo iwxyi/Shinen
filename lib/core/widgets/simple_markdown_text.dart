@@ -5,14 +5,22 @@ class SimpleMarkdownText extends StatelessWidget {
     super.key,
     required this.text,
     this.emptyText = '',
-  });
+  }) : boldOnly = false;
+
+  const SimpleMarkdownText.boldOnly({
+    super.key,
+    required this.text,
+    this.emptyText = '',
+  }) : boldOnly = true;
 
   final String text;
   final String emptyText;
+  final bool boldOnly;
 
   @override
   Widget build(BuildContext context) {
     final value = text.trim().isEmpty ? emptyText : text;
+    if (boldOnly) return _MarkdownInlineText(text: value, boldOnly: true);
     final lines = value.trim().isEmpty ? const <String>[] : value.split('\n');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -108,13 +116,19 @@ class _MarkdownLine extends StatelessWidget {
 }
 
 class _MarkdownInlineText extends StatelessWidget {
-  const _MarkdownInlineText({required this.text, this.style});
+  const _MarkdownInlineText({
+    required this.text,
+    this.style,
+    this.boldOnly = false,
+  });
 
   final String text;
   final TextStyle? style;
+  final bool boldOnly;
 
   @override
   Widget build(BuildContext context) {
+    if (boldOnly) return Text.rich(TextSpan(children: _spans(context, text)));
     final baseStyle = style ?? Theme.of(context).textTheme.bodyMedium;
     return RichText(
       text: TextSpan(
@@ -128,8 +142,11 @@ class _MarkdownInlineText extends StatelessWidget {
 
   List<TextSpan> _spans(BuildContext context, String value) {
     final spans = <TextSpan>[];
-    final pattern = RegExp(r'(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)');
+    final pattern = boldOnly
+        ? RegExp(r'\*\*[^*\r\n]+\*\*')
+        : RegExp(r'(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)');
     var cursor = 0;
+    var emphasized = false;
     for (final match in pattern.allMatches(value)) {
       if (match.start > cursor) {
         spans.add(TextSpan(text: value.substring(cursor, match.start)));
@@ -138,8 +155,11 @@ class _MarkdownInlineText extends StatelessWidget {
       if (token.startsWith('**')) {
         spans.add(TextSpan(
           text: token.substring(2, token.length - 2),
-          style: const TextStyle(fontWeight: FontWeight.w700),
+          style: !boldOnly || !emphasized
+              ? const TextStyle(fontWeight: FontWeight.w700)
+              : null,
         ));
+        emphasized = true;
       } else if (token.startsWith('*')) {
         spans.add(TextSpan(
           text: token.substring(1, token.length - 1),

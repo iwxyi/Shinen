@@ -9,6 +9,7 @@ import '../../../core/routing/app_route_observer.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../data/models/ai_analysis_job.dart';
 import '../../../data/models/app_auth_session.dart';
+import '../../../data/models/app_user_profile.dart';
 import '../../../data/repositories/ai_analysis_queue_bus.dart';
 import '../../../data/repositories/ai_analysis_queue_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
@@ -23,8 +24,11 @@ import '../../../data/services/ai_user_profile_service.dart';
 import '../../../data/models/memory_entry.dart';
 import '../../../data/utils/ai_source_formatter.dart';
 import '../../diary/presentation/diary_preview_dialog.dart';
+import '../../auth/presentation/membership_status_row.dart';
+import '../../auth/presentation/official_shop.dart';
 import '../../../data/services/webdav_auto_sync.dart';
 import '../../../data/services/webdav_sync_service.dart';
+import 'settings_tool_tiles.dart';
 
 class ProfilePage extends StatefulWidget {
   const ProfilePage({super.key, this.active = true, this.activity});
@@ -36,7 +40,8 @@ class ProfilePage extends StatefulWidget {
   State<ProfilePage> createState() => _ProfilePageState();
 }
 
-class _ProfilePageState extends State<ProfilePage> with RouteAware {
+class _ProfilePageState extends State<ProfilePage>
+    with RouteAware, WidgetsBindingObserver {
   final _developerSettings = const DeveloperSettingsRepository();
   final _userProfileService = const AiUserProfileService();
   final _queueRepository = const AiAnalysisQueueRepository();
@@ -49,12 +54,16 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
       (widget.activity?.value ?? widget.active) && _routeCurrent;
   _ProfilePageData _data = const _ProfilePageData();
   Future<_ProfilePageData>? _loadingFuture;
+  Future<AppMemberStatus?>? _memberStatus;
+  bool _refreshMembership = false;
+  bool _openingShop = false;
   bool _loadingInitial = true;
   bool _rebuildingProfile = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.activity?.addListener(_activityChanged);
     AiAnalysisQueueBus.version.addListener(_scheduleDynamicRefresh);
     DiaryChangeBus.version.addListener(_scheduleDynamicRefresh);
@@ -82,11 +91,16 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
       oldWidget.activity?.removeListener(_activityChanged);
       widget.activity?.addListener(_activityChanged);
     }
+    if (widget.activity == null && !oldWidget.active && widget.active) {
+      _refreshNow(refreshMembership: true);
+      return;
+    }
     if (_visible && _dirty) _refreshNow();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.activity?.removeListener(_activityChanged);
     _refreshDebounce?.cancel();
     AiAnalysisQueueBus.version.removeListener(_scheduleDynamicRefresh);
@@ -101,8 +115,15 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     _scheduleDynamicRefresh();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _visible) {
+      _refreshNow(refreshMembership: true);
+    }
+  }
+
   void _activityChanged() {
-    if (_visible && _dirty) _refreshNow();
+    if (_visible) _refreshNow(refreshMembership: true);
   }
 
   void _scheduleDynamicRefresh() {
@@ -115,12 +136,14 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     _refreshDebounce = Timer(const Duration(milliseconds: 350), _refreshNow);
   }
 
-  void _refreshNow() {
+  void _refreshNow({bool refreshMembership = false}) {
     if (!mounted) return;
+    _refreshMembership = _refreshMembership || refreshMembership;
     if (!_visible) {
       _dirty = true;
       return;
     }
+    _refreshDebounce?.cancel();
     _dirty = false;
     final future = _loadData();
     _loadingFuture = future;
@@ -128,6 +151,18 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
     future.then((data) {
       if (!mounted || _loadingFuture != future) return;
       setState(() {
+        final session = data.authSession;
+        if (session == null) {
+          _memberStatus = null;
+        } else if (_refreshMembership ||
+            session.userId != _data.authSession?.userId ||
+            session.appId != _data.authSession?.appId) {
+          _memberStatus = const AppAccountService()
+              .loadMemberStatus(session)
+              .then<AppMemberStatus?>((status) => status,
+                  onError: (Object _) => null);
+        }
+        _refreshMembership = false;
         _data = data;
         _loadingInitial = false;
       });
@@ -157,12 +192,20 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
   }
 
   Future<void> _refresh() async {
-    _refreshNow();
+    _refreshNow(refreshMembership: true);
     await _loadingFuture;
   }
 
+  // Enqueueing finishes long before the runner has saved the new portrait.
+  bool get _profileBusy {
+    final job = _data.profileJob;
+    return _rebuildingProfile ||
+        job?.canRun == true ||
+        job?.state == AiAnalysisJobState.running;
+  }
+
   Future<void> _rebuildUserProfile() async {
-    if (_rebuildingProfile) return;
+    if (_profileBusy) return;
     setState(() => _rebuildingProfile = true);
     try {
       final profileState =
@@ -176,6 +219,15 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
       }
       await const AiClientService().loadConfig();
       if (!mounted) return;
+      // The queue notification may still be debouncing after an external refresh.
+      final current = await _queueRepository.getJob(
+        AiAnalysisQueueRepository.userProfileJobId,
+      );
+      if (!mounted) return;
+      if (current?.canRun == true || current?.state == AiAnalysisJobState.running) {
+        await _refresh();
+        return;
+      }
       await _queueRepository.enqueueUserProfile();
       unawaited(_queueRunner.processNext());
       if (!mounted) return;
@@ -217,6 +269,20 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
 
   Future<void> _openAccount() async {
     await Navigator.of(context).pushNamed(AppRoutes.account);
+    _refreshNow(refreshMembership: true);
+  }
+
+  Future<void> _openMembershipShop() async {
+    if (_openingShop) return;
+    setState(() => _openingShop = true);
+    try {
+      await OfficialShop.open(
+        ScaffoldMessenger.of(context),
+        canOpen: () => mounted && _visible,
+      );
+    } finally {
+      if (mounted) setState(() => _openingShop = false);
+    }
   }
 
   @override
@@ -251,11 +317,18 @@ class _ProfilePageState extends State<ProfilePage> with RouteAware {
         child: _ProfileContent(
           data: _data,
           loadingInitial: _loadingInitial,
-          rebuildingProfile: _rebuildingProfile,
+          rebuildingProfile: _profileBusy,
           onRebuildProfile: _rebuildUserProfile,
           onReviseObservation: _reviseObservation,
-          onOpenAccount: _openAccount,
-          onLogin: _openLogin,
+          header: _ProfileHeader(
+            session: _data.authSession,
+            nickname: _data.nickname,
+            memberStatus: _memberStatus,
+            openingShop: _openingShop,
+            onLogin: _openLogin,
+            onOpenAccount: _openAccount,
+            onOpenMembershipShop: _openMembershipShop,
+          ),
         ),
       ),
     );
@@ -269,8 +342,7 @@ class _ProfileContent extends StatelessWidget {
     required this.rebuildingProfile,
     required this.onRebuildProfile,
     required this.onReviseObservation,
-    required this.onOpenAccount,
-    required this.onLogin,
+    required this.header,
   });
 
   final _ProfilePageData data;
@@ -278,8 +350,7 @@ class _ProfileContent extends StatelessWidget {
   final bool rebuildingProfile;
   final VoidCallback onRebuildProfile;
   final ValueChanged<ProfileObservation> onReviseObservation;
-  final VoidCallback onOpenAccount;
-  final VoidCallback onLogin;
+  final Widget header;
 
   @override
   Widget build(BuildContext context) {
@@ -288,12 +359,7 @@ class _ProfileContent extends StatelessWidget {
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(20),
       children: [
-        _ProfileHeader(
-          session: data.authSession,
-          nickname: data.nickname,
-          onLogin: onLogin,
-          onOpenAccount: onOpenAccount,
-        ),
+        header,
         const SizedBox(height: 16),
         _ProfileAiToolsCard(
             memoryCount: loadingInitial ? null : data.memoryCount,
@@ -346,64 +412,77 @@ class _ProfileHeader extends StatelessWidget {
   const _ProfileHeader({
     required this.session,
     required this.nickname,
+    required this.memberStatus,
+    required this.openingShop,
     required this.onLogin,
     required this.onOpenAccount,
+    required this.onOpenMembershipShop,
   });
 
   final AppAuthSession? session;
   final String nickname;
+  final Future<AppMemberStatus?>? memberStatus;
+  final bool openingShop;
   final VoidCallback onLogin;
   final VoidCallback onOpenAccount;
+  final VoidCallback onOpenMembershipShop;
 
   @override
   Widget build(BuildContext context) {
-    final loggedIn = session?.isValid ?? false;
-    final mobile = loggedIn ? _maskMobile(session!.mobile) : '未登录用户';
+    final current = session;
+    final loggedIn = current != null && current.isValid;
     final name = loggedIn ? nickname.trim() : '';
-    return InkWell(
-      borderRadius: BorderRadius.circular(12),
-      onTap: loggedIn ? onOpenAccount : onLogin,
-      child: Card(
-        elevation: 0,
-        child: Padding(
-          padding: const EdgeInsets.all(18),
-          child: Row(
-            children: [
-              const CircleAvatar(radius: 24, child: Icon(Icons.person_outline)),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      name.isEmpty ? mobile : name,
-                      style: const TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.w600,
-                      ),
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Card(
+      elevation: 0,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          InkWell(
+            onTap: loggedIn ? onOpenAccount : onLogin,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Row(
+                children: [
+                  CircleAvatar(
+                    radius: 22,
+                    backgroundColor: colors.primaryContainer,
+                    foregroundColor: colors.onPrimaryContainer,
+                    child: const Icon(Icons.person_outline),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      loggedIn ? (name.isEmpty ? '账号' : name) : '未登录用户',
+                      style: theme.textTheme.titleMedium,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    if (name.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Text(mobile,
-                          style: Theme.of(context).textTheme.bodySmall),
-                    ],
-                  ],
-                ),
+                  ),
+                  if (loggedIn)
+                    Icon(Icons.chevron_right, color: colors.onSurfaceVariant)
+                  else
+                    TextButton(onPressed: onLogin, child: const Text('登录')),
+                ],
               ),
-              if (loggedIn)
-                const Icon(Icons.chevron_right)
-              else
-                TextButton(onPressed: onLogin, child: const Text('登录')),
-            ],
+            ),
           ),
-        ),
+          if (loggedIn) ...[
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            FutureBuilder<AppMemberStatus?>(
+              key: ValueKey((current.appId, current.userId)),
+              future: memberStatus,
+              builder: (context, snapshot) => MembershipStatusRow(
+                status: snapshot.data,
+                openingShop: openingShop,
+                onTap: onOpenMembershipShop,
+              ),
+            ),
+          ],
+        ],
       ),
     );
-  }
-
-  String _maskMobile(String mobile) {
-    if (mobile.length < 7) return mobile.isEmpty ? '已登录' : mobile;
-    return '${mobile.substring(0, 3)}****${mobile.substring(mobile.length - 4)}';
   }
 }
 
@@ -420,12 +499,7 @@ class _ProfileAiToolsCard extends StatelessWidget {
       elevation: 0,
       child: Column(
         children: [
-          ListTile(
-            leading: const Icon(Icons.auto_awesome_motion_outlined),
-            title: const Text('AI 整理进度'),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
-          ),
+          const DiaryQueueTile(),
           const Divider(height: 1, indent: 56, endIndent: 16),
           ListTile(
             leading: const Icon(Icons.psychology_alt_outlined),
@@ -458,34 +532,29 @@ class _ProfileAiToolsCard extends StatelessWidget {
                                 WebDavAutoSync.status.value.isEmpty
                             ? WebDavSyncService.backupStatus.value
                             : WebDavAutoSync.status.value;
-                        return ListTile(
-                          leading: const Icon(Icons.cloud_sync_outlined),
-                          title: const Text('WebDAV 云同步'),
-                          subtitle: Text(
-                              status.contains('失败')
-                                  ? '备份或同步失败，点击查看详情'
-                                  : status.isEmpty
-                                      ? (enabled ? '等待同步' : '自动同步已关闭')
-                                      : status,
-                              style: TextStyle(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant)),
-                          trailing: const Icon(Icons.chevron_right),
-                          onTap: () => Navigator.of(context)
-                              .pushNamed(AppRoutes.webDavSync),
+                        return SettingsStatusTile(
+                          icon: Icons.cloud_sync_outlined,
+                          title: 'WebDAV 云同步',
+                          status: status.contains('失败')
+                              ? '备份或同步失败，点击查看详情'
+                              : status.isEmpty
+                                  ? (enabled ? '等待同步' : '自动同步已关闭')
+                                  : status,
+                          route: AppRoutes.webDavSync,
+                          adaptive: true,
                         );
                       },
                     ),
                   ]),
           ),
+          const McpStatusTile(onlyWhenEnabled: true),
         ],
       ),
     );
   }
 }
 
-class _UserProfileCard extends StatelessWidget {
+class _UserProfileCard extends StatefulWidget {
   const _UserProfileCard({
     required this.profileState,
     required this.profileJob,
@@ -502,8 +571,15 @@ class _UserProfileCard extends StatelessWidget {
   final VoidCallback onRebuildProfile;
   final ValueChanged<ProfileObservation> onReviseObservation;
 
+  @override
+  State<_UserProfileCard> createState() => _UserProfileCardState();
+}
+
+class _UserProfileCardState extends State<_UserProfileCard> {
+  int _firstPortrait = 0;
+
   String? get _generationIssue {
-    final job = profileJob;
+    final job = widget.profileJob;
     final reason = job?.unresolvedError;
     if (reason == null) return null;
     return job!.state == AiAnalysisJobState.failed
@@ -529,7 +605,9 @@ class _UserProfileCard extends StatelessWidget {
         _dateLabel(observation.from),
         if (observation.from != observation.through)
           _dateLabel(observation.through),
-        if (observation.lastSupportingDate case final date?)
+        if (state?.evidenceWindow(observation) case final window?)
+          '线索最近证据 ${_dateLabel(window.lastSeen)} · ${window.entryCount} 篇'
+        else if (observation.lastSupportingDate case final date?)
           '最后印证 ${_dateLabel(date)}',
         if (state?.replacedProposalIds.contains(observation.proposal?.id) ==
             true)
@@ -557,9 +635,9 @@ class _UserProfileCard extends StatelessWidget {
       for (final observation in _visiblePortraits(profile, state))
         [
           '侧面像 · ${_isCurrentPhase(observation) ? '最近的处境' : '较长期的线索'}',
-          ..._portraitParagraphs(observation.portrait!),
-          '反例原文 “${observation.portrait!.counterQuote}”',
-          if (observation.portrait!.stage.isNotEmpty)
+          _portraitText(observation),
+          if (observation.portrait != null) '反例原文 “${observation.portrait!.counterQuote}”',
+          if (observation.portrait?.stage.isNotEmpty == true)
             '线索阶段 ${observation.portrait!.stage}',
         ].join('\n\n'),
       if (profile.profileObservations.isEmpty) ...[
@@ -575,8 +653,19 @@ class _UserProfileCard extends StatelessWidget {
         'profile': {
           'created_at': profile.createdAt.toIso8601String(),
           'updated_at': profile.updatedAt.toIso8601String(),
-          'observations':
-              profile.profileObservations.map((item) => item.toJson()).toList(),
+          'observations': [
+            for (final item in profile.profileObservations)
+              {
+                ...item.toJson(),
+                if (state.evidenceWindow(item) case final window?)
+                  'evidence_window': {
+                    'first_seen': _dateLabel(window.firstSeen),
+                    'last_seen': _dateLabel(window.lastSeen),
+                    'entry_count': window.entryCount,
+                    'silent_months': window.silentMonths,
+                  },
+              },
+          ],
           if (profile.profileAffirmation case final value?)
             'affirmation': value.toJson(),
         },
@@ -599,39 +688,48 @@ class _UserProfileCard extends StatelessWidget {
           MemoryEntry profile, AiUserProfileState? state) =>
       profile.profileObservations
           .where((observation) =>
-              observation.portrait != null &&
+              (observation.portrait != null || observation.proposal != null) &&
               state?.needsReview(observation) != true)
-          .take(5)
           .toList();
 
   bool _isCurrentPhase(ProfileObservation observation) =>
       observation.kind == ProfileObservationKind.recentNeed ||
       observation.portrait?.currentPhase == true;
 
-  List<String> _portraitParagraphs(ProfilePortrait portrait) => [
-        portrait.scene,
-        '“${portrait.quote}”',
-        portrait.possibleProtection.isEmpty
-            ? portrait.meaning
-            : portrait.possibleProtection,
-        portrait.possibleCost.isEmpty
-            ? portrait.tension
-            : portrait.possibleCost,
-        portrait.counterpoint,
-        if (portrait.counterCondition.isNotEmpty &&
-            portrait.counterCondition != portrait.counterpoint)
-          portrait.counterCondition,
-        portrait.question,
-      ];
+  String _portraitText(ProfileObservation observation) {
+    final portrait = observation.portrait;
+    if (portrait == null) return observation.text;
+    // Older profiles stored a short index label in text and prose in separate fields.
+    if (observation.userRevised || portrait.question.isEmpty) {
+      return observation.text;
+    }
+    return {
+      portrait.scene,
+      portrait.possibleProtection.isEmpty ? portrait.meaning : portrait.possibleProtection,
+      portrait.possibleCost.isEmpty ? portrait.tension : portrait.possibleCost,
+      portrait.counterpoint,
+      portrait.counterCondition,
+    }.where((part) => part.isNotEmpty).join(' ');
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final state = profileState;
+    final state = widget.profileState;
+    final developerMode = widget.developerMode;
+    final rebuildingProfile = widget.rebuildingProfile;
+    final onRebuildProfile = widget.onRebuildProfile;
+    final onReviseObservation = widget.onReviseObservation;
     final profile = state?.profile;
     final portraits = profile == null
         ? const <ProfileObservation>[]
         : _visiblePortraits(profile, state);
+    final readings = portraits.isNotEmpty
+        ? portraits
+        : (profile?.profileObservations ?? const <ProfileObservation>[])
+            .where((item) => state?.needsReview(item) != true)
+            .toList();
+    final page = readings.isEmpty ? 0 : _firstPortrait % readings.length;
     return Card(
       elevation: 0,
       child: Padding(
@@ -661,7 +759,7 @@ class _UserProfileCard extends StatelessWidget {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.auto_awesome_outlined),
-                  label: Text(rebuildingProfile ? '生成中' : '重新生成'),
+                  label: Text(rebuildingProfile ? '正在生成' : '重新生成'),
                 ),
               ],
             ),
@@ -696,49 +794,53 @@ class _UserProfileCard extends StatelessWidget {
                 ]
               else ...[
                 if (portraits.isEmpty)
-                  for (final observation in profile.profileObservations)
-                    if (state?.needsReview(observation) != true)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: Text(observation.text),
-                      ),
-                for (final current in [false, true])
-                  if (portraits
-                      .any((item) => _isCurrentPhase(item) == current)) ...[
-                    Text(current ? '最近的处境' : '较长期的线索',
-                        style: theme.textTheme.titleSmall),
-                    for (final observation in portraits
-                        .where((item) => _isCurrentPhase(item) == current))
-                      Padding(
-                        padding: const EdgeInsets.only(top: 10, bottom: 14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              {
-                                observation.portrait!.scene,
-                                observation.portrait!.possibleProtection.isEmpty
-                                    ? observation.portrait!.meaning
-                                    : observation.portrait!.possibleProtection,
-                                observation.portrait!.possibleCost.isEmpty
-                                    ? observation.portrait!.tension
-                                    : observation.portrait!.possibleCost,
-                                observation.portrait!.counterpoint,
-                                observation.portrait!.counterCondition,
-                              }.where((part) => part.isNotEmpty).join(' '),
-                              style: theme.textTheme.bodyMedium
-                                  ?.copyWith(height: 1.55),
+                  for (final observation in readings.skip(page).take(2))
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(observation.text),
+                    ),
+                if (portraits.isNotEmpty) ...[
+                  for (final observation in readings.skip(page).take(2)) ...[
+                    Text(
+                      _portraitText(observation),
+                      style: theme.textTheme.bodyMedium?.copyWith(height: 1.55),
+                    ),
+                    DiaryEvidenceDisclosure(
+                      note: [
+                        if (state?.evidenceWindow(observation)
+                            case final window?)
+                          '线索最近证据 ${_dateLabel(window.lastSeen)} · ${window.entryCount} 篇',
+                        if (state?.needsRecentEvidence(observation) == true)
+                          '这条最近没有新的证据',
+                      ].join('\n'),
+                      sources: [
+                        for (final anchor
+                            in observation.proposal?.sources ?? [])
+                          (
+                            entryId: anchor.entryId,
+                            label: _dateLabel(anchor.date),
+                            excerpt: anchor.quote,
+                          ),
+                        if (observation.proposal == null)
+                          for (final (index, id)
+                              in observation.sourceIds.indexed)
+                            (
+                              entryId: id,
+                              label: '来源日记 ${index + 1}',
+                              excerpt: null
                             ),
-                            if (state?.needsRecentEvidence(observation) == true)
-                              Padding(
-                                padding: const EdgeInsets.only(top: 6),
-                                child: Text('这条最近没有新的证据',
-                                    style: theme.textTheme.bodySmall),
-                              ),
-                          ],
-                        ),
-                      ),
+                      ],
+                    ),
                   ],
+                ],
+                if (readings.length > 2)
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _firstPortrait =
+                          page + 2 < readings.length ? page + 2 : 0;
+                    }),
+                    child: const Text('看看别的'),
+                  ),
                 if (profile.profileAffirmation case final source?
                     when developerMode && state?.affirmationNeedsReview != true)
                   DiaryPreviewLink(
@@ -747,11 +849,16 @@ class _UserProfileCard extends StatelessWidget {
                   ),
                 if (developerMode)
                   ExpansionTile(
+                    key: const PageStorageKey('profile-evidence-details'),
                     title: const Text('查看观察依据与原文'),
                     tilePadding: EdgeInsets.zero,
                     children: [
                       for (final observation in profile.profileObservations)
                         ExpansionTile(
+                          key: PageStorageKey((
+                            'profile-observation',
+                            observation.proposal?.id ?? observation.text
+                          )),
                           tilePadding: EdgeInsets.zero,
                           title: Text(observation.text),
                           subtitle: Text(_observationDetails(observation, state)

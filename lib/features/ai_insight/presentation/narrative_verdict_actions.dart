@@ -6,8 +6,10 @@ import '../../../data/repositories/diary_change_bus.dart';
 import '../../../data/repositories/memory_repository.dart';
 
 class NarrativeVerdictActions extends StatefulWidget {
-  const NarrativeVerdictActions({super.key, required this.proposal});
+  const NarrativeVerdictActions(
+      {super.key, required this.proposal, this.compact = false});
   final NarrativeProposal proposal;
+  final bool compact;
 
   @override
   State<NarrativeVerdictActions> createState() =>
@@ -129,6 +131,18 @@ class _NarrativeVerdictActionsState extends State<NarrativeVerdictActions> {
               !proposal.priorVerdicts.any((item) => item.id == decision!.id);
           final busy =
               _saving || snapshot.connectionState != ConnectionState.done;
+          if (widget.compact) {
+            return PopupMenuButton<ProposalVerdict>(
+              tooltip: '回应这段解读',
+              enabled: !busy,
+              icon: const Icon(Icons.more_horiz, size: 18),
+              onSelected: _save,
+              itemBuilder: (_) => [
+                for (final item in _labels.entries)
+                  PopupMenuItem(value: item.key, child: Text(item.value)),
+              ],
+            );
+          }
           final style = Theme.of(context).textTheme.bodySmall;
           return Column(
               crossAxisAlignment: CrossAxisAlignment.start,

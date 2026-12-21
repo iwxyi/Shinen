@@ -35,6 +35,7 @@ class AiPromptTraceRepository {
   Future<void> deleteTrace(String id) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('$_prefix$id');
+    await prefs.remove('$_prefix$id:day-scene');
   }
 
   Future<void> deleteForEntry(String entryId) async {
