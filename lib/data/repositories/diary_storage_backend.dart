@@ -15,9 +15,11 @@ abstract interface class DiaryStorage {
 typedef DiaryEntryOrder = ({String day, DateTime? createdAt});
 
 const narrativeArchivePrefix = 'memory.threads.';
+const diaryVersionPrefix = 'diary.versions.';
 const nativeAuxiliaryPrefixes = [
   'diary.trash.',
   'diary.recovery.',
+  diaryVersionPrefix,
   narrativeArchivePrefix
 ];
 

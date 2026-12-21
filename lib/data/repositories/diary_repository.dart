@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart' as raw_preferences;
 
 import '../models/ai_embedding.dart';
 import '../models/diary_entry.dart';
+import '../models/diary_version.dart';
 import '../models/period_summary.dart';
 import '../services/ai_queue_storage.dart';
 import '../models/diary_analysis_status.dart';
@@ -17,6 +18,7 @@ import 'ai_prompt_trace_repository.dart';
 import 'ai_retrieval_trace_repository.dart';
 import 'diary_change_bus.dart';
 import 'diary_media_repository.dart';
+import 'diary_media_store.dart';
 import 'diary_storage.dart';
 import 'diary_storage_migration.dart';
 import 'entry_summary_repository.dart';
@@ -28,9 +30,12 @@ import '../services/profile_projection_service.dart';
 import '../services/diary_background.dart';
 
 class DiaryRepository {
-  const DiaryRepository({DiaryStorage? storage}) : _injectedStorage = storage;
+  const DiaryRepository({DiaryStorage? storage, DiaryMediaStore? media})
+      : _injectedStorage = storage,
+        _media = media ?? const DiaryMediaRepository();
 
   final DiaryStorage? _injectedStorage;
+  final DiaryMediaStore _media;
 
   static const _entryPrefix = 'diary.entries.';
   static const _trashPrefix = 'diary.trash.';
@@ -68,16 +73,48 @@ class DiaryRepository {
 
   Future<DiaryStorage> synchronizationStorage() => _storage();
 
-  Future<void> saveEntry(DiaryEntry entry, {bool notify = true}) async {
+  Future<void> saveEntry(DiaryEntry entry,
+      {bool notify = true, bool editingHistoricalVersion = false}) =>
+      _saveEntry(entry,
+          notify: notify, editingHistoricalVersion: editingHistoricalVersion);
+
+  Future<void> _saveEntry(DiaryEntry entry,
+      {required bool notify,
+      required bool editingHistoricalVersion,
+      int writeRetries = 2}) async {
     final prefs = await _storage();
-    final previousRaw = await prefs.read('$_entryPrefix${entry.id}');
+    final key = '$_entryPrefix${entry.id}';
+    final previousRaw = await prefs.read(key);
     final previous = previousRaw == null
         ? null
         : DiaryEntry.fromJson(jsonDecode(previousRaw) as Map<String, dynamic>);
-    await prefs.write({
-      '$_entryPrefix${entry.id}': jsonEncode(entry.toJson()),
+    final changes = {
+      key: jsonEncode(entry.toJson()),
       '$_recoveryPrefix${entry.id}': null,
-    });
+    };
+    final expected = {key: previousRaw};
+    if (previous != null &&
+        (editingHistoricalVersion ||
+            (entry.updatedAt.isAfter(previous.updatedAt) &&
+                _editDay(previous.updatedAt) != _editDay(entry.updatedAt)))) {
+      final versionKey =
+          '${_versionKeys(entry.id)}day-${_editDay(previous.updatedAt)}';
+      final archived = await prefs.read(versionKey);
+      if (archived == null || !_versionTime(archived).isAfter(previous.updatedAt)) {
+        final version = await _snapshot(previous, DiaryVersionKind.daily);
+        expected[versionKey] = archived;
+        changes[versionKey] = jsonEncode(version.toJson());
+      }
+    }
+    if (!await prefs.compareAndWrite(expected, changes)) {
+      if (writeRetries == 0) {
+        throw StateError('日记已被修改，请重新读取');
+      }
+      return _saveEntry(entry,
+          notify: notify,
+          editingHistoricalVersion: editingHistoricalVersion,
+          writeRetries: writeRetries - 1);
+    }
     if (previous == null) {
       await _markPeriodSummaryChanged(entry);
     } else if (previous.date.year != entry.date.year ||
@@ -92,6 +129,134 @@ class DiaryRepository {
     if (notify) {
       DiaryChangeBus.bump();
     } else {
+      DiaryChangeBus.requestSync();
+    }
+  }
+
+  static String _versionKeys(String id) =>
+      '$diaryVersionPrefix${Uri.encodeComponent(id)}/';
+
+  static String _editDay(DateTime time) => DiaryEntry.dateKey(time.toLocal());
+
+  static DateTime _versionTime(String raw) => DateTime.parse(
+      (jsonDecode(raw) as Map<String, dynamic>)['recordedAt'] as String);
+
+  Future<List<DiaryVersion>> listVersions(String id) async {
+    final storage = await _storage();
+    final keys = await storage.keysWithPrefix(_versionKeys(id));
+    final records = await storage.readMany(keys);
+    return records.values
+        .map((raw) =>
+            DiaryVersion.fromJson(jsonDecode(raw) as Map<String, dynamic>))
+        .toList()
+      ..sort((a, b) => b.recordedAt.compareTo(a.recordedAt));
+  }
+
+  Future<DiaryVersion> _snapshot(DiaryEntry entry, DiaryVersionKind kind,
+      {DiaryVersion? source}) async {
+    final images = <String, String>{};
+    for (final attachment in entry.attachments) {
+      if (source?.images[attachment.relativePath] case final cached?) {
+        images[attachment.relativePath] = cached;
+      } else if (await _media.readAttachment(attachment) case final bytes?) {
+        images[attachment.relativePath] = base64Encode(bytes);
+      }
+    }
+    return DiaryVersion.snapshot(entry, kind, images: images);
+  }
+
+  Future<void> saveBeforeAiRepair(DiaryEntry entry, {DiaryVersion? source}) async {
+    final version = await _snapshot(entry, DiaryVersionKind.beforeAiRepair, source: source);
+    final storage = await _storage();
+    final key = '${_versionKeys(entry.id)}ai';
+    final trashKey = '$_trashPrefix${entry.id}';
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final records = await storage.readMany([key, trashKey]);
+      if (records.containsKey(trashKey)) throw StateError('日记已移入回收站');
+      final previous = records[key];
+      if (previous != null && _versionTime(previous).isAfter(version.recordedAt)) return;
+      if (await storage.compareAndWrite({key: previous, trashKey: null}, {
+        key: jsonEncode(version.toJson()),
+      })) {
+        DiaryChangeBus.requestSync();
+        return;
+      }
+    }
+    throw StateError('版本记录正在更新，请重试');
+  }
+
+  Future<int> countVersions() async =>
+      (await (await _storage()).keysWithPrefix(diaryVersionPrefix)).length;
+
+  Future<void> clearVersions(DiaryVersionCleanup mode, {DateTime? now}) async {
+    final storage = await _storage();
+    final keys = await storage.keysWithPrefix(diaryVersionPrefix);
+    if (keys.isEmpty) return;
+    if (mode == DiaryVersionCleanup.all) {
+      await storage.write({for (final key in keys) key: null});
+      DiaryChangeBus.bump();
+      return;
+    }
+    final cutoff = (now ?? DateTime.now()).subtract(const Duration(days: 7));
+    final removals = <String, DateTime>{};
+    final latest = <String, (String, DateTime)>{};
+    const pageSize = 4;
+    for (var offset = 0; offset < keys.length; offset += pageSize) {
+      final records = await storage.readMany(
+          keys.sublist(offset, (offset + pageSize).clamp(0, keys.length)));
+      if (mode == DiaryVersionCleanup.olderThanWeek) {
+        for (final record in records.entries) {
+          final date = _versionTime(record.value);
+          if (date.isBefore(cutoff)) removals[record.key] = date;
+        }
+      } else {
+        for (final record in records.entries) {
+          final id = record.key.substring(0, record.key.lastIndexOf('/'));
+          final date = _versionTime(record.value);
+          final previous = latest[id];
+          if (previous == null || date.isAfter(previous.$2) ||
+              (date.isAtSameMomentAs(previous.$2) &&
+                  record.key.compareTo(previous.$1) > 0)) {
+            latest[id] = (record.key, date);
+          }
+          removals[record.key] = date;
+        }
+      }
+    }
+    for (final (key, _) in latest.values) {
+      removals.remove(key);
+    }
+    if (removals.isEmpty) return;
+
+    final removalKeys = removals.keys.toList();
+    try {
+      for (var offset = 0; offset < removalKeys.length; offset += pageSize) {
+        final page = removalKeys.sublist(
+            offset, (offset + pageSize).clamp(0, removalKeys.length));
+        var committed = false;
+        for (var attempt = 0; attempt < 3 && !committed; attempt++) {
+          final records = await storage.readMany(page);
+          records.removeWhere((key, raw) =>
+              !_versionTime(raw).isAtSameMomentAs(removals[key]!));
+          committed = records.isEmpty || await storage.compareAndWrite(records, {
+            for (final key in records.keys) key: null,
+          });
+        }
+        if (!committed) throw StateError('版本记录正在更新，请重试');
+      }
+    } finally {
+      DiaryChangeBus.bump();
+    }
+  }
+
+  Future<void> discardUnsavedVersions(String id) async {
+    final storage = await _storage();
+    if (await storage.read('$_entryPrefix$id') != null) return;
+    final keys = await storage.keysWithPrefix(_versionKeys(id));
+    if (keys.isEmpty) return;
+    if (await storage.compareAndWrite(
+        {'$_entryPrefix$id': null, '$_trashPrefix$id': null},
+        {for (final key in keys) key: null})) {
       DiaryChangeBus.requestSync();
     }
   }
@@ -418,7 +583,14 @@ class DiaryRepository {
         '$_entryPrefix$id': null,
         if (includeTrash) '$_trashPrefix$id': null,
         '$_recoveryPrefix$id': null,
+        for (final key in await prefs.keysWithPrefix(_versionKeys(id))) key: null,
       });
+    }
+    if (includeTrash) {
+      final remainingVersions = await prefs.keysWithPrefix(diaryVersionPrefix);
+      if (remainingVersions.isNotEmpty) {
+        await prefs.write({for (final key in remainingVersions) key: null});
+      }
     }
     DiaryChangeBus.bump();
   }
@@ -432,7 +604,9 @@ class DiaryRepository {
 
   Future<void> permanentlyDeleteFromTrash(String id) async {
     final prefs = await _storage();
-    await _removeTrashItem(prefs, id);
+    final key = '$_trashPrefix$id';
+    final raw = await prefs.read(key);
+    if (raw == null || !await _deleteTrashRecord(prefs, key, raw)) return;
     await _deleteAiArtifactsForEntry(id);
     DiaryChangeBus.bump();
   }
@@ -449,12 +623,22 @@ class DiaryRepository {
         if (raw == null) continue;
         final item = _parseTrashItem(raw);
         if (item != null && !now.isAfter(item.expiresAt)) continue;
-        if (await prefs.compareAndWrite({key: raw}, {key: null}) &&
-            item != null) {
-          await _deleteAiArtifactsForEntry(key.substring(_trashPrefix.length));
+        if (await _deleteTrashRecord(prefs, key, raw) && item != null) {
+          final id = key.substring(_trashPrefix.length);
+          await _deleteAiArtifactsForEntry(id);
         }
       }
     }
+  }
+
+  Future<bool> _deleteTrashRecord(
+      DiaryStorage storage, String key, String raw) async {
+    final id = key.substring(_trashPrefix.length);
+    final versions = await storage.keysWithPrefix(_versionKeys(id));
+    return storage.compareAndWrite({key: raw}, {
+      key: null,
+      for (final versionKey in versions) versionKey: null,
+    });
   }
 
   Future<List<DiaryEntry>> listRecoverySnapshots() async {
@@ -484,6 +668,19 @@ class DiaryRepository {
     final storage = await _storage();
     final changes = <String, String?>{};
     for (final record in records.entries) {
+      if (record.key.startsWith(diaryVersionPrefix)) {
+        final version = DiaryVersion.fromJson(
+            jsonDecode(record.value) as Map<String, dynamic>);
+        if (!record.key.startsWith(_versionKeys(version.entryId))) {
+          throw const FormatException('日记历史版本备份记录无效');
+        }
+        final local = await storage.read(record.key);
+        if (replaceExisting || local == null ||
+            version.recordedAt.isAfter(_versionTime(local))) {
+          changes[record.key] = record.value;
+        }
+        continue;
+      }
       if (record.key.startsWith(narrativeArchivePrefix)) {
         if (!MemoryThreadArchive.acceptsBackupRecord(
             record.key, record.value)) {
@@ -516,6 +713,7 @@ class DiaryRepository {
         // Backups created before structured memory contain no verdict keys.
         // Restore matching archive records without erasing newer user decisions.
         if (!key.startsWith(narrativeArchivePrefix) &&
+            !key.startsWith(diaryVersionPrefix) &&
             !records.containsKey(key)) {
           changes[key] = null;
         }

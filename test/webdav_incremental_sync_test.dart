@@ -7,6 +7,7 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart' as journal;
 import 'package:image_picker/image_picker.dart';
 import 'package:trace_stone/data/models/diary_attachment.dart';
 import 'package:trace_stone/data/models/diary_entry.dart';
+import 'package:trace_stone/data/models/diary_version.dart';
 import 'package:trace_stone/data/models/narrative_thread.dart';
 import 'package:trace_stone/data/models/webdav_config.dart';
 import 'package:trace_stone/data/repositories/diary_repository.dart';
@@ -231,6 +232,58 @@ void main() {
     prefs = await journal.SharedPreferences.getInstance();
     expect(prefs.getString('ai.entrySummaries.0'), 'changed-A');
     expect(prefs.getString('memory.entries.memory'), isNull);
+
+    const historyId = 'versioned-diary';
+    const historyKey = '${diaryVersionPrefix}$historyId/day-2026-01-01';
+    final attachment = _attachment(entryId: historyId, id: 'photo');
+    final image = Uint8List(2 * 1024 * 1024)..[100] = 42;
+    String version(int hour, String text) => jsonEncode(DiaryVersion(
+          entryId: historyId,
+          kind: DiaryVersionKind.daily,
+          recordedAt: DateTime(2026, 1, 1, hour),
+          title: null,
+          content: text,
+        ).toJson());
+    final historyMedia = _FakeDiaryMediaStore()..seed(attachment, image);
+    final versionedDiary = DiaryRepository(storage: b, media: historyMedia);
+    await versionedDiary.saveEntry(_entry(
+      id: historyId,
+      content: '设备 B 的较新备份',
+      updatedAt: DateTime(2026, 1, 1, 10),
+      attachments: [attachment],
+    ));
+    await versionedDiary.saveEntry(_entry(
+      id: historyId,
+      content: '已经去掉照片的正文',
+      updatedAt: DateTime(2026, 1, 2, 10),
+    ));
+    await historyMedia.deleteForEntry(historyId);
+    await activate('a', a);
+    await a.write({historyKey: version(9, '设备 A 的较旧备份')});
+    await first.synchronize();
+    await activate('b', b);
+    await second.synchronize();
+    await activate('a', a);
+    await first.synchronize();
+    final history = (await diariesA.listVersions(historyId)).single;
+    expect(history.content, '设备 B 的较新备份');
+    expect(history.attachments?.single.relativePath, attachment.relativePath);
+    expect(history.imageBytes(attachment)?[100], 42);
+    expect(history.imageBytes(attachment)?.length, image.length);
+
+    await diariesA.clearVersions(DiaryVersionCleanup.all);
+    await activate('b', b);
+    await b.write({historyKey: version(11, '设备 B 离线改了同一条历史')});
+    await second.synchronize();
+    await activate('a', a);
+    await first.synchronize();
+    await activate('b', b);
+    await second.synchronize();
+    expect(await diariesA.listVersions(historyId), isEmpty);
+    expect(await diariesB.listVersions(historyId), isEmpty);
+    expect((await diariesB.getEntryById(historyId))?.content, '已经去掉照片的正文');
+
+    prefs = await journal.SharedPreferences.getInstance();
     await prefs.setString('ai.entrySummaries.0', 'offline-B');
     await activate('a', a);
     await (await journal.SharedPreferences.getInstance())

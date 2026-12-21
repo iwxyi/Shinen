@@ -4,6 +4,7 @@ import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
 import '../models/ai_embedding.dart';
 import '../models/diary_entry.dart';
+import '../models/diary_version.dart';
 import '../repositories/ai_analysis_queue_bus.dart';
 import '../repositories/ai_embedding_repository.dart';
 import '../repositories/ai_analysis_queue_repository.dart';
@@ -20,6 +21,7 @@ import 'ai_user_profile_service.dart';
 enum LocalDataKind {
   diaries('所有日记（含草稿及附件）'),
   trash('日记回收站'),
+  versions('版本记录'),
   daily('每日总结和分析'),
   embeddings('日记向量'),
   monthly('每月总结'),
@@ -99,6 +101,8 @@ Future<Map<LocalDataKind, String>> loadLocalDataCounts() async {
   return {
     LocalDataKind.diaries: '${diaryCounts['diaries']} 篇',
     LocalDataKind.trash: '${diaryCounts['trash']} 篇',
+    LocalDataKind.versions:
+        '${await const DiaryRepository().countVersions()} 篇',
     LocalDataKind.daily: '${dailyIds.length} 篇日记',
     LocalDataKind.embeddings:
         '${vectors.fold<int>(0, (sum, items) => sum + items.length)} 条',
@@ -237,7 +241,8 @@ String _recordPreview(Object? raw, String id) {
   return id;
 }
 
-Future<int> clearLocalData(Set<LocalDataKind> selected) async {
+Future<int> clearLocalData(Set<LocalDataKind> selected,
+    {DiaryVersionCleanup versionCleanup = DiaryVersionCleanup.all}) async {
   const queue = AiAnalysisQueueRepository();
   final paused = await queue.isPaused();
   var keepPaused = paused;
@@ -251,6 +256,9 @@ Future<int> clearLocalData(Set<LocalDataKind> selected) async {
     }
     if (selected.contains(LocalDataKind.trash)) {
       await const DiaryRepository().clearTrash();
+    }
+    if (selected.contains(LocalDataKind.versions)) {
+      await const DiaryRepository().clearVersions(versionCleanup);
     }
     if (selected.contains(LocalDataKind.embeddings)) {
       const repository = AiEmbeddingRepository();

@@ -20,6 +20,8 @@ import '../../../core/theme/app_theme.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
+import '../../../data/models/diary_version.dart';
+import 'diary_history_dialog.dart';
 import '../../../data/models/diary_insight.dart';
 import '../../../data/models/entry_summary.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
@@ -43,6 +45,7 @@ class DiaryEditPage extends StatefulWidget {
       this.onEditingChanged,
       this.onNavigate,
       this.onEntryEdited,
+      this.aiRepairService = const AiRepairService(),
       this.focusTitle = false});
 
   final bool focusTitle;
@@ -51,6 +54,7 @@ class DiaryEditPage extends StatefulWidget {
   final ValueChanged<bool>? onEditingChanged;
   final ValueChanged<int>? onNavigate;
   final VoidCallback? onEntryEdited;
+  final AiRepairService aiRepairService;
 
   @override
   State<DiaryEditPage> createState() => _DiaryEditPageState();
@@ -73,7 +77,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   late final _developerMode =
       const DeveloperSettingsRepository().isDeveloperModeEnabled();
   final _analysisQueueRunner = const AiAnalysisQueueRunner();
-  final _aiRepairService = const AiRepairService();
   final _locationWeatherService = const LocationWeatherService();
   final _attachments = <DiaryAttachment>[];
 
@@ -95,6 +98,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   bool _hasManualWeather = false;
   bool _autoSave = true;
   bool _hasUnsavedChanges = false;
+  DiaryVersion? _viewedVersion;
+  ({String title, String body, List<DiaryAttachment> attachments, String baseline})?
+      _historicalEdit;
   bool _isBootstrapping = true;
   bool _isClosing = false;
   bool _useCustomAiFix = false;
@@ -188,6 +194,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     _controller.addListener(_onTextChanged);
     setState(() {
       _entryId = const Uuid().v4();
+      _viewedVersion = null;
+      _historicalEdit = null;
       _createdAt = DateTime.now();
       _firstSavedAt = null;
       _selectedDate = DateTime.now();
@@ -230,6 +238,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     _controller.addListener(_onTextChanged);
     setState(() {
       _entryId = resolvedEntry.id;
+      _viewedVersion = null;
+      _historicalEdit = null;
       _createdAt = resolvedEntry.createdAt;
       _firstSavedAt = resolvedEntry.firstSavedAt;
       _selectedDate = resolvedEntry.date;
@@ -272,7 +282,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       location: _persistedLocation(_selectedLocation),
       weather: _weather,
       temperature: _temperature,
-      updatedAt: DateTime.now(),
+      updatedAt: DateTime.now().toUtc(),
       locationDetails: _locationDetails,
       attachments: List.unmodifiable(_attachments),
     );
@@ -290,11 +300,30 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     if (!_isExistingEntry) _firstSavedAt ??= DateTime.now();
     final entry = _currentEntry();
     final signature = _persistenceSignature(entry);
+    final historicalEdit = _historicalEdit;
+    if (signature == historicalEdit?.baseline) {
+      _hasUnsavedChanges = false;
+      return _repository.getEntryById(entry.id);
+    }
     if (signature == _lastPersistedSignature) {
       _hasUnsavedChanges = false;
       return entry;
     }
-    await _repository.saveEntry(entry, notify: notify);
+    if (_viewedVersion case final version?) {
+      for (final attachment in entry.attachments) {
+        if (version.imageBytes(attachment) case final bytes?) {
+          await _mediaRepository.saveAttachmentBytes(
+              attachment: attachment, bytes: bytes);
+        }
+      }
+    }
+    await _repository.saveEntry(entry,
+        notify: notify,
+        editingHistoricalVersion: historicalEdit != null);
+    if (historicalEdit != null) {
+      _historicalEdit = null;
+      _viewedVersion = null;
+    }
     if (mounted) {
       _hasUnpublishedSave = !notify;
     } else if (!notify) {
@@ -488,28 +517,39 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   Future<void> _runAiFix() async {
     if (_controller.text.trim().isEmpty || _isAiFixing) return;
     setState(() => _isAiFixing = true);
+    final navigator = Navigator.of(context, rootNavigator: true);
+    var progressOpen = true;
+    void closeProgress() {
+      if (!progressOpen) return;
+      progressOpen = false;
+      navigator.pop();
+    }
+
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (context) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Expanded(child: Text('AI 正在修复日记内容…')),
-          ],
+      builder: (context) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Expanded(child: Text('AI 正在修复日记内容…')),
+            ],
+          ),
         ),
       ),
     );
 
     try {
-      final before = _controller.text;
-      final result = await _aiRepairService.repair(
+      final original = _currentEntry();
+      final before = original.content;
+      final result = await widget.aiRepairService.repair(
         before,
         customRule: _useCustomAiFix ? _customAiFixRule : null,
       );
       if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
 
       final hasTextChange = result.correctedText != before;
       final shouldApplyResult = result.applied &&
@@ -518,15 +558,23 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       final messenger = ScaffoldMessenger.of(context);
       messenger.clearSnackBars();
       if (!shouldApplyResult) {
+        closeProgress();
         messenger.showSnackBar(const SnackBar(
           content: Text('无需优化'),
           duration: Duration(seconds: 2),
         ));
       } else {
+        await _repository.saveBeforeAiRepair(original, source: _viewedVersion);
+        if (!mounted) return;
+        closeProgress();
         _undoStack.add(before);
         _redoStack.clear();
         _restoreText(result.correctedText);
-        await _saveEntry();
+        if (_autoSave) {
+          await _waitForPendingAutoSave();
+          if (!mounted) return;
+          await _saveEntry();
+        }
         if (!mounted) return;
         final message = _useCustomAiFix
             ? '已完成自定义修复'
@@ -557,9 +605,13 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       }
     } on AiRepairException catch (error) {
       if (!mounted) return;
-      Navigator.of(context, rootNavigator: true).pop();
+      closeProgress();
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(error.message)));
+    } on Object catch (error) {
+      if (!mounted) return;
+      closeProgress();
+      _showEditorMessage('无法完成 AI 修复：$error');
     } finally {
       if (mounted) setState(() => _isAiFixing = false);
     }
@@ -762,6 +814,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       if (refreshInsight) _loadOrAnalyzeInsight(entry);
       widget.onEntryEdited?.call();
     } else {
+      if (entry == null) await _repository.discardUnsavedVersions(_entryId);
+      if (!mounted) return;
       Navigator.of(context).pop(entry ?? true);
     }
   }
@@ -772,6 +826,13 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     setState(() {
       _isEditing = false;
       _isPreview = false;
+      if (_historicalEdit case final edit?) {
+        _setEditorText(edit.title, edit.body);
+        _attachments
+          ..clear()
+          ..addAll(edit.attachments);
+        _historicalEdit = null;
+      }
     });
     widget.onEditingChanged?.call(false);
     if (_hasUnpublishedSave) {
@@ -784,10 +845,15 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     await _waitForPendingAutoSave();
     if (!mounted) return;
     final sourceId = _sourceEntryId;
+    final viewedVersion = _viewedVersion;
     if (sourceId != null && await _loadExistingEntryState(sourceId)) {
-      if (mounted) _returnToReading();
+      if (mounted) {
+        _viewedVersion = viewedVersion;
+        _returnToReading();
+      }
     } else if (mounted) {
-      Navigator.of(context).pop();
+      await _repository.discardUnsavedVersions(_entryId);
+      if (mounted) Navigator.of(context).pop();
     }
   }
 
@@ -800,6 +866,23 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   void _enterEditMode({TextPosition? position, bool title = false}) {
     if (_isBootstrapping || _isEditing || _isClosing) return;
+    if (_viewedVersion case final version?) {
+      final latestTitle = _titleController.text;
+      final latestBody = _controller.text;
+      final latestAttachments = List<DiaryAttachment>.of(_attachments);
+      _setEditorText(version.title ?? '', version.content);
+      if (version.attachments case final attachments?) {
+        _attachments
+          ..clear()
+          ..addAll(attachments);
+      }
+      _historicalEdit = (
+        title: latestTitle,
+        body: latestBody,
+        attachments: latestAttachments,
+        baseline: _persistenceSignature(_currentEntry()),
+      );
+    }
     if (position != null) {
       final controller = title ? _titleController : _controller;
       controller.selection = TextSelection.collapsed(
@@ -814,6 +897,22 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     widget.onEditingChanged?.call(true);
     _restoreFocus(title ? _titleFocusNode : _focusNode);
   }
+
+  void _setEditorText(String title, String body) {
+    _controller.removeListener(_onTextChanged);
+    _titleController.text = title;
+    _controller.text = body;
+    _controller.addListener(_onTextChanged);
+    _lastObservedTitle = title;
+    _lastObservedText = body;
+    _lastHistoryValue = body;
+    _undoStack.clear();
+    _redoStack.clear();
+  }
+
+  Future<Uint8List?> _readImage(DiaryAttachment attachment) async =>
+      _viewedVersion?.imageBytes(attachment) ??
+      await _mediaRepository.readAttachment(attachment);
 
   Future<void> _closeEditor({_LeaveAction? action}) async {
     if (_isClosing) return;
@@ -865,6 +964,25 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
   }
 
+  Future<void> _openHistory() async {
+    final id = _entryId;
+    final latestBody = _controller.text;
+    final versions = _repository.listVersions(id);
+    await showDialog<void>(
+      context: context,
+      builder: (_) => DiaryHistoryDialog(
+        versions: versions,
+        latestBody: latestBody,
+        selected: _viewedVersion,
+        onSelected: (version) {
+          if (mounted && _entryId == id && !_isEditing) {
+            setState(() => _viewedVersion = version);
+          }
+        },
+      ),
+    );
+  }
+
   Future<void> _openReadMenu() async {
     final overlay =
         Overlay.of(context).context.findRenderObject()! as RenderBox;
@@ -879,6 +997,15 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       ),
       items: const [
         PopupMenuItem(
+          value: _EditorMenuAction.history,
+          child: ListTile(
+            leading: Icon(Icons.history),
+            title: Text('历史版本'),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+          ),
+        ),
+        PopupMenuItem(
           value: _EditorMenuAction.delete,
           child: Row(
             children: [
@@ -892,6 +1019,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     );
     if (action == _EditorMenuAction.delete) {
       await _deleteEntry();
+    } else if (action == _EditorMenuAction.history && mounted) {
+      await _openHistory();
     }
   }
 
@@ -977,6 +1106,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     );
     if (action == null) return;
     switch (action) {
+      case _EditorMenuAction.history:
+        break;
       case _EditorMenuAction.togglePreview:
         setState(() => _isPreview = !_isPreview);
       case _EditorMenuAction.toggleAutoSave:
@@ -994,7 +1125,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   Future<_LeaveAction> _confirmLeave() async {
     if (_autoSave || !_hasUnsavedChanges) return _LeaveAction.save;
-    if (_persistenceSignature(_currentEntry()) == _lastPersistedSignature) {
+    final signature = _persistenceSignature(_currentEntry());
+    if (signature == _lastPersistedSignature ||
+        signature == _historicalEdit?.baseline) {
       return _LeaveAction.save;
     }
     final action = await showDialog<_LeaveAction>(
@@ -1413,6 +1546,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final viewedVersion = _viewedVersion;
+    final readTitle = viewedVersion == null
+        ? _titleController.text
+        : viewedVersion.title ?? '';
     final page = Focus(
       onKeyEvent: (_, event) {
         if (!_isEditing ||
@@ -1481,12 +1618,10 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                     onEdit: (position) =>
                         _enterEditMode(position: position, title: true),
                     child: Text(
-                      _titleController.text.trim().isEmpty
-                          ? '日记'
-                          : _titleController.text,
+                      readTitle.trim().isEmpty ? '日记' : readTitle,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: _titleController.text.trim().isEmpty
+                      style: readTitle.trim().isEmpty
                           ? TextStyle(
                               color: Theme.of(context)
                                   .colorScheme
@@ -1559,7 +1694,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                             ? _MarkdownPreview(
                                 text: _controller.text,
                                 attachments: _attachments,
-                                mediaRepository: _mediaRepository,
+                                readImage: _readImage,
                               )
                             : Center(
                                 child: ConstrainedBox(
@@ -1594,12 +1729,15 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                                 ),
                               ))
                         : _DiaryReadView(
-                            scrollKey: PageStorageKey('diary-read-$_entryId'),
-                            text: _controller.text,
+                            scrollKey: PageStorageKey(viewedVersion == null
+                                ? 'diary-read-$_entryId'
+                                : 'diary-read-$_entryId-${viewedVersion.kind.name}-${viewedVersion.recordedAt.toIso8601String()}'),
+                            text: viewedVersion?.content ?? _controller.text,
                             onEdit: (position) =>
                                 _enterEditMode(position: position),
-                            attachments: _attachments,
-                            mediaRepository: _mediaRepository,
+                            attachments: viewedVersion?.attachments ?? _attachments,
+                            readImage: _readImage,
+                            isHistorical: viewedVersion != null,
                             isAnalyzing: _isAnalyzingDiary,
                             insightFuture: _insightFuture,
                             error: _analysisError,
@@ -1609,7 +1747,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
                   if (_isEditing && _attachments.isNotEmpty)
                     _ImageStrip(
                       attachments: _attachments,
-                      mediaRepository: _mediaRepository,
+                      readImage: _readImage,
                       onInsert: _insertImageMarkdown,
                       onRemove: (attachment) {
                         setState(() {
@@ -1656,6 +1794,8 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   Future<void> _saveWithFeedback() async {
     try {
+      await _waitForPendingAutoSave();
+      if (!mounted || _isClosing || !_isEditing) return;
       final entry = await _saveEntry();
       if (mounted && entry != null) {
         ScaffoldMessenger.of(context)
@@ -2262,6 +2402,7 @@ class _ToolButton extends StatelessWidget {
 }
 
 enum _EditorMenuAction {
+  history,
   togglePreview,
   toggleAutoSave,
   toggleAiFixMode,
@@ -2613,13 +2754,13 @@ class _LocationSheetState extends State<_LocationSheet> {
 class _ImageStrip extends StatelessWidget {
   const _ImageStrip({
     required this.attachments,
-    required this.mediaRepository,
+    required this.readImage,
     required this.onInsert,
     required this.onRemove,
   });
 
   final List<DiaryAttachment> attachments;
-  final DiaryMediaRepository mediaRepository;
+  final Future<Uint8List?> Function(DiaryAttachment) readImage;
   final ValueChanged<DiaryAttachment> onInsert;
   final ValueChanged<DiaryAttachment> onRemove;
 
@@ -2640,7 +2781,7 @@ class _ImageStrip extends StatelessWidget {
                   borderRadius: BorderRadius.circular(12),
                   child: _AttachmentImage(
                     attachment: attachment,
-                    mediaRepository: mediaRepository,
+                    readImage: readImage,
                     width: 88,
                     height: 88,
                     fit: BoxFit.cover,
@@ -2669,14 +2810,14 @@ class _ImageStrip extends StatelessWidget {
 class _AttachmentImage extends StatelessWidget {
   const _AttachmentImage({
     required this.attachment,
-    required this.mediaRepository,
+    required this.readImage,
     this.width,
     this.height,
     this.fit,
   });
 
   final DiaryAttachment attachment;
-  final DiaryMediaRepository mediaRepository;
+  final Future<Uint8List?> Function(DiaryAttachment) readImage;
   final double? width;
   final double? height;
   final BoxFit? fit;
@@ -2684,7 +2825,7 @@ class _AttachmentImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<Uint8List?>(
-      future: mediaRepository.readAttachment(attachment),
+      future: readImage(attachment),
       builder: (context, snapshot) {
         final bytes = snapshot.data;
         if (bytes == null || bytes.isEmpty) {
@@ -2708,7 +2849,8 @@ class _DiaryReadView extends StatelessWidget {
     required this.text,
     required this.onEdit,
     required this.attachments,
-    required this.mediaRepository,
+    required this.readImage,
+    required this.isHistorical,
     required this.isAnalyzing,
     required this.insightFuture,
     required this.error,
@@ -2719,7 +2861,8 @@ class _DiaryReadView extends StatelessWidget {
   final String text;
   final ValueChanged<TextPosition> onEdit;
   final List<DiaryAttachment> attachments;
-  final DiaryMediaRepository mediaRepository;
+  final Future<Uint8List?> Function(DiaryAttachment) readImage;
+  final bool isHistorical;
   final bool isAnalyzing;
   final Future<_ReadInsightData>? insightFuture;
   final String? error;
@@ -2735,13 +2878,31 @@ class _DiaryReadView extends StatelessWidget {
       paragraphs.add(_PreviewLine(
         line: line,
         attachments: attachments,
-        mediaRepository: mediaRepository,
+        readImage: readImage,
         onEdit: (position) => onEdit(TextPosition(
           offset: lineOffset + position.offset,
           affinity: position.affinity,
         )),
       ));
       offset += line.length + 1;
+    }
+    if (isHistorical) {
+      final inlineImageIds = RegExp(r'^!\[[^\]]*\]\(shinen-media://([^)]+)\)$',
+              multiLine: true)
+          .allMatches(text)
+          .map((match) => match.group(1))
+          .toSet();
+      for (final attachment in attachments) {
+        if (inlineImageIds.contains(attachment.id)) continue;
+        paragraphs.add(Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: _AttachmentImage(
+            attachment: attachment,
+            readImage: readImage,
+            fit: BoxFit.contain,
+          ),
+        ));
+      }
     }
     const editButtonClearance = 56.0 + kFloatingActionButtonMargin + 8.0;
     return Padding(
@@ -2756,12 +2917,13 @@ class _DiaryReadView extends StatelessWidget {
           const SizedBox(height: 26),
           _SoftDivider(),
           const SizedBox(height: 20),
-          _ReadInsightSection(
-            isAnalyzing: isAnalyzing,
-            insightFuture: insightFuture,
-            error: error,
-            onRefresh: onRefresh,
-          ),
+          if (!isHistorical)
+            _ReadInsightSection(
+              isAnalyzing: isAnalyzing,
+              insightFuture: insightFuture,
+              error: error,
+              onRefresh: onRefresh,
+            ),
           const SizedBox(height: 24),
           const _ReadEndMark(),
         ],
@@ -3172,12 +3334,12 @@ class _MarkdownPreview extends StatelessWidget {
   const _MarkdownPreview({
     required this.text,
     required this.attachments,
-    required this.mediaRepository,
+    required this.readImage,
   });
 
   final String text;
   final List<DiaryAttachment> attachments;
-  final DiaryMediaRepository mediaRepository;
+  final Future<Uint8List?> Function(DiaryAttachment) readImage;
 
   @override
   Widget build(BuildContext context) {
@@ -3189,7 +3351,7 @@ class _MarkdownPreview extends StatelessWidget {
           _PreviewLine(
             line: line,
             attachments: attachments,
-            mediaRepository: mediaRepository,
+            readImage: readImage,
           ),
       ],
     );
@@ -3200,13 +3362,13 @@ class _PreviewLine extends StatelessWidget {
   const _PreviewLine({
     required this.line,
     required this.attachments,
-    required this.mediaRepository,
+    required this.readImage,
     this.onEdit,
   });
 
   final String line;
   final List<DiaryAttachment> attachments;
-  final DiaryMediaRepository mediaRepository;
+  final Future<Uint8List?> Function(DiaryAttachment) readImage;
   final ValueChanged<TextPosition>? onEdit;
 
   Widget _text({int prefixLength = 0, TextStyle? style}) {
@@ -3257,7 +3419,7 @@ class _PreviewLine extends StatelessWidget {
               borderRadius: BorderRadius.circular(12),
               child: _AttachmentImage(
                 attachment: attachment,
-                mediaRepository: mediaRepository,
+                readImage: readImage,
                 fit: BoxFit.contain,
               ),
             ),

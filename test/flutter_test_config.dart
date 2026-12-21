@@ -5,11 +5,11 @@ import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/data/repositories/diary_storage_backend.dart';
 
 Future<void> testExecutable(FutureOr<void> Function() testMain) async {
-  setUp(() => DiaryRepository.useStorageForTesting(_TestDiaryStorage()));
+  setUp(() => DiaryRepository.useStorageForTesting(TestDiaryStorage()));
   await testMain();
 }
 
-class _TestDiaryStorage implements DiaryStorage {
+class TestDiaryStorage implements DiaryStorage {
   final _records = <String, String>{};
   final _dates = <String, String>{};
 

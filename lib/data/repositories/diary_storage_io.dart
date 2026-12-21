@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart' as sqflite;
@@ -45,16 +47,18 @@ class SqliteDiaryStorage implements DiaryStorage {
   const SqliteDiaryStorage(this.database);
 
   final Database database;
+  static const _readChunkSize = 128 * 1024;
 
   @override
   Future<String?> read(String key) async {
-    final rows = await database.query(
-      'records',
-      columns: ['value'],
-      where: 'key = ?',
-      whereArgs: [key],
-    );
-    return rows.firstOrNull?['value'] as String?;
+    final rows = await database.rawQuery('''
+      SELECT CASE WHEN length(CAST(value AS BLOB)) <= $_readChunkSize
+        THEN value END AS small FROM records WHERE key = ?
+    ''', [key]);
+    if (rows.isEmpty) return null;
+    if (rows.single['small'] case final String small) return small;
+    return database
+        .transaction((tx) async => (await _readPage(tx, [key]))[key]);
   }
 
   @override
@@ -72,12 +76,31 @@ class SqliteDiaryStorage implements DiaryStorage {
 
   Future<Map<String, String>> _readPage(
       DatabaseExecutor transaction, List<String> keys) async {
-    final rows = await transaction.query('records',
-        where: 'key IN (${List.filled(keys.length, '?').join(',')})',
-        whereArgs: keys);
-    return {
-      for (final row in rows) row['key'] as String: row['value'] as String,
-    };
+    final rows = await transaction.rawQuery('''
+      SELECT key,
+        CASE WHEN length(CAST(value AS BLOB)) <= $_readChunkSize THEN value END AS small,
+        length(CAST(value AS BLOB)) AS size
+      FROM records WHERE key IN (${List.filled(keys.length, '?').join(',')})
+    ''', keys);
+    final result = <String, String>{};
+    for (final row in rows) {
+      final key = row['key'] as String;
+      if (row['small'] case final String small) {
+        result[key] = small;
+      } else {
+        // Android's CursorWindow cannot return an entire large image snapshot.
+        final buffer = BytesBuilder(copy: false);
+        final size = row['size'] as int;
+        for (var offset = 1; offset <= size; offset += _readChunkSize) {
+          final slice = await transaction.rawQuery(
+              'SELECT substr(CAST(value AS BLOB), ?, ?) AS part FROM records WHERE key = ?',
+              [offset, _readChunkSize, key]);
+          buffer.add(slice.single['part'] as Uint8List);
+        }
+        result[key] = utf8.decode(buffer.takeBytes());
+      }
+    }
+    return result;
   }
 
   @override

@@ -1073,6 +1073,7 @@ class WebDavSyncService {
       '行动计划': ['stone.tasks.'],
       '回收站': ['diary.trash.'],
       '恢复草稿': ['diary.recovery.'],
+      '日记历史版本': [diaryVersionPrefix],
       '搜索数据': ['ai.embeddings.'],
       '探索记录': ['ai.researchSessions.'],
       '个性化设置': [

@@ -25,6 +25,7 @@ bool isCloudDataKey(String key) => [
       'ai.feedback.',
       'diary.trash.',
       'diary.recovery.',
+      diaryVersionPrefix,
       narrativeArchivePrefix,
     ].any(key.startsWith);
 

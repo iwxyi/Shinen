@@ -215,10 +215,24 @@ extension _AuxiliarySynchronization on WebDavSyncService {
       String? chosen;
       if (downloadOnly) {
         chosen = remote;
+      } else if (key.startsWith(diaryVersionPrefix) &&
+          localHash.isNotEmpty &&
+          remoteHash.isNotEmpty &&
+          localHash != remoteHash) {
+        final order = _versionTime(local!).compareTo(_versionTime(remote!));
+        // Use a stable tie break if two devices report the same timestamp.
+        chosen =
+            order > 0 || (order == 0 && localHash.compareTo(remoteHash) > 0)
+                ? local
+                : remote;
       } else if (localHash == remoteHash || remoteHash == (baseline ?? '')) {
         chosen = local;
       } else if (localHash == (baseline ?? '')) {
         chosen = remote;
+      } else if (key.startsWith(diaryVersionPrefix) &&
+          (local == 'null' || record?['deleted'] == true)) {
+        // A cleanup beats a concurrent rewrite of the same history row.
+        chosen = null;
       } else {
         // Indexes are references, and can safely union; deleted records remain
         // absent and repository validation removes their stale references.
@@ -367,4 +381,9 @@ extension _AuxiliarySynchronization on WebDavSyncService {
           : key.startsWith('memory.')
               ? '记忆'
               : '日记整理';
+}
+
+DateTime _versionTime(String encoded) {
+  final value = jsonDecode(jsonDecode(encoded) as String) as Map;
+  return DateTime.parse(value['recordedAt'] as String);
 }

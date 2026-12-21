@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../app/theme_controller.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../data/models/diary_version.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/local_data_cleanup.dart';
@@ -16,19 +17,26 @@ class _CleanupPage extends StatefulWidget {
 
 class _CleanupPageState extends State<_CleanupPage> {
   final _selection = <LocalDataKind>{};
+  var _versionCleanup = DiaryVersionCleanup.all;
   late var _counts = loadLocalDataCounts();
 
   Future<void> _confirmCleanup(BuildContext context) async {
     final selected = Set.of(_selection);
+    final versionCleanup = _versionCleanup;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('确认永久删除？'),
         scrollable: true,
         content: Text([
-          '以下本机数据将被清空，操作无法撤销。',
+          '将永久删除以下选中的数据。',
           for (final kind in LocalDataKind.values)
-            if (selected.contains(kind)) '• ${kind.label}',
+            if (selected.contains(kind))
+              kind == LocalDataKind.versions
+                  ? '• ${kind.label} · ${versionCleanup.label}'
+                  : '• ${kind.label}',
+          if (selected.contains(LocalDataKind.versions))
+            '版本记录的删除会随 WebDAV 同步。',
         ].join('\n')),
         actions: [
           TextButton(
@@ -55,9 +63,9 @@ class _CleanupPageState extends State<_CleanupPage> {
       ),
     );
     navigator.push(progress);
-    var message = '已清空选中的本机数据';
+    var message = '已清理选中的数据';
     try {
-      final queued = await clearLocalData(selected);
+      final queued = await clearLocalData(selected, versionCleanup: versionCleanup);
       if (queued > 0) {
         message = '已清空选中的资料，$queued 篇日记已加入队列。继续后开始整理。';
       }
@@ -109,10 +117,28 @@ class _CleanupPageState extends State<_CleanupPage> {
                 ),
                 subtitle: Text(snapshot.data?[kind] ??
                     (snapshot.hasError ? '数量读取失败' : '正在统计…')),
+                trailing: kind == LocalDataKind.versions
+                    ? DropdownButton<DiaryVersionCleanup>(
+                        value: _versionCleanup,
+                        items: [
+                          for (final mode in DiaryVersionCleanup.values)
+                            DropdownMenuItem(value: mode, child: Text(mode.label)),
+                        ],
+                        onChanged: (mode) {
+                          if (mode == null) return;
+                          setState(() {
+                            _versionCleanup = mode;
+                            _selection.add(kind);
+                          });
+                        },
+                      )
+                    : null,
                 onTap: () => setState(() {
                   if (!_selection.remove(kind)) _selection.add(kind);
                 }),
-                onLongPress: () => _showPreview(kind),
+                onLongPress: kind == LocalDataKind.versions
+                    ? null
+                    : () => _showPreview(kind),
               ),
           ],
         ),
