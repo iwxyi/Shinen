@@ -57,6 +57,7 @@ import 'package:trace_stone/data/services/ai_context_builder.dart';
 import 'package:trace_stone/data/services/ai_analysis_queue_runner.dart';
 import 'package:trace_stone/data/services/ai_artifact_rebuild_service.dart';
 import 'package:trace_stone/data/services/ai_client_service.dart';
+import 'package:trace_stone/data/services/narrative_sample_service.dart';
 import 'package:trace_stone/data/services/ai_data_inventory_service.dart';
 import 'package:trace_stone/data/services/ai_feedback_service.dart';
 import 'package:trace_stone/data/services/ai_diary_timeline_service.dart';
@@ -1564,6 +1565,88 @@ void main() {
       expect(client.prompts, hasLength(1));
     });
 
+    test('scene experiment uses one original without adding a rewrite', () async {
+      final client = _AgentClient([{'facts':[], 'reading':'选中的那句话'}]);
+      final result = await NarrativeSampleService.compareDayWriting(
+          client, '本篇', sceneOnly:true);
+      expect(jsonDecode(client.prompts.single), {'diary':'本篇'});
+      expect((result['scene'] as Map)['reading'], '选中的那句话');
+    });
+
+    test('sample comparison blinds drafts and can abstain without rewriting', () async {
+      for (final choice in [0, 1, 2]) {
+        final client = _AgentClient([
+          {'reading':'原稿甲'},
+          {'quotes':['原话'], 'reading':'原稿乙'},
+          {'choice':choice,'reading':'不采用的改写'},
+        ]);
+        final result = await NarrativeSampleService.compareDayWriting(client, '原话');
+        expect(client.prompts, hasLength(3));
+        expect(client.prompts.first, client.prompts[1]);
+        final review = jsonDecode(client.prompts.last);
+        expect(review.keys, unorderedEquals(['diary','drafts']));
+        expect(review['drafts'], unorderedEquals(['原稿甲','原稿乙']));
+        if (choice == 0) {
+          expect(result['selected'], 'neither');
+        } else {
+          final drafts = result['drafts'] as Map;
+          expect(drafts[result['selected']]['reading'], review['drafts'][choice - 1]);
+        }
+      }
+    });
+
+    test('scope experiment varies history and prose instructions independently', () async {
+      SharedPreferences.setMockInitialValues({});
+      const repeated = '门口放着一把深蓝色的旧雨伞，伞柄上系着一段灰色的绳子。';
+      final old = _entry(id:'prior-day',date:DateTime(2025,1,1),content:repeated);
+      final entry = _entry(id:'scope-day',date:DateTime(2025,1,2),content:repeated);
+      for (final item in [old, entry]) {
+        await const DiaryRepository().saveEntry(item);
+        await const EntrySummaryRepository().saveSummary(
+            const EntrySummaryService().buildSummary(item, []));
+      }
+      final client = _AgentClient([]);
+      final trial = await DiaryAnalysisService(client:client).scopeTrialPrompts(entry);
+      expect(client.prompts,isEmpty);
+      expect(trial.quotes,greaterThan(0));
+      expect(trial.arms,hasLength(4));
+      for (final arm in trial.arms.entries) {
+        final p = arm.value.user;
+        expect(p,contains(repeated));
+        expect(p.contains(old.id),arm.key.endsWith('_history'));
+        expect(p.contains('不必找联系'),arm.key.startsWith('light_'));
+        expect(p.split('只返回 JSON：').last,trial.arms.values.first.user.split('只返回 JSON：').last);
+      }
+    });
+
+    test('paired day trial shares live context and isolates archive work', () async {
+      SharedPreferences.setMockInitialValues({});
+      final entry = _entry(id:'split-day',content:'我把旧地图放回夹层。');
+      await const DiaryRepository().saveEntry(entry);
+      const summaries = EntrySummaryRepository();
+      await summaries.saveSummary(const EntrySummaryService().buildSummary(entry, []));
+      final client = _AgentClient([{'day_summary': {
+        'title':'旧地图还在', 'analysis':'你把旧地图放回夹层。',
+        'anchor':entry.content, 'hypothesis_key':'keep_map',
+      }}]);
+      final service = DiaryAnalysisService(client:client);
+      final trial = await service.dayTrialPrompts(entry);
+      expect(client.prompts,isEmpty);
+      expect(trial.writing.split('只返回 JSON：').first,
+          trial.combined.split('只返回 JSON：').first);
+      expect(trial.writing,contains(entry.content));
+      expect(trial.writing,contains('"evidence"'));
+      expect(trial.writing,isNot(contains('"thread_increments"')));
+      expect(trial.combined,contains('"thread_increments"'));
+      for (final prompt in [trial.combined, trial.writing]) {
+        final contract = prompt.split('只返回 JSON：').last;
+        expect(contract.indexOf('"evidence"'), inInclusiveRange(0, contract.indexOf('"analysis"') - 1));
+      }
+      await service.analyzeEntry(entry);
+      expect(client.prompts.first,trial.combined);
+      expect(client.systemPrompts.first,trial.system);
+    });
+
     test('day editor can keep a strong draft and only revise when useful', () async {
       SharedPreferences.setMockInitialValues({});
       const anchor = '这回换她给我指路。';
@@ -1607,6 +1690,7 @@ void main() {
         }}])..editorialDecision='revise'..core=core..reading=body
           ..focusQuotes=[anchor]..repairReading=full;
         await DiaryAnalysisService(client:client).analyzeEntry(entry);
+        expect(jsonDecode(client.reviewInput!)['draft_title'], '换她指路');
         if (!body.contains('认不得路')) {
           expect(client.repairInput,isNull);
         } else {
@@ -1615,6 +1699,66 @@ void main() {
         expect((await summaries.getSummary(entry.id))!.dayNarrative,
             client.repairInput == null ? body : full);
       }
+    });
+
+    test('typed editor envelope publishes the corrected reading and title', () async {
+      SharedPreferences.setMockInitialValues({});
+      final entry = _entry(id:'wrapped-review',content:'到站时她在等我。');
+      await const DiaryRepository().saveEntry(entry);
+      const summaries = EntrySummaryRepository();
+      await summaries.saveSummary(const EntrySummaryService().buildSummary(entry, []));
+      const reading = '到站时，你发现她在等你。';
+      final client = _AgentClient([{
+        'type':'json_object', 'content':{'day_summary':{
+          'title':'赶不上车', 'analysis':'你没赶上车，她折回来接你。', 'anchor':entry.content,
+          'hypothesis_key':'waiting_at_station',
+        }},
+      }])..editorEnvelope={
+        'type':'json_object', 'title':'外层标题',
+        'content':{'decision':'revise', 'title':'到站的时候',
+          'focus_quotes':[entry.content], 'reading':reading},
+      };
+      await DiaryAnalysisService(client:client).analyzeEntry(entry);
+      final saved = (await summaries.getSummary(entry.id))!;
+      expect(saved.dayNarrative,reading);
+      expect(saved.dayTitle,'到站的时候');
+      expect(saved.dayProposal!.claim,reading);
+      expect(client.editorCalls,1);
+      expect(client.repairInput,isNull);
+    });
+
+    test('prose pauses do not cause a rewrite or loosen evidence quotes', () async {
+      SharedPreferences.setMockInitialValues({});
+      final entry = _entry(id:'quote-pause',content:'回家才想到可以问一句。');
+      await const DiaryRepository().saveEntry(entry);
+      const summaries = EntrySummaryRepository();
+      await summaries.saveSummary(const EntrySummaryService().buildSummary(entry, []));
+      const reading = '你写“回家才想到，可以问一句”。';
+      final client = _AgentClient([{'day_summary':{
+        'title':'到家以后', 'analysis':'到家才想到。', 'anchor':entry.content,
+        'hypothesis_key':'ask_later',
+      }}])..reading=reading..focusQuotes=['回家才想到，可以问一句'];
+      await DiaryAnalysisService(client:client).analyzeEntry(entry);
+      expect(client.repairInput,isNull);
+      final saved = (await summaries.getSummary(entry.id))!;
+      expect(saved.dayNarrative,reading);
+      expect(saved.dayAnchor,entry.content);
+    });
+
+    test('failed repair does not roll back to another unsupported quote', () async {
+      SharedPreferences.setMockInitialValues({});
+      final entry = _entry(id:'quote-fallback',content:'她说迟早会到。');
+      await const DiaryRepository().saveEntry(entry);
+      const summaries = EntrySummaryRepository();
+      await summaries.saveSummary(const EntrySummaryService().buildSummary(entry, []));
+      const reading = '她说的是迟早，和“已经”还有距离。';
+      final client = _AgentClient([{'day_summary':{
+        'title':'迟早', 'analysis':'她说“已经到了”，你没再等。', 'anchor':entry.content,
+        'hypothesis_key':'not_yet',
+      }}])..reading=reading..repairReading='她说“马上就到”。';
+      await DiaryAnalysisService(client:client).analyzeEntry(entry);
+      expect(jsonDecode(client.repairInput!)['unverified'], ['已经']);
+      expect((await summaries.getSummary(entry.id))!.dayNarrative,reading);
     });
 
     test('unverified quoted prose gets one repair against the original', () async {
@@ -14405,6 +14549,7 @@ class _MapAssetBundle extends CachingAssetBundle {
 class _AgentClient extends AiClientService {
   _AgentClient(this.decisions, {this.firstError, this.beforeReply});
   String? reading;
+  Map<String, dynamic>? editorEnvelope;
   String? editorialDecision;
   int editorCalls = 0;
   List<String>? focusQuotes;
@@ -14436,6 +14581,7 @@ class _AgentClient extends AiClientService {
       editorCalls++;
       reviewInput = userPrompt;
       if (readingError case final failure?) throw failure;
+      if (editorEnvelope != null) return jsonEncode(editorEnvelope);
       return jsonEncode({if (core != null) 'preserve':core, if (editorialDecision != 'keep') 'reading':reading, if (editorialDecision != null) 'decision':editorialDecision, if (focusQuotes != null) 'focus_quotes': focusQuotes});
     }
     if (systemPrompt.startsWith(ClaimReview.prompt)) return checkedDraft(userPrompt);

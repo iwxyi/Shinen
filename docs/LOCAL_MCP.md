@@ -62,6 +62,21 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 
 `queue_status` 与 `queue_list` 返回忽略数量，`queue_list` 可用 `state: "ignored"` 筛选。日记列表、详情和搜索返回 `analysisIgnored` 与 `analysisQueueState`。`diary_list` 可用 `analysis_ignored` 筛选，关闭元数据时也可用。`analysis_get` 的月、年结果包含 `ignoredDiaries`。批量刷新返回被跳过的已忽略日记，单篇主动刷新可恢复整理。
 
+日分析配对实验同样使用 `narrative_sample_start(kind=day)`。通过 `narrative_sample_get` 读回执。每次只跑一篇，不修改默认模型或正式结果。
+
+- 目标 `trial-models` 列出当前模型和同一官方平台、同一提供方的可选模型。自定义端点只用已配置模型。该查询不验证深度思考状态。
+- 目标 `scope:YYYY-MM-DD` 用同一模型对照写作要求和历史材料。随机执行四次独立写作，`full` 沿用原有写作要求，`light` 允许平实表达，`solo` 只读本篇，`history` 另读早于本篇且可在原文核对的历史引文。无可核验旧引文时不发起请求。四份初稿位于 `receipt.split`，每份均包含 `day` 与 `ms`。`quoteCount` 是提供的旧引文数，不代表稿件引用数。用 `inputHash` 比较同一目标在多轮中的四组输入。该实验不写回正式队列和日分析。
+- 目标 `split:YYYY-MM-DD` 只构造一次正式日分析上下文。随机顺序分别请求正式初稿和只含标题、正文、引文的写作稿。回执 `split.combined`、`split.writing` 各含原始 `day` 和请求毫秒数 `ms`。用 `inputHash` 比较重复试跑时输入是否一致。每次两次模型请求，不进入精读和正式存储。
+- 目标 `cross:YYYY-MM-DD:写作模型ID:复核模型ID` 仅支持两个不同的同平台官方模型。每次写一稿，两位复核者独立接收相同原文、初稿和审查要求，互相看不到判断。共三次调用。`issues` 为写作模型自查，`secondIssues` 为另一模型复核。两者都无权改稿，`final` 保持原稿，不能视为通过验收。
+- 目标 `trial:YYYY-MM-DD` 用当前配置，末尾可追加 `:模型ID` 选择目录中的同平台模型。目标日期必须只有一篇日记。读取本篇原文，写作和独立事实审查各调用一次，有可定位的异议时最多再调用一次作者订正。
+- `receipt.trial` 保留 `draft`、`issues`、可选的 `revision`、最终试验稿 `final` 及各次请求耗时 `ms`。审查只提问题。订正稿若改变未授权文字、额外粘贴整篇原文或有重叠冲突，回执保留初稿和诊断。未被指出错误不等于稿件准确。实验稿包含私人信息。
+
+日分析写作对照只在隔离抽样中启用。调用 `narrative_sample_start` 时使用 `kind=day`，目标日期需恰有一篇日记。
+
+- `target=compare:YYYY-MM-DD` 读该篇原文，独立生成直接写和先选引文两稿。第三次调用随机排序后盲选，可弃选。回执 `comparison` 中的 `order` 对应评语顺序，`selected` 是模型选择，仍需对照原文复核。
+- `target=scene:YYYY-MM-DD` 一次调用，先核对人物、动作、原话和差别，再写给本人。回执在 `comparison.scene`。
+- 普通日期沿用正式生成流程。上述实验不加载画像或历史对照，不写入正式结果。对照稿仅用于调试，含私人内容，请勿直接分享。
+
 `narrative_sample_start` 的结果保存在隔离样本里。需要只重生成并保存一个年份时，用 `year_refresh_saved_inputs` 指定 `year`，随后用返回的 `run_id` 调用 `narrative_sample_get`。该入口读取已有日记和月总结，并把年度结果写回时光页，不为缺少的日分析或月总结创建任务。
 
 批量刷新显式传入 `day_ids`、`months`、`years` 和可选的 `profile: true`。返回 `batchId` 与各目标的任务 ID。日记最多 100 篇，月和年合计最多 24 项。同批重复目标会合并，等待中或运行中的任务可复用。`start: true` 会在队列允许时开始，手动暂停仍需通过 `queue_set_paused` 继续。

@@ -29,7 +29,7 @@
       "type": "object",
       "required": ["title", "analysis", "hypothesis_key"],
       "properties": {
-        "title": {"type":"string", "minLength": 3, "maxLength": 30},
+        "title": {"$ref": "#/$defs/text"},
         "analysis": {"$ref": "#/$defs/text"},
         "anchor": {"type": "string"},
         "anchor_thread": {"type": ["object", "null"]},
