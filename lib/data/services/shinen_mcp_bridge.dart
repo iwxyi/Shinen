@@ -647,6 +647,12 @@ class ShinenMcpTools {
                 'include_model_response': _boolean,
                 'continue_from': _string,
                 'verdict_note': _string,
+                'day_draft': {
+                  'type':'object',
+                  'properties': {'title':_string,'analysis':_string,'entry_id':_string,'corpus_revision':_string},
+                  'required':['title','analysis','entry_id','corpus_revision'],
+                  'additionalProperties':false,
+                },
                 'reference_memories': {
                   'type': 'array',
                   'maxItems': 48,
@@ -1050,6 +1056,7 @@ class ShinenMcpTools {
             includeModelResponse: args['include_model_response'] == true,
             continueFrom: args['continue_from'] as String?,
             verdictNote: args['verdict_note'] as String?,
+            dayDraft: args['day_draft'] as Map<String, dynamic>?,
             references: (args['reference_memories'] as List? ?? [])
                 .cast<Map<String, dynamic>>()
                 .map(NarrativeSampleReference.fromJson)

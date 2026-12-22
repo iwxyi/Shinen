@@ -1565,6 +1565,23 @@ void main() {
       expect(client.prompts, hasLength(1));
     });
 
+    test('independent reading sees only the entry and keeps model prose intact', () async {
+      const reply = {'reading': '一句。\n\n再一句。', 'focus_quotes': ['原话']};
+      final inputs = <String>[];
+      Future<String> call(String system, String input) async {
+        expect(system, DiaryAnalysisService.independentReadingPrompt);
+        inputs.add(input);
+        return jsonEncode(reply);
+      }
+      final first = await NarrativeSampleService.independentReading(call, '原话');
+      final next = await NarrativeSampleService.independentReading(call, '改后原话');
+      expect(inputs.map(jsonDecode), [{'today': '原话'}, {'today': '改后原话'}]);
+      expect(first['independent'], reply);
+      expect(first['inputHash'], isNot(next['inputHash']));
+      expect(first['promptHash'], hasLength(64));
+      expect(first['promptHash'], next['promptHash']);
+    });
+
     test('scene experiment uses one original without adding a rewrite', () async {
       final client = _AgentClient([{'facts':[], 'reading':'选中的那句话'}]);
       final result = await NarrativeSampleService.compareDayWriting(
@@ -1619,6 +1636,34 @@ void main() {
       }
     });
 
+    test('fixed draft comparison gives both editors identical input', () async {
+      final entry = _entry(id:'same-input',content:'她说下次要来。');
+      final client = _AgentClient([])..editorEnvelope={
+        'type':'json_object','content':{'decision':'keep'},
+      };
+      final result = await NarrativeSampleService.compareDayEditors(client,entry,
+          {'title':'一次约定','analysis':'她说下次要来。'});
+      expect(client.editorInputs,hasLength(2));
+      expect(client.editorInputs.toSet(),hasLength(1));
+      expect(jsonDecode(client.editorInputs.first)['draft'],'她说下次要来。');
+      expect(result['edits'], {
+        'current':{'decision':'keep'},'grounded':{'decision':'keep'},
+      });
+      await expectLater(NarrativeSampleService.compareDayEditors(client,entry,
+          {'title':'标题','analysis':' '}),throwsFormatException);
+      expect(client.editorCalls,2);
+    });
+
+    test('verb trial changes only the instruction before the final contract', () {
+      const source = '作者写了只返回 JSON：这几个字。\n历史资料\n';
+      const contract = '只返回 JSON：{"day_summary":{}}';
+      final trial = NarrativeSampleService.dayVerbTrialPrompt(source + contract);
+      expect(trial, startsWith(source));
+      expect(trial, endsWith(contract));
+      expect(trial.length, greaterThan((source + contract).length));
+      expect(() => NarrativeSampleService.dayVerbTrialPrompt('无约定'), throwsStateError);
+    });
+
     test('paired day trial shares live context and isolates archive work', () async {
       SharedPreferences.setMockInitialValues({});
       final entry = _entry(id:'split-day',content:'我把旧地图放回夹层。');
@@ -1631,6 +1676,10 @@ void main() {
       }}]);
       final service = DiaryAnalysisService(client:client);
       final trial = await service.dayTrialPrompts(entry);
+      expect(trial.system, contains(DiaryAnalysisService.dayVoice));
+      expect(DiaryAnalysisService.dayEditorPrompt, contains(DiaryAnalysisService.dayVoice));
+      expect(DiaryAnalysisService.independentReadingPrompt, contains(DiaryAnalysisService.dayVoice));
+      expect(trial.system, contains('危机安全模式'));
       expect(client.prompts,isEmpty);
       expect(trial.writing.split('只返回 JSON：').first,
           trial.combined.split('只返回 JSON：').first);
@@ -1638,6 +1687,13 @@ void main() {
       expect(trial.writing,contains('"evidence"'));
       expect(trial.writing,isNot(contains('"thread_increments"')));
       expect(trial.combined,contains('"thread_increments"'));
+      final linked = NarrativeSampleService.dayLinkTrialPrompt(trial.combined);
+      expect(linked.split('只返回 JSON：').first, trial.combined.split('只返回 JSON：').first);
+      final contract = linked.split('只返回 JSON：').last;
+      expect(contract.indexOf('"connection"'), greaterThan(contract.indexOf('"evidence"')));
+      expect(contract.indexOf('"connection"'), lessThan(contract.indexOf('"analysis"')));
+      expect(trial.combined, isNot(contains('"bridge_quote"')));
+      expect(() => NarrativeSampleService.dayLinkTrialPrompt('无约定'), throwsStateError);
       for (final prompt in [trial.combined, trial.writing]) {
         final contract = prompt.split('只返回 JSON：').last;
         expect(contract.indexOf('"evidence"'), inInclusiveRange(0, contract.indexOf('"analysis"') - 1));
@@ -14549,6 +14605,7 @@ class _MapAssetBundle extends CachingAssetBundle {
 class _AgentClient extends AiClientService {
   _AgentClient(this.decisions, {this.firstError, this.beforeReply});
   String? reading;
+  final editorInputs = <String>[];
   Map<String, dynamic>? editorEnvelope;
   String? editorialDecision;
   int editorCalls = 0;
@@ -14579,6 +14636,7 @@ class _AgentClient extends AiClientService {
         return jsonEncode({'reading':repairReading});
       }
       editorCalls++;
+      editorInputs.add(userPrompt);
       reviewInput = userPrompt;
       if (readingError case final failure?) throw failure;
       if (editorEnvelope != null) return jsonEncode(editorEnvelope);

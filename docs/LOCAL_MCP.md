@@ -64,7 +64,11 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 
 日分析配对实验同样使用 `narrative_sample_start(kind=day)`。通过 `narrative_sample_get` 读回执。每次只跑一篇，不修改默认模型或正式结果。
 
+- 目标 `fresh:YYYY-MM-DD[:模型ID]` 隔离试写一次，只给模型当篇全文，要求该日期唯一。可从下列同平台、同提供方模型中临时选择，不改默认配置。返回 `receipt.independent` 原稿、实际模型、原文输入摘要 `inputHash` 和提示摘要 `promptHash`，用于区分输入和写法的变化。按所选模型计费，不触发正式整理。
 - 目标 `trial-models` 列出当前模型和同一官方平台、同一提供方的可选模型。自定义端点只用已配置模型。该查询不验证深度思考状态。
+- 目标 `edit:YYYY-MM-DD` 比较两种精读。传入 `day_draft` 对象，包含前次隔离样本的 `corpus_revision`、本篇 `entry_id`、初稿 `title` 和 `analysis`。只用于仅依赖本篇原文的初稿。原文集合版本不符时中止。随机顺序调用两次，返回 `receipt.edits.current` 和 `receipt.edits.grounded`，分别为正式精读提示和撤回无依据前提、保留有效对照的实验提示。旧实验回执中的 `local` 表示只改局部。两者都只读本篇与初稿，不执行后续引文订正和保存。keep 对应原初稿，`inputHash` 用于确认输入一致。不要提交含个人日记的样本回执。
+- 目标 `links:YYYY-MM-DD` 用同一份材料随机顺序生成两份日分析初稿。`receipt.split.combined` 为正式初稿提示，`links.day.connection` 记录模型选择的场景关系。single 表示单一场景，explicit 需给出连接两处的原话，parallel 仅表示读法上的对照。该标记只供实验核对，不写进正式档案，不用于拦截正文。
+- 目标 `verbs:YYYY-MM-DD` 隔离比较同一篇日记的两份初稿。随机顺序各请求一次，`receipt.split.combined` 使用正式初稿提示，`verbs` 只增加保留原文动词与语气的说明。两者共用材料、模型和输出字段，均不精读或写回。
 - 目标 `scope:YYYY-MM-DD` 用同一模型对照写作要求和历史材料。随机执行四次独立写作，`full` 沿用原有写作要求，`light` 允许平实表达，`solo` 只读本篇，`history` 另读早于本篇且可在原文核对的历史引文。无可核验旧引文时不发起请求。四份初稿位于 `receipt.split`，每份均包含 `day` 与 `ms`。`quoteCount` 是提供的旧引文数，不代表稿件引用数。用 `inputHash` 比较同一目标在多轮中的四组输入。该实验不写回正式队列和日分析。
 - 目标 `split:YYYY-MM-DD` 只构造一次正式日分析上下文。随机顺序分别请求正式初稿和只含标题、正文、引文的写作稿。回执 `split.combined`、`split.writing` 各含原始 `day` 和请求毫秒数 `ms`。用 `inputHash` 比较重复试跑时输入是否一致。每次两次模型请求，不进入精读和正式存储。
 - 目标 `cross:YYYY-MM-DD:写作模型ID:复核模型ID` 仅支持两个不同的同平台官方模型。每次写一稿，两位复核者独立接收相同原文、初稿和审查要求，互相看不到判断。共三次调用。`issues` 为写作模型自查，`secondIssues` 为另一模型复核。两者都无权改稿，`final` 保持原稿，不能视为通过验收。
