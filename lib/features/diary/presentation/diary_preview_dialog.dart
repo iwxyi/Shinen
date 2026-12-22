@@ -325,8 +325,8 @@ class _DiaryPreviewDialogState extends State<DiaryPreviewDialog> {
   Future<_PreviewAnalysis> _loadAnalysis(DiaryEntry entry) async {
     final status = await _insightRepository.getStatus(entry.id);
     final statusLabel = switch (status?.state) {
-      DiaryAnalysisState.queued => '等待分析日记',
-      DiaryAnalysisState.analyzing => '正在分析日记',
+      DiaryAnalysisState.queued => '等待分析',
+      DiaryAnalysisState.analyzing => '分析中',
       DiaryAnalysisState.failed => '分析失败',
       DiaryAnalysisState.incomplete => '分析未完成',
       _ => null,
@@ -834,7 +834,7 @@ class _EntryPreviewPage extends StatelessWidget {
                   child: Text(
                     snapshot.hasError
                         ? '读取分析失败：${snapshot.error}'
-                        : snapshot.data?.status ?? '还没有 AI 分析',
+                        : snapshot.data?.status ?? '等待分析',
                     textAlign: TextAlign.center,
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: colorScheme.onSurfaceVariant,

@@ -169,6 +169,10 @@ void main() {
     expect(find.text('未选择地点'), findsNothing);
     expect(find.text('地点'), findsNothing);
     expect(find.text('天气'), findsNothing);
+    expect(find.text('还没有分析结果'), findsNothing);
+    final waiting = find.text('等待分析');
+    expect(tester.widget<Text>(waiting).style?.color,
+        Theme.of(tester.element(waiting)).colorScheme.onSurfaceVariant);
     Future<void> openHistory() async {
       await tester.tap(find.byTooltip('更多'));
       await tester.pumpAndSettle();

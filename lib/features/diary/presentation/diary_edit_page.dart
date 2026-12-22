@@ -21,6 +21,7 @@ import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
 import '../../../data/models/diary_version.dart';
+import 'diary_analysis_status_line.dart';
 import 'diary_color_picker.dart';
 import 'diary_history_dialog.dart';
 import 'diary_topics.dart';
@@ -1102,7 +1103,6 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('保存这次编辑吗？'),
-        content: const Text('关闭自动保存后，返回前需要确认是否保存。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(_LeaveAction.discard),
@@ -2236,6 +2236,11 @@ class _EditorAccessoryBar extends StatelessWidget {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    _ToolButton(
+                      tooltip: '图片',
+                      onPressed: onImage,
+                      icon: Icons.image_outlined,
+                    ),
                     GestureDetector(
                       onSecondaryTapDown: (details) =>
                           onHeadingLongPress(details.globalPosition),
@@ -2279,11 +2284,6 @@ class _EditorAccessoryBar extends StatelessWidget {
                       tooltip: '分割线',
                       onPressed: onDivider,
                       icon: Icons.horizontal_rule,
-                    ),
-                    _ToolButton(
-                      tooltip: '图片',
-                      onPressed: onImage,
-                      icon: Icons.image_outlined,
                     ),
                   ],
                 ),
@@ -2830,7 +2830,7 @@ class _DiaryReadView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final lines = text.isEmpty ? ['还没有内容。'] : text.split('\n');
+    final lines = text.isEmpty ? const <String>[] : text.split('\n');
     final paragraphs = <Widget>[];
     var offset = 0;
     for (final line in lines) {
@@ -2874,127 +2874,16 @@ class _DiaryReadView extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
         children: [
           ...paragraphs,
-          const SizedBox(height: 26),
-          _SoftDivider(),
-          const SizedBox(height: 20),
-          if (!isHistorical)
+          if (!isHistorical) ...[
+            const SizedBox(height: 16),
+            const Divider(height: 24),
             _ReadInsightSection(
               isAnalyzing: isAnalyzing,
               insightFuture: insightFuture,
               error: error,
               onRefresh: onRefresh,
             ),
-          const SizedBox(height: 24),
-          const _ReadEndMark(),
-        ],
-      ),
-    );
-  }
-}
-
-class _SoftDivider extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: SizedBox(
-        width: 92,
-        height: 12,
-        child: CustomPaint(
-          painter: _InkWashDividerPainter(
-            color: Theme.of(context).colorScheme.outline,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _InkWashDividerPainter extends CustomPainter {
-  const _InkWashDividerPainter({required this.color});
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final centerY = size.height * 0.52;
-    final shader = LinearGradient(
-      colors: [
-        color.withValues(alpha: 0),
-        color.withValues(alpha: 0.30),
-        color.withValues(alpha: 0.78),
-        color.withValues(alpha: 0.30),
-        color.withValues(alpha: 0),
-      ],
-      stops: const [0, 0.22, 0.52, 0.82, 1],
-    ).createShader(Offset.zero & size);
-
-    final basePaint = Paint()
-      ..shader = shader
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 1.6;
-
-    final path = Path()
-      ..moveTo(0, centerY + 0.8)
-      ..cubicTo(size.width * 0.24, centerY - 0.9, size.width * 0.46,
-          centerY + 0.9, size.width * 0.66, centerY)
-      ..cubicTo(size.width * 0.78, centerY - 0.5, size.width * 0.9,
-          centerY + 0.4, size.width, centerY - 0.2);
-    canvas.drawPath(path, basePaint);
-
-    final corePaint = Paint()
-      ..color = color.withValues(alpha: 0.34)
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 2.6;
-    canvas.drawLine(
-      Offset(size.width * 0.39, centerY + 0.1),
-      Offset(size.width * 0.62, centerY - 0.1),
-      corePaint,
-    );
-
-    final washPaint = Paint()
-      ..color = color.withValues(alpha: 0.12)
-      ..style = PaintingStyle.stroke
-      ..strokeCap = StrokeCap.round
-      ..strokeWidth = 4.2;
-    canvas.drawLine(
-      Offset(size.width * 0.45, centerY + 0.5),
-      Offset(size.width * 0.56, centerY + 0.2),
-      washPaint,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _InkWashDividerPainter oldDelegate) {
-    return oldDelegate.color != color;
-  }
-}
-
-class _ReadEndMark extends StatelessWidget {
-  const _ReadEndMark();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final color = theme.colorScheme.onSurfaceVariant;
-    return Center(
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(width: 18, height: 1, color: color.withValues(alpha: 0.42)),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Text(
-              'END',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: color,
-                letterSpacing: 1.8,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          Container(width: 18, height: 1, color: color.withValues(alpha: 0.42)),
+          ],
         ],
       ),
     );
@@ -3016,12 +2905,16 @@ class _ReadInsightSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (isAnalyzing) return const _InsightLoadingBlock();
+    if (isAnalyzing) {
+      return const DiaryAnalysisStatusLine('分析中', running: true);
+    }
     return FutureBuilder<_ReadInsightData>(
       future: insightFuture,
       builder: (context, snapshot) {
         final data = snapshot.data;
         final status = data?.status;
+        final message = status?.message?.trim();
+        final detail = message == null || message.isEmpty ? null : message;
         final summary = data?.summary;
         final busy = status?.state == DiaryAnalysisState.queued ||
             status?.state == DiaryAnalysisState.analyzing;
@@ -3045,22 +2938,23 @@ class _ReadInsightSection extends StatelessWidget {
               _ => null,
             };
         final Widget content = loadError != null
-            ? _InsightErrorBlock(message: loadError)
+            ? DiaryAnalysisStatusLine(loadError)
             : switch (status?.state) {
                 DiaryAnalysisState.failed =>
-                  _InsightErrorBlock(message: status?.message ?? '分析失败'),
-                DiaryAnalysisState.incomplete => _InsightIncompleteBlock(
-                    message: status?.message ?? '分析未完成，稍后可以重新分析。'),
-                DiaryAnalysisState.queued ||
+                  DiaryAnalysisStatusLine(detail ?? '分析失败'),
+                DiaryAnalysisState.incomplete =>
+                  DiaryAnalysisStatusLine(detail ?? '分析未完成'),
+                DiaryAnalysisState.queued =>
+                  DiaryAnalysisStatusLine(detail ?? '等待分析'),
                 DiaryAnalysisState.analyzing =>
-                  _InsightLoadingBlock(message: status?.message),
+                  DiaryAnalysisStatusLine(detail ?? '分析中', running: true),
                 _
                     when data?.proposalReplaced == true ||
                         (summary?.dayProposal != null && !verified) =>
-                  const Text('原文有变化，分析待复核。'),
+                  const DiaryAnalysisStatusLine('原文有变化，分析待复核。'),
                 _ when analysis.isEmpty && data?.insight != null =>
-                  const Text('这篇日记暂时没有可核对的分析。'),
-                _ when analysis.isEmpty => const _InsightEmptyBlock(),
+                  const DiaryAnalysisStatusLine('暂无可核对的分析'),
+                _ when analysis.isEmpty => const DiaryAnalysisStatusLine('等待分析'),
                 _ => SimpleMarkdownText.boldOnly(text: analysis),
               };
         final showRelated = !busy &&
@@ -3159,125 +3053,6 @@ class RelatedDiaryList extends StatelessWidget {
                   '${entry.dayKey}  ${entry.title?.trim().isNotEmpty == true ? entry.title!.trim() : entry.bodyPreview.split('\n').first.trim()}',
             ),
           ),
-      ],
-    );
-  }
-}
-
-class _InsightLoadingBlock extends StatefulWidget {
-  const _InsightLoadingBlock({this.message});
-
-  final String? message;
-
-  @override
-  State<_InsightLoadingBlock> createState() => _InsightLoadingBlockState();
-}
-
-class _InsightLoadingBlockState extends State<_InsightLoadingBlock>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1200),
-  )..repeat(reverse: true);
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final message = widget.message?.trim();
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, _) => Opacity(
-        opacity: 0.45 + _controller.value * 0.35,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Row(
-              children: [
-                SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-                SizedBox(width: 10),
-                Text('正在分析这篇日记',
-                    style:
-                        TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
-              ],
-            ),
-            if (message != null &&
-                message.isNotEmpty &&
-                message != '分析中' &&
-                message != '正在分析这篇日记') ...[
-              const SizedBox(height: 10),
-              Text(message),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _InsightIncompleteBlock extends StatelessWidget {
-  const _InsightIncompleteBlock({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('分析未完成',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
-        const SizedBox(height: 10),
-        Text(message),
-        const SizedBox(height: 8),
-        Text(
-          '可以稍后点底部刷新重新分析。',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      ],
-    );
-  }
-}
-
-class _InsightEmptyBlock extends StatelessWidget {
-  const _InsightEmptyBlock();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('还没有分析结果',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
-        SizedBox(height: 10),
-        Text('等待分析'),
-      ],
-    );
-  }
-}
-
-class _InsightErrorBlock extends StatelessWidget {
-  const _InsightErrorBlock({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text('分析失败',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-        const SizedBox(height: 10),
-        Text(message),
       ],
     );
   }

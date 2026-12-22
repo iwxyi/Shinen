@@ -4844,9 +4844,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('分析未完成'), findsOneWidget);
+    expect(find.text('分析未完成'), findsNothing);
     expect(find.text('本地资料已整理，等待 AI 可用后生成今日分析'), findsOneWidget);
-    expect(find.text('可以稍后点底部刷新重新分析。'), findsOneWidget);
+    expect(find.text('可以稍后点底部刷新重新分析。'), findsNothing);
     expect(find.text('正在结合历史记录与相关日记生成分析。'), findsNothing);
   });
 
@@ -5039,8 +5039,8 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump(const Duration(milliseconds: 100));
 
-    expect(find.text('正在分析这篇日记'), findsOneWidget);
-    expect(find.text('分析中'), findsNothing);
+    expect(find.text('正在分析这篇日记'), findsNothing);
+    expect(find.text('分析中'), findsOneWidget);
     expect(find.textContaining('个阶段'), findsNothing);
 
     await const InsightRepository().saveInsight(DiaryInsight(
@@ -5071,7 +5071,7 @@ void main() {
       find.textContaining('刷新后生成的新洞察', findRichText: true),
       findsOneWidget,
     );
-    expect(find.text('正在分析这篇日记'), findsNothing);
+    expect(find.text('分析中'), findsNothing);
 
     final refresh = find.byTooltip('重新分析');
     await tester.ensureVisible(refresh);

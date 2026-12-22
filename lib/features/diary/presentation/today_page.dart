@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
+import 'diary_analysis_status_line.dart';
 import 'diary_edit_page.dart';
 import 'diary_preview_dialog.dart';
 import '../../../data/models/narrative_proposal.dart';
@@ -1789,17 +1790,27 @@ class _TodayAnalysisCard extends StatelessWidget {
     final status = data?.status;
     final insight = data?.insight;
     if (status?.state == DiaryAnalysisState.analyzing) {
-      return _AnalysisLoadingCard(message: status?.message);
+      final message = status?.message?.trim();
+      return _HomeCard(
+        child: DiaryAnalysisStatusLine(
+          message == null || message.isEmpty ? '分析中' : message,
+          running: true,
+        ),
+      );
     }
     if (status?.state == DiaryAnalysisState.queued) {
-      return const _AnalysisEmptyCard(message: '等待整理');
+      return const _HomeCard(child: DiaryAnalysisStatusLine('等待整理'));
     }
     final failed = status?.state == DiaryAnalysisState.failed ||
         status?.state == DiaryAnalysisState.incomplete;
     if (failed && (insight == null || data?.proposal == null)) {
-      return _AnalysisErrorCard(message: status?.message ?? '分析未完成');
+      return _HomeCard(
+        child: DiaryAnalysisStatusLine(status?.message ?? '分析未完成'),
+      );
     }
-    if (insight == null) return const _AnalysisEmptyCard();
+    if (insight == null) {
+      return const _HomeCard(child: DiaryAnalysisStatusLine('等待分析'));
+    }
     return _AnalysisResultCard(
       insight: insight,
       text: data!.text,
@@ -1807,106 +1818,6 @@ class _TodayAnalysisCard extends StatelessWidget {
       relatedEntries: data!.relatedEntries,
       developerModeFuture: developerModeFuture,
       failureMessage: failed ? status?.message ?? '分析未完成' : null,
-    );
-  }
-}
-
-class _AnalysisEmptyCard extends StatelessWidget {
-  const _AnalysisEmptyCard({this.message = '等待分析'});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return _HomeCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('今日日记分析',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 10),
-          Text(message),
-        ],
-      ),
-    );
-  }
-}
-
-class _AnalysisErrorCard extends StatelessWidget {
-  const _AnalysisErrorCard({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return _HomeCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('分析失败',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 10),
-          Text(message),
-        ],
-      ),
-    );
-  }
-}
-
-class _AnalysisLoadingCard extends StatefulWidget {
-  const _AnalysisLoadingCard({this.message});
-
-  final String? message;
-
-  @override
-  State<_AnalysisLoadingCard> createState() => _AnalysisLoadingCardState();
-}
-
-class _AnalysisLoadingCardState extends State<_AnalysisLoadingCard>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1200),
-  )..repeat(reverse: true);
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return _HomeCard(
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          final opacity = 0.45 + _controller.value * 0.35;
-          return Opacity(
-            opacity: opacity,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Row(
-                  children: [
-                    SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    SizedBox(width: 10),
-                    Text('正在分析今天',
-                        style: TextStyle(
-                            fontSize: 20, fontWeight: FontWeight.w600)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Text(widget.message ?? '分析中'),
-              ],
-            ),
-          );
-        },
-      ),
     );
   }
 }
