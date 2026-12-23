@@ -886,16 +886,29 @@ void main() {
     expect(client.authorCalls,0);
   });
 
-  test('fact review ties each reported quantity to its own paragraph and passes retry feedback', () async {
+  test('editorial preferences alone cannot trigger rewriting', () async {
+    final client = _SurveyClient()..styleOnly = true;
+    final editor = PeriodEditor(client, false, []);
+    final result = await editor.finish([
+      {'index': 0, 'text': '你还是去了。', 'refs': [0]},
+    ], [{'text': '我还是去了。'}], {}, singleReview: true);
+    expect(editor.issues, hasLength(2));
+    expect(result.edits, isEmpty);
+    expect(client.authorCalls, 0);
+    expect(editor.pending, isEmpty);
+  });
+
+  test('fact review ties each reported quantity to its own paragraph and stops after one rejected edit', () async {
     final client=_SurveyClient()..probe=true;
     final editor=PeriodEditor(client,true,[]);
     final result=await editor.finish([
       for(var i=0;i<3;i++) {'index':i,'text':i==2?'你寄了五封信。':'你写下了地址。','refs':[i]},
     ],[for(final t in ['地址一','地址二','我寄了四封信。']) {'text':t}],{});
     expect(client.groups,[[0,1],[2]]);
-    expect(client.authorCalls,2);
-    expect(result.edits,{2:'你寄了四封信。'});
-    expect(result.keep,{2});
+    expect(client.authorCalls,1);
+    expect(result.keep,isEmpty);
+    expect(editor.pending,{2});
+    expect(editor.writing.last,'你寄了五封信。');
     expect(editor.facts,{2});
   });
 
@@ -909,6 +922,8 @@ void main() {
         singleReview: true);
     expect(client.groups, isEmpty);
     expect(editor.issues.single['claim'], '五封信');
+    expect(client.authorCalls, 1);
+    expect(result.keep, {2});
     expect(result.edits, {2: '你寄了四封信。'});
   });
 
@@ -938,21 +953,23 @@ void main() {
       for (var i = 0; i < 3; i++)
         {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
     ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {});
-    expect(client.authorCalls, 2);
-    expect(result.edits, {2: '你寄了四封信。'});
-    expect(result.keep, {2});
+    expect(client.authorCalls, 1);
+    expect(result.keep, isEmpty);
+    expect(editor.pending, {2});
+    expect(editor.writing.last, '你寄了五封信。');
   });
 
-  test('verbatim revision goes back to the writer without losing the draft', () async {
+  test('verbatim revision keeps the draft without another rewrite', () async {
     final client = _SurveyClient()..probe = true..copyFirst = true;
     final editor = PeriodEditor(client, false, []);
     final result = await editor.finish([
       for (var i = 0; i < 3; i++)
         {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
     ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {});
-    expect(client.authorCalls, 2);
-    expect(result.edits, {2: '你寄了四封信。'});
-    expect(result.keep, {2});
+    expect(client.authorCalls, 1);
+    expect(result.keep, isEmpty);
+    expect(editor.pending, {2});
+    expect(editor.writing.last, '你寄了五封信。');
   });
 
   test('comparison keeps only grounded gains and defaults to the original', () async {
@@ -1062,7 +1079,7 @@ void main() {
       id:'month:2025-03',type:PeriodSummaryType.month,start:DateTime(2025,3),
       end:DateTime(2025,3,31),entries:[b,c,a],previous:null,months:const []);
     final proposal = summary!.passages.single.proposal!;
-    expect(proposal.claim,'你给自己留了听清节奏的时间，「先摸了摸泥土」。');
+    expect(proposal.claim,'从关掉节拍器到「先摸了摸泥土」，也许你在试着听清眼前的节奏。');
     expect(summary.brief,proposal.claim);
     expect(proposal.threadIds,hasLength(2));
     expect(proposal.sources.map((s) => s.entryId), unorderedEquals(['studio','garden']));
@@ -2138,6 +2155,7 @@ class _DayNarrativeClient extends AiClientService {
 class _SurveyClient extends AiClientService {
   bool brokenReview = false;
   bool combinedClaims = false;
+  bool styleOnly = false;
   bool copyFirst = false;
   bool selfNarration = false;
   bool probe=false;
@@ -2149,6 +2167,9 @@ class _SurveyClient extends AiClientService {
   Future<String> completeJson({required String systemPrompt,required String userPrompt,
     required int maxTokens,String? idempotencyKey,bool retryTransientFailures=true,
     bool requireJsonResponse=true}) async {
+    if (styleOnly && systemPrompt.startsWith('拾年整篇终审')) {
+      return '{"issues":[{"index":0,"kind":"voice","issue":"换个说法"},{"index":0,"kind":"shallow","issue":"展开一下"}]}';
+    }
     if (combinedClaims && systemPrompt.startsWith('拾年整篇终审')) {
       return '{"issues":[{"index":0,"kind":"fact","issue":"缺少细节"},{"index":1,"kind":"fact","claim":"并不存在的句子","issue":"误读"},{"index":2,"kind":"fact","claim":"五封信","issue":"数量不符"}]}';
     }
@@ -2166,12 +2187,7 @@ class _SurveyClient extends AiClientService {
       if (authorCalls == 1 && selfNarration) {
         return '{"edits":[{"index":2,"text":"我一共寄了四封信。"}]}';
       }
-      if(authorCalls==1) return '{"edits":[{"index":2,"text":"你寄了三封信。"}]}';
-      expect(userPrompt, isNot(contains('三封信')));
-      expect(userPrompt, isNot(contains('五封信')));
-      expect(userPrompt, isNot(contains('地址一')));
-      expect(jsonDecode(userPrompt)['scenes'].single['originals'].single['text'], '我寄了四封信。');
-      expect(jsonDecode(userPrompt)['rejected'].single['reason'], selfNarration ? contains('日记自述') : copyFirst ? contains('整段照抄') : '数量依然不符');
+      if (!combinedClaims) return '{"edits":[{"index":2,"text":"你寄了三封信。"}]}';
       return '{"edits":[{"index":2,"text":"你寄了四封信。"}]}';
     }
     if(probe && systemPrompt.startsWith('拾年成稿对读')){
@@ -2182,7 +2198,7 @@ class _SurveyClient extends AiClientService {
       if (authorCalls == 1 && selfNarration) {
         return '{"choices":[{"index":2,"prefer":"after","self_narration":true,"grounded":true,"preserves_quality":true,"gain":"数量正确"}]}';
       }
-      if(authorCalls==1) return '{"choices":[{"index":2,"prefer":"before","gain":"数量依然不符"}]}';
+      if(!combinedClaims) return '{"choices":[{"index":2,"prefer":"before","gain":"数量依然不符"}]}';
       return '{"choices":[{"index":2,"prefer":"after","gain":"数量正确","grounded":true,"preserves_quality":true}]}';
     }
     if(systemPrompt.startsWith('拾年事实对照')) return '{"issues":[]}';
@@ -2252,6 +2268,7 @@ class _PeriodNarrativeClient extends AiClientService {
       return '{"issues":[]}';
     }
     if (systemPrompt.startsWith('拾年作者修订')) {
+        if (selectScenes != null) fail('A stylistic note cannot trigger a rewrite.');
         return jsonEncode({'edits':[
           {'index':0,'issue':'收尾没有照应','reading':'你给自己留了听清节奏的时间','text':'你给自己留了听清节奏的时间，「先摸了摸泥土」。'},
           {'index':0,'issue':'重复原话','reading':'先摸了摸泥土','text':'先摸了摸泥土。'},

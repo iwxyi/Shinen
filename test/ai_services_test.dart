@@ -11002,7 +11002,7 @@ void main() {
       final unchanged = await PeriodSummaryService(client: semanticFailure)
           .buildMonthSummary(DateTime(2026, 7), monthEntries);
       expect(unchanged.brief,unchanged.editorialTrace!['writing']);
-      expect(semanticFailure.authorCalls,2);
+      expect(semanticFailure.authorCalls,1);
       expect(semanticFailure.requestCount,1);
       expect(unchanged.contextDebugSummary,contains('支付核对和当场换开场白是两件事'));
       expect(unchanged.editorialTrace!['unresolved_indices'],isNotEmpty);
