@@ -11516,6 +11516,62 @@ void main() {
       expect(client.inputs[1].data, contains('第 2 天'));
       expect(client.inputs[0].data, isNot(contains('第 2 天')));
       client.inputs.clear();
+      final shapeId = service.start(NarrativeSampleKind.month, 'shape:2025-01')['run_id'] as String;
+      for (var i = 0; i < 200 && service.read(shapeId)['state'] == 'running'; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(service.read(shapeId)['state'], 'completed');
+      expect(client.inputs, hasLength(3));
+      expect(client.inputs[1].data, client.inputs[2].data);
+      expect(client.inputs[1].system.split('{').first, client.inputs[2].system.split('{').first);
+      expect(client.inputs[1].system, contains('"body"'));
+      expect(client.inputs[2].system, contains('"paragraphs"'));
+      client.inputs.clear();
+      final replyId = service.start(NarrativeSampleKind.month, 'reply:2025-01')['run_id'] as String;
+      for (var i = 0; i < 200 && service.read(replyId)['state'] == 'running'; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final replyRun = service.read(replyId);
+      expect(replyRun['state'], 'completed', reason: replyRun['error']?.toString());
+      final pair = (replyRun['receipt'] as Map)['experiment'] as Map;
+      expect(pair['order'], unorderedEquals(['discovery', 'listening', 'grounded']));
+      expect(pair.containsKey('attachment'), isFalse);
+      expect(client.inputs, hasLength(4));
+      expect(client.inputs[3].data, client.inputs[1].data);
+      expect(client.inputs[1].data, client.inputs[2].data);
+      expect(jsonDecode(client.inputs[1].data)['originals'], pair['originals']);
+      expect(client.inputs[1].system.split('对方知道经过').last,
+          client.inputs[2].system.split('对方知道经过').last);
+      for (final (i, arm) in (pair['order'] as List).indexed) {
+        expect(client.inputs[i + 1].system.contains('不必找出什么深意'), arm == 'listening');
+        expect(client.inputs[i + 1].system.contains('别人说了什么'), arm == 'grounded');
+        expect(pair[arm]['body'], '实验稿');
+      }
+      client.inputs.clear();
+      for (final broken in [false, true]) {
+        client.brokenLinks = broken;
+        final attachId = service.start(NarrativeSampleKind.month, 'attach:2025-01')['run_id'] as String;
+        for (var i = 0; i < 200 && service.read(attachId)['state'] == 'running'; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        final run = service.read(attachId);
+        expect(run['state'], 'completed', reason: run['error']?.toString());
+        final trial = (run['receipt'] as Map)['experiment'] as Map;
+        expect(client.inputs, hasLength(4));
+        expect(client.inputs[1].data, client.inputs[2].data);
+        expect(client.inputs[1].system.split('{').first, client.inputs[2].system.split('{').first);
+        expect(trial['detached']['body'], '实验稿');
+        expect(trial['elapsed_ms'].keys, containsAll(['detached','together','attachment']));
+        if (broken) {
+          expect(trial['attachment']['error'], isNotEmpty);
+        } else {
+          expect(trial['attachment']['links'], hasLength(1));
+          expect(trial['attachment']['links'].single['quote'], '签下了第一场演出的合同。');
+          expect(trial['attachment']['invalid_links'], 3);
+          expect(trial['attachment']['unsupported'], ['实验稿']);
+        }
+        client.inputs.clear();
+      }
       final focusId = service.start(NarrativeSampleKind.month, 'focus:2025-01')['run_id'] as String;
       for (var i = 0; i < 200 && service.read(focusId)['state'] == 'running'; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -11529,8 +11585,8 @@ void main() {
       expect(await const PeriodSummaryRepository().getStatus('month:2025-01'), isNull);
     });
 
-    for (final splitRefs in [false, true]) {
-      test('monthly writer keeps complete letter with splitRefs=$splitRefs', () async {
+    for (final (splitRefs, noPlan) in [(false, false), (true, false), (false, true)]) {
+      test('monthly writer keeps complete letter with splitRefs=$splitRefs noPlan=$noPlan', () async {
         SharedPreferences.setMockInitialValues({});
         final entries = [
           for (var i = 1; i <= 6; i++)
@@ -11542,6 +11598,7 @@ void main() {
         await const DiaryRepository().saveEntry(entries.last);
         final client = _PeriodSummaryAiClientService()
           ..focused = true
+          ..noPlan = noPlan
           ..splitRefs = splitRefs;
         final summary = await PeriodSummaryService(client: client)
             .buildMonthSummary(DateTime(2025, 1), entries);
@@ -14237,6 +14294,7 @@ class _CapturingAiClientService extends AiClientService {
 }
 
 class _MonthExperimentClient extends _PeriodSummaryAiClientService {
+  bool brokenLinks = false;
   final inputs = <({String system, String data})>[];
 
   @override
@@ -14247,7 +14305,24 @@ class _MonthExperimentClient extends _PeriodSummaryAiClientService {
   Future<String> completeJson({required String systemPrompt,
       required String userPrompt, required int maxTokens, String? idempotencyKey,
       bool retryTransientFailures = true, bool requireJsonResponse = true}) {
-    if (systemPrompt.startsWith('拾年月度回顾') || systemPrompt.startsWith('读完这个月') || systemPrompt.startsWith('读完这一个月')) {
+    if (systemPrompt.startsWith('拾年独立挂载')) {
+      inputs.add((system: systemPrompt, data: userPrompt));
+      if (brokenLinks) return Future.value('{}');
+      final data = jsonDecode(userPrompt);
+      expect(data['body'], '实验稿');
+      final ref = data['originals'].last['ref'];
+      return Future.value(jsonEncode({
+        'body': '试图覆盖初稿',
+        'links': [
+          {'claim':'实验稿','ref':ref,'quote':'模型伪造的引用不会采用'},
+          {'claim':'实验稿','ref':'bad','quote':'第一场演出'},
+          {'claim':'','ref':ref},
+          {'claim':'不存在','ref':ref,'quote':'第一场演出'},
+        ],
+        'unsupported':['实验稿','不存在'],
+      }));
+    }
+    if (systemPrompt.startsWith('这是熟悉的人') || systemPrompt.startsWith('拾年月度回顾') || systemPrompt.startsWith('读完这个月') || systemPrompt.startsWith('读完这一个月')) {
       inputs.add((system: systemPrompt, data: userPrompt));
       if (systemPrompt.startsWith('读完这一个月')) {
         final selected = jsonDecode(userPrompt)['groups'].single['originals'] as List;
@@ -14265,6 +14340,7 @@ class _PeriodSummaryAiClientService extends AiClientService {
   final List<Map<String,Object>> yearEdits;
   bool focused = false;
   bool splitRefs = false;
+  bool noPlan = false;
   int focusWrites = 0;
   final steps = <String>[];
   String? lastYearEdit;
@@ -14295,6 +14371,7 @@ class _PeriodSummaryAiClientService extends AiClientService {
   }) async {
     if (focused) steps.add(systemPrompt.split('。').first);
     if (focused && systemPrompt.startsWith('拾年整篇构思')) {
+      if (noPlan) return '{}';
       final rows = jsonDecode(userPrompt)['material'] as List;
       final scene = rows.firstWhere((row) => row['text'].contains('第 1 天'));
       final contract = rows.firstWhere((row) => row['text'].contains('合同'))['ref'];
@@ -14310,15 +14387,31 @@ class _PeriodSummaryAiClientService extends AiClientService {
     if (focused && systemPrompt.startsWith('拾年月度回顾')) {
       focusWrites++;
       final rows = jsonDecode(userPrompt)['groups'].single['originals'] as List;
+      if (noPlan) {
+        expect(rows, hasLength(6));
+        final first = rows.firstWhere((r) => r['text'].contains('第 1 天'));
+        final contract = rows.firstWhere((r) => r['text'].contains('合同'));
+        return jsonEncode({'paragraphs': [
+          {'text': '排练的那些日子，终于有了一场要去的演出。', 'refs': [first['ref'], contract['ref']]},
+        ]});
+      }
       expect(rows, hasLength(2));
       expect(rows.first.containsKey('highlights'), isFalse);
       expect(rows.last['highlights'], ['第一场演出']);
       expect(userPrompt, isNot(contains('构思中的误读')));
       expect(userPrompt, isNot(contains('第 2 天')));
       expect(userPrompt, contains('第一场演出的合同'));
-      expect(systemPrompt, contains('"body"'));
+      expect(systemPrompt, contains('"paragraphs"'));
       expect(systemPrompt, isNot(contains('到了再回')));
-      return jsonEncode({'body': '排练的那些日子，终于有了一场要去的演出。',
+      expect(systemPrompt.indexOf('"quote"'), inInclusiveRange(0, systemPrompt.indexOf('"paragraphs"') - 1));
+      if (!splitRefs) {
+        return jsonEncode({'quote': '第一场演出', 'paragraphs': [
+          {'text': '排练的那些日子，终于有了一场要去的演出。',
+           'refs': [rows.first['ref'], rows.last['ref']], 'key': 'rehearsal'},
+        ]});
+      }
+      return jsonEncode({
+        'body': '排练的那些日子，终于有了一场要去的演出。',
         'sources': [
           {'refs': [rows.first['ref'], if (!splitRefs) rows.last['ref']], 'key': 'rehearsal'},
           if (splitRefs) {'refs': [rows.last['ref']], 'key': 'contract'},

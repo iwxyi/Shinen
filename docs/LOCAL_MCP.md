@@ -89,6 +89,12 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 
 MCP 设置页底部可翻页查看调用记录。桥接使用 `--credentials` 时，历史保存在本机凭据目录中的 `history.sqlite3`。详情保存参数摘要、耗时、成功或失败和响应字段，正文、提问和令牌均省略。桥接状态与历史查询本身不计入应用调用记录。
 
+月度回应对照使用 `kind=month`、`target=reply:2025-01`。在常规隔离抽样后再写三稿，沿用月度对照的输入限制。三次请求的模型、第一组场景、起点、输出预算和纯 body 结构一致。discovery 要求从细节中找出新理解，listening 允许只回应眼前的事，grounded 从作者明确表达的感受、困惑或做法出发，保留他人未说的动机空白。顺序随机，experiment 中保留 order、originals、selected_hash 和 elapsed_ms。三稿不经过终审，也不挂载证据。核对时以 originals 中第一处原文为主，不能将对话口吻当作虚构共同经历的依据。
+
+月度独立挂载对照使用 `kind=month`、`target=attach:2025-01`。沿用月度对照的完整性与长度限制，常规隔离抽样之后额外调用模型三次。两稿只读同一组排在最前的当月场景，以第一处记录为焦点。随机顺序见 `experiment.order`。together 同时给出 body 和 refs，detached 只写 body。独立读者再给 detached 挂载原文，即使挂载失败也保留原稿。attachment.links 只接收能在正文中逐字定位的短语与有效场景编号，quote 取该场景完整原文，不使用模型抄写的引文，invalid_links 是被忽略的条数。unsupported 仅列读者指出且能在正文定位的存疑片段。逐字命中不证明含义、说话人或因果关系正确。elapsed_ms 分开记录三次请求耗时，selected_hash 对应两稿共用的这组输入。实验不改正式总结、队列或模型配置。
+
+月度格式对照使用 `kind=month`、`target=shape:2025-01`。在常规隔离抽样后，复用同一份选材、同一模型、相同正文指令和输出预算，依次额外写两稿。仅 JSON 结构不同，`experiment.selected_simple` 先写整篇 body 再列 sources，`experiment.segmented` 按 paragraphs 同时写 text 和 refs。展示时后者以空行连接到 body，原始数组仍保留。两稿均为未复核的实验稿。选材摘要见 selected_hash。每种格式只跑一次，解读时需考虑随机波动和顺序影响。沿用 trial 的输入限制，不改正式数据。
+
 月度单句对照使用 `kind=month`、`target=focus:2025-01`。在同一轮选材上额外调用一次当前模型，不跑其他对照。用 `experiment.focus` 对比选材后的初稿和终稿，`anchor_verified` 仅表示摘句能在标注的本月来源中逐字找到，不能证明解读成立。抽样和长度限制同下。
 
 月度对照可用 `kind=month`、`target=trial:2025-01`。仅用于调试。正常抽样完成后，若走常规月度写作路径且完整的本月材料不超过 16000 个 UTF-16 单元，再做三次写作对照。回执 `experiment.full` 沿用正式写作提示，`experiment.simple` 采用简短提示。两者只读同一份本月全文，不带上期、不复核。按 `ids` 顺序从 D1 起对应全文输入。`selected_simple` 在正式选材上使用简短提示。可选 `trial:2025-01:模型ID` 额外调用一次同平台同供应商的另一模型，`alternate` 复用正式选材和写作提示，模型可用范围沿用日分析实验，不修改模型设置。对比 `month.editorial_trace.writing` 和 `month.brief` 查看正式路径修订效果。未进入对照时查看 `experiment.skipped`。实验稿均未核验，不能直接发布。普通月份目标不增加请求。

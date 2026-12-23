@@ -927,6 +927,23 @@ void main() {
     expect(result.edits, {2: '你寄了四封信。'});
   });
 
+  test('quoted emphasis reaches comparison, fabricated speech can lose', () async {
+    for (final speech in [false, true]) {
+      final client = _SurveyClient()..probe = true..combinedClaims = true
+        ..quotedEdit = speech ? '你说过“足够了”，寄了四封信。' : '这次的“好多”是四封信。'
+        ..acceptQuoted = !speech;
+      final editor = PeriodEditor(client, false, []);
+      final result = await editor.finish([
+        for (var i = 0; i < 3; i++)
+          {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
+      ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {},
+          singleReview: true);
+      expect(result.edits[2], client.quotedEdit);
+      expect(result.keep.contains(2), !speech);
+      expect(client.authorCalls, 1);
+    }
+  });
+
   test('short monthly review recovers fact checks on malformed output', () async {
     final client = _SurveyClient()..probe = true..brokenReview = true;
     final editor = PeriodEditor(client, false, []);
@@ -2156,6 +2173,8 @@ class _SurveyClient extends AiClientService {
   bool brokenReview = false;
   bool combinedClaims = false;
   bool styleOnly = false;
+  String? quotedEdit;
+  bool acceptQuoted = false;
   bool copyFirst = false;
   bool selfNarration = false;
   bool probe=false;
@@ -2187,6 +2206,7 @@ class _SurveyClient extends AiClientService {
       if (authorCalls == 1 && selfNarration) {
         return '{"edits":[{"index":2,"text":"我一共寄了四封信。"}]}';
       }
+      if (quotedEdit != null) return jsonEncode({'edits': [{'index': 2, 'text': quotedEdit}]});
       if (!combinedClaims) return '{"edits":[{"index":2,"text":"你寄了三封信。"}]}';
       return '{"edits":[{"index":2,"text":"你寄了四封信。"}]}';
     }
@@ -2197,6 +2217,11 @@ class _SurveyClient extends AiClientService {
       expect(pairs[0].containsKey('checks'), isFalse);
       if (authorCalls == 1 && selfNarration) {
         return '{"choices":[{"index":2,"prefer":"after","self_narration":true,"grounded":true,"preserves_quality":true,"gain":"数量正确"}]}';
+      }
+      if (quotedEdit != null) {
+        expect(pairs[2]['after'], quotedEdit);
+        expect(systemPrompt, contains('原话和对白须逐字有据'));
+        if (!acceptQuoted) return '{"choices":[{"index":2,"prefer":"before","gain":"虚构对白"}]}';
       }
       if(!combinedClaims) return '{"choices":[{"index":2,"prefer":"before","gain":"数量依然不符"}]}';
       return '{"choices":[{"index":2,"prefer":"after","gain":"数量正确","grounded":true,"preserves_quality":true}]}';
