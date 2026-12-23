@@ -927,6 +927,21 @@ void main() {
     expect(result.edits, {2: '你寄了四封信。'});
   });
 
+  test('long reviews require a located claim and deduplicate batch findings', () async {
+    for (final yearly in [false, true]) {
+      final client = _SurveyClient()..probe = true..combinedClaims = true;
+      final editor = PeriodEditor(client, yearly, []);
+      await editor.review([
+        for (var i = 0; i < 3; i++)
+          {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
+      ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}]);
+      expect(client.groups, isNotEmpty);
+      expect(editor.issues.single['claim'], '五封信');
+      expect(editor.facts, {2});
+      expect(client.authorCalls, 1);
+    }
+  });
+
   test('quoted emphasis reaches comparison, fabricated speech can lose', () async {
     for (final speech in [false, true]) {
       final client = _SurveyClient()..probe = true..combinedClaims = true

@@ -621,10 +621,10 @@ ${jsonEncode({
           )
         : '''
 
-先读原文，问哪一处经历最值得递还给作者，选能说清它的写法。只返回 JSON 对象，主字段 observations 为数组。
+先读原文，找最值得递还给作者的经历。再看有没有哪种处境下这个理解不成立，或另有独立重要的一面。单篇只写当时的处境。只返回 JSON 对象，主字段 observations 为数组。
 可以写连贯肖像，尤其是情绪、情境、尚无对照的选择。每项用 {"form":"narrative","text":"写给本人的完整短文","kind":"contextChoice","hypothesis_key":"英文短键","evidence_ids":["E编号"]}，不填 portrait。kind 可选 contextChoice、recentNeed、hypothesis。引用实际 E 编号，用具体原话或场景限定理解，保留不确定性与空白，不从孤例断言稳定人格。没有真实反例或代价就用这种写法，不要编造。
 若确有相反选择能改变读法的适用条件，也可用下列对照写法。text 写成适合直接阅读的短文，不在其中放入内部编号、分类或问句。先确定哪段是场景、哪段是反例，再写关于这两段原文的观察。对照项含 text（写给本人的一段观察）、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。先判断这些记录里最值得本人重新理解的是什么，再决定写一个核心判断、连贯的叙事或几个独立读法。按本人关切选择感受、行动或关系的视角，近期文字重心变了不等于性格变了。没有条数目标。
-只有对照项填写 portrait.quoteSourceId 和 portrait.counterSourceId，各填一个 E 编号，可交换组合中的角色。也可比较两条线索中同一模式的不同做法，但只选下列证据里日期和阶段都不同的原文。对照项不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。程序按编号从档案读取出处和引文。counterpoint 和 counterCondition 说清反例中的哪个动作与提案不同。text 是可以独立阅读的第二人称短文，让作者从一句原话或一个具体动作认出自己。用真实例外限定适用范围，保护和代价仅在有依据时自然写进短文，不逐项复述字段。区分阶段状态与长期模式。若两段写的是同一件事或找不到反例，略过这两段。
+只有对照项填写 portrait.quoteSourceId 和 portrait.counterSourceId，各填一个 E 编号，可交换组合中的角色。也可比较两条线索中同一模式的不同做法，但只选下列证据里日期和阶段都不同的原文。对照项不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。程序按编号从档案读取出处和引文。counterpoint 和 counterCondition 说清反例中的哪个动作与提案不同。text 是可以独立阅读的第二人称短文，让作者从一句原话或一个具体动作认出自己。用真实例外限定适用范围，保护和代价仅在有依据时自然写进短文，不逐项复述字段。区分阶段状态与长期模式。同一件事或没有反例时不做对照。仍值得说的处境用 narrative 单独写，不为凑反例丢掉它。
 已有提案沿用 hypothesis_key。历史纠正只限定内容，不在正文转述反馈流程。
 目录里若有用户亲自写下、谈到自己能做什么或主动选择什么的一句原话，可另返回 user_affirmation（entry_id、quote）。
 线索档案与历史资料：${const NarrativeEvidenceService().promptContext(grounding.threads.values)}
@@ -825,14 +825,19 @@ $reviewContext
   NarrativeGrounding _portraitGrounding(Iterable<NarrativeThread> archive,
       Map<String, String> plannedExcerpts, NarrativeProposal? review) {
     final candidates = <NarrativeThread>[];
+    final singleScenes = <NarrativeThread>[];
     final preferred = <String, Set<String>>{};
     for (final thread in archive) {
       final sources = thread.chain
           .where((certificate) => certificate.supportsProposal)
           .map((certificate) => certificate.evidence)
           .toList();
-      if (sources.map((source) => source.entryId).toSet().length < 2) continue;
-      candidates.add(thread);
+      if (sources.isEmpty) continue;
+      if (sources.map((source) => source.entryId).toSet().length == 1) {
+        singleScenes.add(thread);
+      } else {
+        candidates.add(thread);
+      }
       preferred[thread.id] = {
         if (review != null && review.threadIds.contains(thread.id))
           ...review.sources.map((source) => source.id),
@@ -855,13 +860,21 @@ $reviewContext
           .difference(b.firstSeen)
           .compareTo(a.lastSeen.difference(a.firstSeen)));
     final includedTypes = <NarrativeThreadType>{};
+    // Keep the original-excerpt path for a new diary. In a mixed archive
+    // allow one situated reading without treating it as a stable trait.
+    singleScenes.sort((a, b) {
+      final priority = preferred[b.id]!.length.compareTo(preferred[a.id]!.length);
+      return priority != 0 ? priority : b.lastSeen.compareTo(a.lastSeen);
+    });
     final selected = {
       if (review != null)
         ...candidates.where((thread) => review.threadIds.contains(thread.id)),
       ...candidates.where((thread) => thread.verdicts.isNotEmpty).take(2),
       ...candidates.where((thread) => includedTypes.add(thread.type)),
       ...longest.take(1),
+      if (candidates.isNotEmpty) ...singleScenes.take(1),
       ...candidates,
+      if (candidates.isNotEmpty) ...singleScenes,
     };
     return NarrativeGrounding(selected.take(8),
         perThread: 6, preferredEvidence: preferred);
@@ -980,7 +993,8 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
     }
     final results = <ProfileObservation>[];
     final identities = <String>{};
-    for (final raw in value.take(10)) {
+    for (final raw in value) {
+      if (results.length >= 10) break;
       if (raw is! Map<String, dynamic>) continue;
       final item = NarrativeGrounding.expandSourceOption(raw, sourceOptions);
       if (item == null) {

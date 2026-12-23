@@ -1405,7 +1405,7 @@ void main() {
       expect(recalled.summary, isNot(contains('第二份记忆')));
       await service.analyzeEntry(entry);
       expect((await repository.getSummary(entry.id))?.dayQuote, isEmpty);
-      expect(client.prompts.last, contains('不要把一个场景说成整个人'));
+      expect(client.prompts.last, contains('不要把一次做法写成人的能力或性格'));
       await expectLater(
           service.analyzeEntry(entry),
           throwsA(isA<AiClientException>().having(
@@ -1715,11 +1715,11 @@ void main() {
       expect(client.editorInputs,hasLength(2));
       expect(client.editorSystems.toSet(), hasLength(2));
       expect(client.editorSystems, contains(DiaryAnalysisService.dayEditorPrompt));
-      expect(result['order'], unorderedEquals(['current', 'listening']));
+      expect(result['order'], unorderedEquals(['current', 'previous']));
       expect(client.editorInputs.toSet(),hasLength(1));
       expect(jsonDecode(client.editorInputs.first)['draft'],'她说下次要来。');
       expect(result['edits'], {
-        'current':{'decision':'keep'},'listening':{'decision':'keep'},
+        'current':{'decision':'keep'},'previous':{'decision':'keep'},
       });
       await expectLater(NarrativeSampleService.compareDayEditors(client,entry,
           {'title':'标题','analysis':' '}),throwsFormatException);
@@ -1749,9 +1749,17 @@ void main() {
       final service = DiaryAnalysisService(client:client);
       final trial = await service.dayTrialPrompts(entry);
       expect(trial.system, contains(DiaryAnalysisService.dayVoice));
-      expect(DiaryAnalysisService.dayEditorPrompt, contains(DiaryAnalysisService.dayVoice));
+      // Editing should not start a second round of scene selection.
+      expect(DiaryAnalysisService.dayEditorPrompt, isNot(contains(DiaryAnalysisService.dayVoice)));
+      expect(DiaryAnalysisService.dayEditorPrompt, isNot(contains('"preserve"')));
+      expect(DiaryAnalysisService.dayEditorPrompt, contains('不能推出另一方没做或少做'));
       expect(DiaryAnalysisService.independentReadingPrompt, contains(DiaryAnalysisService.dayVoice));
       expect(trial.system, contains('哪一个细节拿掉'));
+      expect(trial.system, contains('再回看整篇'));
+      expect(trial.system, isNot(contains('两处已经说清就停下')));
+      expect(trial.combined, isNot(contains('没关系就略过')));
+      expect(DiaryAnalysisService.dayEditorPrompt, contains('只拆开那层联系'));
+      expect(DiaryAnalysisService.dayEditorPrompt, contains('一次对照不能写成持续转变'));
       expect(trial.system, contains('危机安全模式'));
       expect(client.prompts,isEmpty);
       expect(trial.writing.split('只返回 JSON：').first,
@@ -1763,13 +1771,13 @@ void main() {
       final linked = NarrativeSampleService.dayLinkTrialPrompt(trial.combined);
       expect(linked.split('只返回 JSON：').first, trial.combined.split('只返回 JSON：').first);
       final contract = linked.split('只返回 JSON：').last;
-      expect(contract.indexOf('"connection"'), greaterThan(contract.indexOf('"evidence"')));
+      expect(contract.indexOf('"connection"'), greaterThanOrEqualTo(0));
       expect(contract.indexOf('"connection"'), lessThan(contract.indexOf('"analysis"')));
       expect(trial.combined, isNot(contains('"bridge_quote"')));
       expect(() => NarrativeSampleService.dayLinkTrialPrompt('无约定'), throwsStateError);
       for (final prompt in [trial.combined, trial.writing]) {
         final contract = prompt.split('只返回 JSON：').last;
-        expect(contract.indexOf('"evidence"'), inInclusiveRange(0, contract.indexOf('"analysis"') - 1));
+        expect(contract.indexOf('"analysis"'), inInclusiveRange(0, contract.indexOf('"evidence"') - 1));
       }
       await service.analyzeEntry(entry);
       expect(client.prompts.first,trial.combined);
@@ -8050,6 +8058,7 @@ void main() {
       for (final system in batched.systemPrompts) {
         expect(system, contains('哪一个细节拿掉'));
         expect(system, contains('先接眼前这句话'));
+        expect(system, contains('逐一回应'));
       }
       expect(batched.systemPrompts.last, contains('先写一段连贯的答话'));
       expect(batched.systemPrompts.last, isNot(contains('正文由应用')));
@@ -8644,6 +8653,15 @@ void main() {
           ]);
         }
       }
+      final oneOff = _entry(id: 'new-place', date: DateTime(2025, 8, 1),
+          content: '今天收到了异地调动通知。');
+      await diaries.saveEntry(oneOff);
+      final move = ThreadObservation.idFor(NarrativeThreadType.event, '异地调动');
+      await archive.replaceObservations(oneOff, [
+        ThreadObservation(move, NarrativeThreadType.event, '异地调动',
+            ThreadEvidence.anchor(oneOff, oneOff.content,
+                ThreadIncrement.newEvidence, '调动通知', oneOff.date)),
+      ]);
       await const AiProfilePreferenceRepository().setHidden(
           targetType: AiProfilePreferenceTargetType.relationship,
           targetId: '隐藏的人',
@@ -8660,6 +8678,7 @@ void main() {
           .expand((record) => (record['threads'] as List).cast<String>())
           .toSet();
       expect(ids, hasLength(8));
+      expect(ids, contains(move));
       for (final type in [
         NarrativeThreadType.relationship,
         NarrativeThreadType.pattern,
@@ -8798,7 +8817,7 @@ void main() {
 
       final short = await AiUserProfileService(client: _AgentClient([{
         'observations': [
-          for (final ref in ['unknown', evidence.first])
+          for (final ref in [...List.filled(10, 'unknown'), evidence.first])
             {'form':'narrative', 'kind':'contextChoice', 'text':'那次散步也许是给自己留一点独处时间。',
              'hypothesis_key':'space_to_walk', 'evidence_ids':[ref]},
         ],
@@ -11546,6 +11565,22 @@ void main() {
         expect(client.inputs[i + 1].system.contains('不必找出什么深意'), arm == 'listening');
         expect(client.inputs[i + 1].system.contains('别人说了什么'), arm == 'grounded');
         expect(pair[arm]['body'], '实验稿');
+      }
+      client.inputs.clear();
+      final detailId = service.start(NarrativeSampleKind.month, 'detail:2025-01')['run_id'] as String;
+      for (var i = 0; i < 200 && service.read(detailId)['state'] == 'running'; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      final detail = (service.read(detailId)['receipt'] as Map)['experiment'] as Map;
+      expect(detail['order'], unorderedEquals(['current', 'detail']));
+      expect(client.inputs, hasLength(3));
+      expect(jsonDecode(client.inputs.first.data), detail['selection']);
+      for (final (i, arm) in (detail['order'] as List).indexed) {
+        final request = client.inputs[i + 1];
+        expect(request.data, client.inputs.first.data);
+        expect(request.system.startsWith(client.inputs.first.system), isTrue);
+        expect(request.system.contains('少了它'), arm == 'detail');
+        expect(detail[arm]['body'], '实验稿');
       }
       client.inputs.clear();
       for (final broken in [false, true]) {
@@ -14375,8 +14410,10 @@ class _PeriodSummaryAiClientService extends AiClientService {
       final rows = jsonDecode(userPrompt)['material'] as List;
       final scene = rows.firstWhere((row) => row['text'].contains('第 1 天'));
       final contract = rows.firstWhere((row) => row['text'].contains('合同'))['ref'];
-      return jsonEncode({'focus': '构思中的误读', 'arc': [
-        {'refs': [scene['refs'].first, contract], 'purpose': '构思中的误读',
+      expect(systemPrompt, isNot(contains('"focus":')));
+      expect(systemPrompt, isNot(contains('"purpose":')));
+      return jsonEncode({'arc': [
+        {'refs': [scene['refs'].first, contract],
           'highlights': [
             {'ref': contract, 'quote': '第一场演出'},
             {'ref': contract, 'quote': '构思中的误读'},
@@ -14406,7 +14443,7 @@ class _PeriodSummaryAiClientService extends AiClientService {
       expect(systemPrompt.indexOf('"quote"'), inInclusiveRange(0, systemPrompt.indexOf('"paragraphs"') - 1));
       if (!splitRefs) {
         return jsonEncode({'quote': '第一场演出', 'paragraphs': [
-          {'text': '排练的那些日子，终于有了一场要去的演出。',
+          {'text': '排练的那些日子（${rows.first['ref']}），终于有了一场要去的演出(${rows.last['ref']})。',
            'refs': [rows.first['ref'], rows.last['ref']], 'key': 'rehearsal'},
         ]});
       }
@@ -14431,9 +14468,9 @@ class _PeriodSummaryAiClientService extends AiClientService {
         for(final (i,_) in draft.indexed)
           if(monthReview?.call(i) case final row? )
             if({'reject','replace_passage'}.contains(row['action']))
-              {'index':i,'kind':'fact','issue':row['reason']},
-        if(yearEdits.isNotEmpty) {'index':0,'kind':'fact','issue':'核实动作归属'},
-        if(userPrompt.contains('同日出现')) {'index':0,'kind':'fact','issue':'日期错误'}
+              {'index':i,'kind':'fact','claim':draft[i]['text'],'issue':row['reason']},
+        if(yearEdits.isNotEmpty) {'index':0,'kind':'fact','claim':draft[0]['text'],'issue':'核实动作归属'},
+        if(userPrompt.contains('同日出现')) {'index':0,'kind':'fact','claim':draft[0]['text'],'issue':'日期错误'}
       ]});
     }
     if(systemPrompt.startsWith('拾年作者修订')){

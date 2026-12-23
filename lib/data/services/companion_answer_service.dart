@@ -559,7 +559,7 @@ class CompanionAnswerService {
             'instruction': '支持材料和反例均已查过。如果已有原文足够区分解释，请直接回答。'
                 '只有缺少一条会改变判断的关键材料时才继续查找。'
           else if (turn == 0 && requestedIds.isEmpty && timeRange == null)
-            'instruction': '先分清是在问你，还是在跟你说一件事。只是说给你听时，像朋友一样顺着最在意的细节接一句就停。'
+            'instruction': '先分清是在问你，还是在跟你说一件事。只是说给你听时，像朋友一样回应，别因为抓住一个细节就漏了后面真正为难的地方。'
                 '尊重对方说到的程度，不分析潜意识，不编隐藏的苦衷，不用反问或让对方二选一。需要查证的提问再用工具。',
         });
         Future<String> requestTurn(int maxTokens,
