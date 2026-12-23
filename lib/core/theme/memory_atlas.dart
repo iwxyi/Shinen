@@ -1,0 +1,476 @@
+import 'dart:math' as math;
+import 'package:flutter/material.dart';
+import 'theme_engine.dart';
+import 'scene_paper.dart';
+
+part 'archive_views.dart';
+
+typedef OpenMemory = void Function(String id, BuildContext origin);
+
+/// The projection needs dates and opaque IDs only. Paint at most 31 days at a time.
+class MemoryAtlas extends StatefulWidget {
+  const MemoryAtlas(
+      {super.key,
+      required this.kind,
+      required this.dates,
+      required this.open,
+      this.compact = false});
+  final HistoryLayout kind;
+  final Map<String, String> dates;
+  final OpenMemory open;
+  final bool compact;
+  @override
+  State<MemoryAtlas> createState() => _MemoryAtlasState();
+}
+
+class _MemoryAtlasState extends State<MemoryAtlas> {
+  final _byMonth = <String, Map<String, List<String>>>{};
+  List<String> _months = [];
+  String? _month;
+  bool? _list;
+
+  @override
+  void initState() {
+    super.initState();
+    _index();
+  }
+
+  @override
+  void didUpdateWidget(MemoryAtlas old) {
+    super.didUpdateWidget(old);
+    if (!identical(old.dates, widget.dates)) _index();
+  }
+
+  void _index() {
+    _byMonth.clear();
+    for (final e in widget.dates.entries) {
+      if (e.value.length != 10 || DateTime.tryParse(e.value) == null) continue;
+      final month = e.value.substring(0, 7);
+      ((_byMonth[month] ??= {})[e.value] ??= []).add(e.key);
+    }
+    _months = _byMonth.keys.toList()..sort();
+    if (!_byMonth.containsKey(_month)) _month = _months.lastOrNull;
+  }
+
+  void _chooseDay(String day, BuildContext origin) {
+    final ids = _byMonth[_month]![day]!;
+    if (ids.length == 1) {
+      widget.open(ids.first, origin);
+      return;
+    }
+    showModalBottomSheet<int>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => ListView.builder(
+            shrinkWrap: true,
+            itemCount: ids.length,
+            itemBuilder: (_, i) => ListTile(
+                title: Text('$day · 第 ${i + 1} 篇'),
+                onTap: () => Navigator.pop(ctx, i)))).then((i) {
+      if (i != null && mounted && origin.mounted && widget.dates[ids[i]] == day)
+        widget.open(ids[i], origin);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final kind = widget.kind;
+    final month = _month ?? DateTime.now().toIso8601String().substring(0, 7);
+    final records = _byMonth[month] ?? const <String, List<String>>{};
+    final days = records.keys.toList()..sort();
+    final index = _months.indexOf(month);
+    final archive = kind == HistoryLayout.archive;
+    final volume = const {
+      HistoryLayout.editions,
+      HistoryLayout.chapters,
+      HistoryLayout.files,
+      HistoryLayout.almanac,
+      HistoryLayout.mosaic,
+      HistoryLayout.frames,
+      HistoryLayout.spines,
+      HistoryLayout.heat,
+      HistoryLayout.trail,
+      HistoryLayout.scroll
+    }.contains(kind);
+    final years = _months.map((m) => m.substring(0, 4)).toSet().toList();
+    final selectedYear = years.indexOf(month.substring(0, 4));
+    final title = switch (kind) {
+      HistoryLayout.galaxy => '记忆星系',
+      HistoryLayout.garden => '四季庭院',
+      HistoryLayout.rings => '人生年轮',
+      HistoryLayout.editions => '往期报刊',
+      HistoryLayout.chapters => '章节目录',
+      HistoryLayout.files => '日记文件夹',
+      HistoryLayout.almanac => '书房月历',
+      HistoryLayout.scroll => '山水纪行',
+      HistoryLayout.mosaic => '回忆墙',
+      HistoryLayout.frames => '底片目录',
+      HistoryLayout.spines => '本月藏书',
+      HistoryLayout.heat => '记录热图',
+      HistoryLayout.trail => '旅程足迹',
+      _ => '时光合订本'
+    };
+    final reduced = MediaQuery.disableAnimationsOf(context) ||
+        ThemeLayout.of(context).motion == MotionStyle.still;
+    final style = ThemeLayout.of(context).style;
+    final list = _list ?? (style.chart == ChartMode.list);
+    final showList =
+        archive || list || MediaQuery.accessibleNavigationOf(context);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(const bool.fromEnvironment('THEME_BLIND') ? '记录足迹' : title,
+                style: theme.textTheme.titleLarge),
+            if (!archive)
+              TextButton.icon(
+                  onPressed: () => setState(() => _list = !list),
+                  icon: Icon(list ? Icons.landscape_outlined : Icons.list),
+                  label: Text(list ? '图景' : '日期列表')),
+          ]),
+      Row(children: [
+        IconButton(
+            tooltip: '上一个有记录的月',
+            onPressed: index > 0
+                ? () => setState(() => _month = _months[index - 1])
+                : null,
+            icon: const Icon(Icons.chevron_left)),
+        Expanded(
+            child: Center(
+                child: _months.isEmpty
+                    ? Text(month)
+                    : DropdownButton<String>(
+                        value: month,
+                        isExpanded: true,
+                        alignment: Alignment.center,
+                        items: [
+                          for (final m in _months)
+                            DropdownMenuItem(
+                                value: m,
+                                alignment: Alignment.center,
+                                child: Text(m))
+                        ],
+                        onChanged: (v) => setState(() => _month = v)))),
+        IconButton(
+            tooltip: '下一个有记录的月',
+            onPressed: index >= 0 && index + 1 < _months.length
+                ? () => setState(() => _month = _months[index + 1])
+                : null,
+            icon: const Icon(Icons.chevron_right)),
+      ]),
+      if (!showList && !volume) ...[
+        ClipRRect(
+            borderRadius: BorderRadius.circular(18),
+            child: SizedBox(
+                height: widget.compact ? 214 : 320,
+                child: TweenAnimationBuilder<double>(
+                    key: ValueKey((kind, month)),
+                    tween: Tween(begin: reduced ? 1.0 : 0.0, end: 1),
+                    duration:
+                        reduced ? Duration.zero : style.duration(context, 480),
+                    curve: Curves.easeOutCubic,
+                    builder: (context, t, _) => InteractiveViewer(
+                        key: ValueKey(month),
+                        minScale: 1,
+                        maxScale: 4,
+                        panEnabled: style.swipe && !widget.compact,
+                        scaleEnabled: style.swipe && !widget.compact,
+                        child: LayoutBuilder(builder: (context, box) {
+                          final size = box.biggest;
+                          final art = _AtlasPainter(
+                              kind,
+                              days,
+                              month,
+                              t,
+                              theme.brightness == Brightness.dark,
+                              years.length,
+                              selectedYear,
+                              theme.colorScheme.primary);
+                          return GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTapUp: (details) {
+                                String? nearest;
+                                double best = 22;
+                                for (final day in days) {
+                                  final distance = (art.point(size, day) -
+                                          details.localPosition)
+                                      .distance;
+                                  if (distance < best) {
+                                    nearest = day;
+                                    best = distance;
+                                  }
+                                }
+                                if (nearest != null)
+                                  _chooseDay(nearest, context);
+                              },
+                              child: RepaintBoundary(
+                                  child: Stack(fit: StackFit.expand, children: [
+                                if (kind == HistoryLayout.garden)
+                                  const ArtPlate('garden'),
+                                CustomPaint(size: size, painter: art)
+                              ])));
+                        }))))),
+        const SizedBox(height: 8),
+      ],
+      if (kind == HistoryLayout.rings && years.length > 1)
+        SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (final (i, year) in years.indexed)
+                Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                        label: Text(year, style: theme.textTheme.labelLarge),
+                        selected: i == selectedYear,
+                        onSelected: (_) {
+                          setState(() => _month =
+                              _months.lastWhere((m) => m.startsWith(year)));
+                        })),
+            ])),
+      if (days.isEmpty)
+        const Padding(
+            padding: EdgeInsets.all(12), child: Text('写下第一篇日记，记忆就会出现在这里。'))
+      else ...[
+        Text(
+            '${days.length} 天 · ${records.values.fold<int>(0, (a, b) => a + b.length)} 篇',
+            style: theme.textTheme.labelLarge),
+        const SizedBox(height: 8),
+        if (volume && !showList)
+          _Volume(kind, days, records, _chooseDay, key: ValueKey((kind, month)))
+        else if (showList)
+          for (final day in days.reversed)
+            Builder(
+                builder: (origin) => ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(archive ? Icons.menu_book : Icons.today),
+                    title: Text(day),
+                    trailing: Text('${records[day]!.length} 篇'),
+                    onTap: () => _chooseDay(day, origin)))
+        else
+          SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(children: [
+                for (final day in days.reversed)
+                  Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Builder(
+                          builder: (origin) => ActionChip(
+                              label: Text('${day.substring(8)} 日',
+                                  style: theme.textTheme.labelLarge),
+                              tooltip: day,
+                              onPressed: () => _chooseDay(day, origin)))),
+              ])),
+      ],
+    ]);
+  }
+}
+
+class _AtlasPainter extends CustomPainter {
+  const _AtlasPainter(this.kind, this.days, this.month, this.t, this.dark,
+      this.yearCount, this.selectedYear, this.tint);
+  final Color tint;
+  final int yearCount, selectedYear;
+  final HistoryLayout kind;
+  final List<String> days;
+  final String month;
+  final double t;
+  final bool dark;
+  int get season => int.parse(month.substring(5)) % 12 ~/ 3;
+  double _radius(int i) => .21 + .24 * (i + 1) / math.max(yearCount, 1);
+  Offset point(Size size, String day) {
+    final i = int.parse(day.substring(8)) - 1;
+    final w = size.width, h = size.height;
+    final a = i * math.pi * 2 / 31 - math.pi / 2;
+    if (kind == HistoryLayout.rings) {
+      return Offset(w / 2, h / 2) +
+          Offset.fromDirection(a, math.min(w, h) * _radius(selectedYear));
+    }
+    final col = i % 8, row = i ~/ 8;
+    final rand = math.Random(i + int.parse(month.replaceAll('-', '')));
+    final x = w * (col + .5 + (rand.nextDouble() - .5) * .48) / 8;
+    return Offset(
+        x,
+        h *
+            (kind == HistoryLayout.garden
+                ? .34 + row * .146 + rand.nextDouble() * .065
+                : (row + .5 + (rand.nextDouble() - .5) * .45) / 4));
+  }
+
+  @override
+  void paint(Canvas c, Size s) {
+    final w = s.width, h = s.height;
+    final rect = Offset.zero & s;
+    final sky = kind == HistoryLayout.galaxy;
+    final garden = kind == HistoryLayout.garden;
+    final rand = math.Random(701);
+    Paint fill(Color color) => Paint()..color = color;
+    Paint line(Color color, double width) => fill(color)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width;
+    final colors = sky
+        ? [
+            const Color(0xff091331),
+            Color.lerp(const Color(0xff34336b), tint, .46)!,
+            Color.lerp(const Color(0xff145878), tint, .48)!
+          ]
+        : garden
+            ? (dark
+                ? const [
+                    Color(0xff182b39),
+                    Color(0xff344740),
+                    Color(0xff23382f)
+                  ]
+                : const [
+                    Color(0xffdaeae4),
+                    Color(0xfffff1c7),
+                    Color(0xff8bb28c)
+                  ])
+            : (dark
+                ? const [Color(0xff241a17), Color(0xff553c30)]
+                : const [Color(0xffffeccc), Color(0xffdfb888)]);
+    if (!garden)
+      c.drawRect(
+          rect,
+          Paint()
+            ..shader = LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: colors)
+                .createShader(rect));
+    if (sky) {
+      for (int i = 0; i < 5; i++) {
+        final p =
+            Offset(w * (.17 * i + .1), h * (.24 + .42 * math.sin(i + .7)));
+        final r = h * (.38 + i * .04);
+        c.drawCircle(
+            p,
+            r,
+            Paint()
+              ..shader = RadialGradient(colors: [
+                (i.isEven ? const Color(0xff955dff) : const Color(0xff0097cc))
+                    .withValues(alpha: .38 * t),
+                Colors.transparent
+              ]).createShader(Rect.fromCircle(center: p, radius: r)));
+      }
+      for (int i = 0; i < 180; i++) {
+        c.drawCircle(
+            Offset(rand.nextDouble() * w, rand.nextDouble() * h),
+            rand.nextDouble() * 1.15,
+            fill(Colors.white.withValues(alpha: rand.nextDouble() * .55)));
+      }
+      final path = Path();
+      for (final (i, d) in days.indexed) {
+        final p = point(s, d);
+        if (i == 0) {
+          path.moveTo(p.dx, p.dy);
+        } else {
+          path.lineTo(p.dx, p.dy);
+        }
+      }
+      c.drawPath(path, line(Colors.white.withValues(alpha: .27 * t), 1));
+    } else if (garden) {
+      c.drawRect(rect, fill(Colors.black.withValues(alpha: dark ? 0.52 : .19)));
+    } else {
+      final center = s.center(Offset.zero);
+      final wood = dark ? const Color(0xffe3bd90) : const Color(0xff804a2f);
+      for (int i = 1; i <= 20; i++) {
+        final path = Path();
+        for (int j = 0; j <= 144; j++) {
+          final a = j * math.pi / 72;
+          final r = math.min(w, h) *
+              i *
+              .031 *
+              (1 + .035 * math.sin(5 * a + i * .14) + .024 * math.sin(8 * a));
+          final p = center + Offset.fromDirection(a, r);
+          if (j == 0) {
+            path.moveTo(p.dx, p.dy);
+          } else {
+            path.lineTo(p.dx, p.dy);
+          }
+        }
+        c.drawPath(
+            path,
+            line(wood.withValues(alpha: i % 5 == 0 ? .52 : .24),
+                i % 5 == 0 ? 2 : 1));
+      }
+      // One data ring per recorded year; wood grain above is decorative.
+      for (int i = 0; i < yearCount; i++) {
+        c.drawCircle(
+            center,
+            math.min(w, h) * _radius(i),
+            line(wood.withValues(alpha: i == selectedYear ? .84 : .36),
+                i == selectedYear ? 2.5 : 1));
+      }
+      final text = TextPainter(
+          text: TextSpan(
+              text: month.substring(0, 4),
+              style: TextStyle(
+                  fontFamily: "Roboto",
+                  color: wood,
+                  fontSize: 23,
+                  fontWeight: FontWeight.w600)),
+          textDirection: TextDirection.ltr)
+        ..layout();
+      text.paint(c, center - Offset(text.width / 2, text.height / 2));
+      text.dispose();
+    }
+    for (final day in days) {
+      final p = point(s, day);
+      if (sky) {
+        c.drawCircle(p, 14 * t, fill(const Color(0x244cdfff)));
+        c.drawCircle(p, 7 * t, fill(const Color(0x447cdfff)));
+        c.drawCircle(p, 3.2 * t, fill(const Color(0xfffff6d1)));
+        for (int i = 0; i < 4; i++) {
+          c.drawLine(p, p + Offset.fromDirection(i * math.pi / 2, 9 * t),
+              line(Colors.white70, 1));
+        }
+      } else if (garden) {
+        final bottom = p + Offset(0, h * .17);
+        c.drawCircle(
+            p,
+            20 * t,
+            Paint()
+              ..shader = RadialGradient(
+                      colors: [const Color(0xcc203420), Colors.transparent])
+                  .createShader(Rect.fromCircle(center: p, radius: 21)));
+        c.drawLine(bottom, Offset.lerp(bottom, p, t)!,
+            line(const Color(0xff315639), 2));
+        c.drawOval(
+            Rect.fromCenter(
+                center: p + const Offset(5, 16), width: 12, height: 6),
+            fill(const Color(0xffa8c77f)));
+        final petal = Color.lerp(
+            const [
+              Color(0xfff2f7ff),
+              Color(0xffffb5bf),
+              Color(0xffffe687),
+              Color(0xffff995a)
+            ][season],
+            tint,
+            .15)!;
+        for (int i = 0; i < 6; i++) {
+          c.drawCircle(p + Offset.fromDirection(i * math.pi / 3, 6 * t),
+              4.7 * t, fill(petal));
+        }
+        c.drawCircle(p, 3.5 * t, fill(const Color(0xff94502c)));
+      } else {
+        c.drawCircle(p, 6 * t,
+            fill(dark ? const Color(0xffffd391) : const Color(0xff913f2d)));
+        c.drawCircle(p, 2 * t, fill(const Color(0xfffff2ce)));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_AtlasPainter old) =>
+      tint != old.tint ||
+      yearCount != old.yearCount ||
+      selectedYear != old.selectedYear ||
+      kind != old.kind ||
+      month != old.month ||
+      t != old.t ||
+      dark != old.dark ||
+      days != old.days;
+}

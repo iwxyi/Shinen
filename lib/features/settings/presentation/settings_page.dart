@@ -1,14 +1,27 @@
+import 'dart:convert';
+import 'dart:typed_data';
+import '../../../core/theme/theme_bundle.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:uuid/uuid.dart';
+import '../../../core/theme/theme_pack.dart';
+import '../../../data/services/diary_file_exporter.dart';
 import 'package:flutter/material.dart';
 
 import '../../../app/theme_controller.dart';
 import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/scene_paper.dart';
+import '../../../core/theme/theme_engine.dart';
+import '../../../core/theme/theme_tabs.dart';
+import '../../../core/theme/today_template.dart';
 import '../../../data/models/diary_version.dart';
 import '../../../data/repositories/app_auth_repository.dart';
 import '../../../data/repositories/developer_settings_repository.dart';
 import '../../../data/services/local_data_cleanup.dart';
 import '../../../data/services/shinen_mcp_bridge.dart';
 import 'settings_tool_tiles.dart';
+
+part 'theme_center.dart';
 
 class _CleanupPage extends StatefulWidget {
   const _CleanupPage();
@@ -37,8 +50,7 @@ class _CleanupPageState extends State<_CleanupPage> {
               kind == LocalDataKind.versions
                   ? '• ${kind.label} · ${versionCleanup.label}'
                   : '• ${kind.label}',
-          if (selected.contains(LocalDataKind.versions))
-            '版本记录的删除会随 WebDAV 同步。',
+          if (selected.contains(LocalDataKind.versions)) '版本记录的删除会随 WebDAV 同步。',
         ].join('\n')),
         actions: [
           TextButton(
@@ -67,7 +79,8 @@ class _CleanupPageState extends State<_CleanupPage> {
     navigator.push(progress);
     var message = '已清理选中的数据';
     try {
-      final queued = await clearLocalData(selected, versionCleanup: versionCleanup);
+      final queued =
+          await clearLocalData(selected, versionCleanup: versionCleanup);
       if (queued > 0) {
         message = '已清空选中的资料，$queued 篇日记已加入队列。继续后开始整理。';
       }
@@ -124,7 +137,8 @@ class _CleanupPageState extends State<_CleanupPage> {
                         value: _versionCleanup,
                         items: [
                           for (final mode in DiaryVersionCleanup.values)
-                            DropdownMenuItem(value: mode, child: Text(mode.label)),
+                            DropdownMenuItem(
+                                value: mode, child: Text(mode.label)),
                         ],
                         onChanged: (mode) {
                           if (mode == null) return;
@@ -205,9 +219,14 @@ class SettingsPage extends StatelessWidget {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          const _ThemeModeSection(),
-          const SizedBox(height: 18),
-          const _PaletteSection(),
+          const Card(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                _ThemeModeSection(),
+                Divider(height: 1),
+                _PaletteSection(),
+              ])),
           const SizedBox(height: 18),
           Card(
             child: ListTile(
@@ -216,17 +235,6 @@ class SettingsPage extends StatelessWidget {
               subtitle: const Text('官方 AI / OpenAI 兼容接口'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => Navigator.of(context).pushNamed(AppRoutes.customAi),
-            ),
-          ),
-          const SizedBox(height: 18),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: const Text('回收站'),
-              subtitle: const Text('删除的日记保留 90 天'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () =>
-                  Navigator.of(context).pushNamed(AppRoutes.recycleBin),
             ),
           ),
           const SizedBox(height: 18),
@@ -259,6 +267,21 @@ class SettingsPage extends StatelessWidget {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.of(context)
                       .pushNamed(AppRoutes.diaryImportExport),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.delete_outline),
+                  title: const Text('回收站'),
+                  subtitle: const Text('删除的日记保留 90 天'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () =>
+                      Navigator.of(context).pushNamed(AppRoutes.recycleBin),
                 ),
                 const Divider(height: 1),
                 ListTile(
@@ -412,384 +435,188 @@ class _ThemeModeSection extends StatelessWidget {
     return AnimatedBuilder(
       animation: themeController,
       builder: (context, _) {
-        return Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
               children: [
-                const Text('日夜间',
-                    style:
-                        TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 12),
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.brightness_6_outlined),
+                  const SizedBox(width: 16),
+                  Text('日夜间', style: Theme.of(context).textTheme.titleMedium),
+                ]),
                 SegmentedButton<ThemeMode>(
+                  showSelectedIcon: false,
                   segments: const [
                     ButtonSegment(value: ThemeMode.system, label: Text('跟随')),
                     ButtonSegment(value: ThemeMode.light, label: Text('日间')),
                     ButtonSegment(value: ThemeMode.dark, label: Text('夜间')),
                   ],
                   selected: {themeController.themeMode},
-                  onSelectionChanged: (value) =>
-                      themeController.setThemeMode(value.first),
+                  onSelectionChanged: (v) =>
+                      themeController.setThemeMode(v.first),
                 ),
-              ],
-            ),
-          ),
+              ]),
         );
       },
     );
   }
 }
 
-class _PaletteSection extends StatefulWidget {
+class _PaletteSection extends StatelessWidget {
   const _PaletteSection();
-
-  @override
-  State<_PaletteSection> createState() => _PaletteSectionState();
-}
-
-class _PaletteSectionState extends State<_PaletteSection> {
-  late final _palettes = <ThemePalette>[
-    themeController.palette,
-    ...AppTheme.palettes.where((p) => p.name != themeController.palette.name),
-  ].take(3).toList();
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: themeController,
-      builder: (context, _) {
-        return Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('配色主题',
-                    style:
-                        TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 12),
-                for (final palette in _palettes)
-                  _PaletteTile(
-                    palette: palette,
-                    selected: palette.name == themeController.palette.name,
-                  ),
-                const Divider(),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.palette_outlined),
-                  title: const Text('主题设置'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                        builder: (_) => const _ThemeSettingsPage()),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
+        animation: themeController,
+        builder: (context, _) {
+          final palette = themeController.current;
+          return ListTile(
+            leading: const Icon(Icons.palette_outlined),
+            title: const Text('主题设置'),
+            subtitle: Text('${palette.familyName} · ${palette.toneName}'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => const _ThemeSettingsPage())),
+          );
+        });
   }
 }
 
-class _ThemeSettingsPage extends StatelessWidget {
-  const _ThemeSettingsPage();
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('主题设置')),
-      body: SafeArea(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child: AnimatedBuilder(
-              animation: themeController,
-              builder: (context, _) => LayoutBuilder(
-                builder: (context, constraints) => Column(
-                  children: [
-                    ConstrainedBox(
-                      constraints: BoxConstraints(
-                          maxHeight: constraints.maxHeight * 0.48),
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                        child: _ThemePreview(palette: themeController.palette),
-                      ),
-                    ),
-                    const Divider(),
-                    Expanded(
-                      child: ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                        itemCount: AppTheme.palettes.length,
-                        separatorBuilder: (_, __) => const Divider(),
-                        itemBuilder: (context, index) {
-                          final palette = AppTheme.palettes[index];
-                          return _PaletteTile(
-                            palette: palette,
-                            selected:
-                                palette.name == themeController.palette.name,
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ThemePreview extends StatelessWidget {
-  const _ThemePreview({required this.palette});
-
-  final ThemePalette palette;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final shinen = theme.shinenColors;
-    final isDark = theme.brightness == Brightness.dark;
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: shinen.cardColor(colors.surface, isDark),
-        borderRadius: BorderRadius.circular(shinen.cardRadius + 4),
-        border: Border.all(
-          color: shinen.cardBorderSide(colors.outlineVariant).color,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    palette.name,
-                    style: theme.textTheme.titleMedium,
-                  ),
-                ),
-                _PreviewPill(label: '日'),
-                const SizedBox(width: 6),
-                _PreviewPill(label: '夜'),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Text(
-              '今晚整理了几段旧事，也看见了一点新的节奏。',
-              style: theme.textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: const [
-                Chip(label: Text('时光')),
-                Chip(label: Text('关系')),
-                Chip(label: Text('变化')),
-              ],
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              enabled: false,
-              decoration: const InputDecoration(
-                hintText: '写下一句今天想留下的话',
-                prefixIcon: Icon(Icons.edit_note_outlined),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerRight,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: colors.primaryContainer.withValues(
-                    alpha: isDark ? 0.62 : 0.82,
-                  ),
-                  borderRadius: BorderRadius.only(
-                    topLeft: Radius.circular(shinen.cardRadius + 6),
-                    topRight: Radius.circular(shinen.cardRadius + 6),
-                    bottomLeft: Radius.circular(shinen.cardRadius + 6),
-                    bottomRight: const Radius.circular(8),
-                  ),
-                  border: Border.all(
-                    color: colors.primary.withValues(alpha: 0.16),
-                  ),
-                ),
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                  child: Text(
-                    '慢慢写就好',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PreviewPill extends StatelessWidget {
-  const _PreviewPill({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.primary.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: theme.colorScheme.outlineVariant),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        child: Text(label, style: theme.textTheme.labelSmall),
-      ),
-    );
-  }
-}
-
-class _PaletteTile extends StatelessWidget {
-  const _PaletteTile({required this.palette, required this.selected});
-
-  final ThemePalette palette;
+class ThemeSample extends StatelessWidget {
+  const ThemeSample(
+      {super.key,
+      required this.manifest,
+      this.grouped = false,
+      required this.selected,
+      required this.onTap});
+  final ThemeManifest manifest;
   final bool selected;
+  final bool grouped;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _ColorDot(color: palette.lightBackground),
-              _ColorDot(color: palette.seed),
-              _ColorDot(color: palette.accent),
-            ],
+    final theme =
+        manifest.resolve(dark: Theme.of(context).brightness == Brightness.dark);
+    final colors = theme.colorScheme;
+    return Theme(
+        data: theme,
+        child: Semantics(
+          selected: selected,
+          button: true,
+          child: Material(
+            color: colors.surface,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(
+                    color: selected ? colors.primary : colors.outline,
+                    width: selected ? 2 : 1)),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+                onTap: onTap,
+                child: Padding(
+                  padding: const EdgeInsets.all(3),
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const _LayoutPreview(),
+                        Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Row(children: [
+                              Expanded(
+                                  child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                    Text(
+                                        grouped
+                                            ? manifest.familyName
+                                            : manifest.name,
+                                        style: theme.textTheme.titleMedium),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                        grouped && manifest.classic
+                                            ? '8 款配色 · ${manifest.name}'
+                                            : manifest.description,
+                                        style: theme.textTheme.bodySmall),
+                                  ])),
+                              if (selected)
+                                Icon(Icons.check_circle, color: colors.primary),
+                            ])),
+                      ]),
+                )),
           ),
-          const SizedBox(height: 4),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _ColorDot(color: palette.darkBackground),
-              _ColorDot(color: palette.darkPrimary),
-              _ColorDot(color: palette.darkAccent),
-            ],
-          ),
-        ],
-      ),
-      title: Text(palette.name),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(palette.description),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              _StyleTag(label: '卡片 ${_cardStyleLabel(palette.cardStyle)}'),
-              _StyleTag(label: 'Chip ${_chipStyleLabel(palette.chipStyle)}'),
-              _StyleTag(label: '输入 ${_inputStyleLabel(palette.inputStyle)}'),
-            ],
-          ),
-        ],
-      ),
-      trailing: selected ? const Icon(Icons.check_circle) : null,
-      onTap: () => themeController.setPalette(palette),
-    );
-  }
-
-  String _cardStyleLabel(ShinenCardStyle style) {
-    return switch (style) {
-      ShinenCardStyle.paper => '纯白卡片',
-      ShinenCardStyle.clean => '清透卡片',
-      ShinenCardStyle.archive => '纸感卡片',
-      ShinenCardStyle.glass => '玻璃卡片',
-      ShinenCardStyle.outline => '边框卡片',
-      ShinenCardStyle.letter => '信笺卡片',
-    };
-  }
-
-  String _chipStyleLabel(ShinenChipStyle style) {
-    return switch (style) {
-      ShinenChipStyle.softFill => '柔和底色',
-      ShinenChipStyle.tinted => '强调底色',
-      ShinenChipStyle.outline => '空心边框',
-      ShinenChipStyle.ghost => '透明气泡',
-    };
-  }
-
-  String _inputStyleLabel(ShinenInputStyle style) {
-    return switch (style) {
-      ShinenInputStyle.paper => '纸页输入',
-      ShinenInputStyle.filled => '浅底输入',
-      ShinenInputStyle.underlined => '下划线',
-      ShinenInputStyle.glow => '发光边框',
-      ShinenInputStyle.outline => '纯边框',
-    };
+        ));
   }
 }
 
-class _ColorDot extends StatelessWidget {
-  const _ColorDot({required this.color});
-
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 14,
-      height: 14,
-      margin: const EdgeInsets.only(right: 4),
-      decoration: BoxDecoration(
-        color: color,
-        shape: BoxShape.circle,
-        border: Border.all(color: Theme.of(context).colorScheme.outline),
-      ),
-    );
-  }
-}
-
-class _StyleTag extends StatelessWidget {
-  const _StyleTag({required this.label});
-
-  final String label;
+/// Use the live templates with fixed examples, isolated from app state and scroll.
+class _LayoutPreview extends StatelessWidget {
+  static final _dates = Future.value({
+    for (int i = 1; i < 23; i += 2)
+      'demo-$i': '2026-12-${i.toString().padLeft(2, '0')}'
+  });
+  const _LayoutPreview(
+      {this.size = const Size(940, 565),
+      this.scale = 1,
+      this.fit = BoxFit.fitWidth});
+  final Size size;
+  final double scale;
+  final BoxFit fit;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: theme.colorScheme.outlineVariant),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        child: Text(
-          label,
-          style: theme.textTheme.labelSmall,
-        ),
-      ),
+    final data = TodayModules(
+      dates: _dates,
+      desk: ThemeLayout.of(context).desk,
+      date: SceneDate(date: DateTime.now(), subtitle: '晴 · 23°C'),
+      stories: [
+        for (final (title, excerpt) in [
+          ('在河边等一场日落', '走到桥边时，夕阳刚好落在水面上。沿着堤岸慢慢往回走，路灯一盏一盏亮了起来。'),
+          ('晚风里的桂花香', '拐进小巷，忽然闻到一阵桂花香。原来老院子里那棵树，又到了开花的时候。'),
+        ])
+          TodayStory(id: title, title: title, excerpt: excerpt, open: (_) {})
+      ],
+      loading: false,
+      write: (_) {},
+      search: () {},
+      progress: Card(
+          child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('时光刻度', style: theme.textTheme.titleLarge),
+                    const SizedBox(height: 18),
+                    const LinearProgressIndicator(value: .62),
+                  ]))),
+      memories: const Padding(
+          padding: EdgeInsets.all(20), child: Text('往日回忆  ·  去年的今天')),
+      queue: const SizedBox.shrink(),
+      summary: const SizedBox.shrink(),
     );
+    final viewport = MediaQuery(
+      data: MediaQueryData(
+          size: size,
+          textScaler: TextScaler.linear(scale),
+          disableAnimations: true),
+      child: PrimaryScrollController.none(
+          child: ThemeShell(
+              selectedIndex: 0, onSelect: (_) {}, child: TodayTemplate(data))),
+    );
+    return ExcludeSemantics(
+        child: ExcludeFocus(
+            child: IgnorePointer(
+                child: HeroMode(
+      enabled: false,
+      child: FittedBox(
+          fit: fit, child: SizedBox.fromSize(size: size, child: viewport)),
+    ))));
   }
 }

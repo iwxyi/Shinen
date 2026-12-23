@@ -162,6 +162,9 @@ flutter analyze
 | 文档 | 说明 |
 | --- | --- |
 | [`docs/PRD.md`](docs/PRD.md) | 产品需求文档 |
+| [`docs/THEME_COLLECTION.md`](docs/THEME_COLLECTION.md) | 全部 25 套、80 种配色与统一验收 |
+| [`docs/THEME_FLAGSHIPS.md`](docs/THEME_FLAGSHIPS.md) | 经典拾年、二级配色、旗舰验收与创作者工具 |
+| [`docs/THEME_ENGINE.md`](docs/THEME_ENGINE.md) | 主题引擎、混搭工坊、主题包协议和多尺寸截图验收 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 技术架构与模块边界 |
 | [`docs/MVP_ROADMAP.md`](docs/MVP_ROADMAP.md) | MVP 迭代计划 |
 | [`docs/AI_QUEUE_EXECUTION.md`](docs/AI_QUEUE_EXECUTION.md) | AI 队列的 Web 后台计算、运行边界与构建验证 |

@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import '../../../core/theme/scene_paper.dart';
+import '../../../core/theme/theme_engine.dart';
+import '../../../core/theme/conversation_views.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
@@ -591,7 +594,9 @@ class _CompanionPageState extends State<CompanionPage> {
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 20,
-        title: const Text('树洞'),
+        title:Text(switch(ThemeLayout.of(context).chat){
+          ChatLayout.bubbles=>'树洞', ChatLayout.letters=>'树洞 · 往来书信',ChatLayout.terminal=>'树洞 / Chat.exe',
+        }),
         actions: [
           IconButton(
             tooltip: '新建会话',
@@ -609,7 +614,8 @@ class _CompanionPageState extends State<CompanionPage> {
           ),
         ],
       ),
-      body: Column(
+      body: ScenePaper(
+          child: Column(
         children: [
           Expanded(
             child: FutureBuilder<bool>(
@@ -688,7 +694,7 @@ class _CompanionPageState extends State<CompanionPage> {
             ),
           ),
         ],
-      ),
+      )),
     );
   }
 }
@@ -887,6 +893,18 @@ class _MessageBubble extends StatelessWidget {
     final borderColor = message.isUser
         ? colors.primary.withValues(alpha: isDark ? 0.26 : 0.14)
         : shinen.cardBorderSide(colors.outlineVariant).color;
+    final layout=ThemeLayout.of(context).chat;
+    if(layout!=ChatLayout.bubbles){
+      final terminal=layout==ChatLayout.terminal;
+      return Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+        Padding(padding:const EdgeInsets.symmetric(vertical:8),child:Text(
+          terminal?(message.isUser?'YOU >':'SHINEN >'):(message.isUser?'我的来信':'树洞回信'),
+          style:theme.textTheme.labelLarge?.copyWith(fontFamily:terminal?'Consolas':null,letterSpacing:2,color:colors.primary))),
+        _buildBubble(context,terminal?0:4,message.isError?bubbleColor:colors.surface,borderColor),
+        if(!message.isUser&&message.researchSteps.isNotEmpty)
+          _ResearchStepsView(steps:message.researchSteps,developerMode:developerMode),
+      ]);
+    }
     return Align(
       alignment: message.isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Padding(
@@ -1423,6 +1441,9 @@ class _ConversationStarters extends StatelessWidget {
         '帮我找找以前写过的一件事：'
       ),
     ];
+    if (ThemeLayout.of(context).style.finish != Finish.original) {
+      return ConversationCover(starters: starters, onChoose: onChoose);
+    }
     return Align(
       alignment: Alignment.topCenter,
       child: ConstrainedBox(

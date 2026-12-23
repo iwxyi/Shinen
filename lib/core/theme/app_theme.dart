@@ -6,7 +6,8 @@ class AppTheme {
 
   static const decadePaper = ThemePalette(
     name: '十年纸页',
-    description: '暖纸、墨字与青绿，适合长期默认使用。',
+    scene: ThemeScene.journal,
+    description: '暖纸横线与书页标题',
     seed: Color(0xFF416B62),
     accent: Color(0xFFC9824A),
     darkAccent: Color(0xFFD7A06C),
@@ -30,7 +31,8 @@ class AppTheme {
 
   static const morningWindow = ThemePalette(
     name: '清晨窗光',
-    description: '浅青白、湖蓝与晨光黄，明亮轻盈。',
+    scene: ThemeScene.dawn,
+    description: '旭日远山与悬浮导航',
     seed: Color(0xFF3F7F8C),
     accent: Color(0xFFD8A93B),
     darkAccent: Color(0xFFE0BE65),
@@ -54,7 +56,8 @@ class AppTheme {
 
   static const oldAlbum = ThemePalette(
     name: '旧相册',
-    description: '淡米纸、橄榄灰与胶片红，适合回顾。',
+    scene: ThemeScene.film,
+    description: '胶片齿孔与相纸边框',
     seed: Color(0xFF6F7658),
     accent: Color(0xFFB06452),
     darkAccent: Color(0xFFD28C78),
@@ -78,7 +81,8 @@ class AppTheme {
 
   static const rainyNight = ThemePalette(
     name: '雨夜灯下',
-    description: '深墨蓝、雨色灰与暖灯琥珀，适合夜间书写。',
+    scene: ThemeScene.rain,
+    description: '月光雨丝与半透明卡片',
     seed: Color(0xFF607D9A),
     accent: Color(0xFFD6A85C),
     darkAccent: Color(0xFFE4BE7A),
@@ -102,7 +106,8 @@ class AppTheme {
 
   static const seaSalt = ThemePalette(
     name: '海盐蓝图',
-    description: '冷白、海盐蓝与珊瑚色，清爽理性。',
+    scene: ThemeScene.blueprint,
+    description: '工程网格与宽屏侧栏',
     seed: Color(0xFF2F7C9B),
     accent: Color(0xFFE07A5F),
     darkAccent: Color(0xFFF19A82),
@@ -126,7 +131,8 @@ class AppTheme {
 
   static const osmanthusYard = ThemePalette(
     name: '桂花庭院',
-    description: '庭院绿、桂花金与灰白墙面，温暖有生活感。',
+    scene: ThemeScene.garden,
+    description: '桂花枝叶与弧角卡片',
     seed: Color(0xFF657A43),
     accent: Color(0xFFD79A2B),
     darkAccent: Color(0xFFE3B957),
@@ -150,7 +156,8 @@ class AppTheme {
 
   static const camelliaLetter = ThemePalette(
     name: '山茶信笺',
-    description: '信笺白、山茶红与墨绿，细腻但克制。',
+    scene: ThemeScene.letter,
+    description: '信封折线与居中标题',
     seed: Color(0xFF8E4A55),
     accent: Color(0xFF2F6F61),
     darkAccent: Color(0xFF7FC2B1),
@@ -174,7 +181,8 @@ class AppTheme {
 
   static const frostGinkgo = ThemePalette(
     name: '霜晨银杏',
-    description: '霜灰、银杏黄与深蓝灰，清冷中带一点光。',
+    scene: ThemeScene.frost,
+    description: '银杏扇叶与细线边框',
     seed: Color(0xFF66768A),
     accent: Color(0xFFC9A227),
     darkAccent: Color(0xFFE1C65C),
@@ -221,7 +229,8 @@ class AppTheme {
   static ThemeData get inkStoneDark => themeFrom(inkStone, dark: true);
   static ThemeData get morningMistLight => themeFrom(morningMist);
 
-  static ThemeData themeFrom(ThemePalette palette, {bool dark = false}) {
+  static ThemeData themeFrom(ThemePalette palette,
+      {bool dark = false, ThemeScene? typography}) {
     final background = dark ? palette.darkBackground : palette.lightBackground;
     final surface = dark ? palette.darkSurface : palette.lightSurface;
     final primary = dark ? palette.darkPrimary : palette.seed;
@@ -277,6 +286,12 @@ class AppTheme {
       }),
     );
 
+    final scene = typography ?? palette.scene;
+    final type = Typography.material2021().black.apply(
+          fontFamilyFallback: kIsWeb ? const ['ShinenUICJK'] : null,
+          bodyColor: text,
+          displayColor: text,
+        );
     return ThemeData(
       useMaterial3: true,
       pageTransitionsTheme: kIsWeb
@@ -289,22 +304,22 @@ class AppTheme {
       brightness: dark ? Brightness.dark : Brightness.light,
       colorScheme: scheme,
       scaffoldBackgroundColor: background,
-      textTheme: Typography.material2021().black.apply(
-            fontFamilyFallback: kIsWeb ? const ['ShinenUICJK'] : null,
-            bodyColor: text,
-            displayColor: text,
-          ),
+      textTheme: type.copyWith(
+        titleLarge: scene.heading(type.titleLarge!),
+        titleMedium: scene.heading(type.titleMedium!),
+        headlineSmall: scene.heading(type.headlineSmall!),
+      ),
       appBarTheme: AppBarTheme(
-        centerTitle: false,
+        centerTitle: palette.scene == ThemeScene.letter,
         backgroundColor: background.withValues(alpha: 0.92),
         foregroundColor: text,
         elevation: 0,
-        titleTextStyle: TextStyle(
+        titleTextStyle: scene.heading(TextStyle(
           color: text,
           fontSize: 22,
           fontWeight: FontWeight.w600,
           letterSpacing: 0,
-        ),
+        )),
       ),
       cardTheme: card,
       listTileTheme: ListTileThemeData(shape: listTileShape),
@@ -336,7 +351,10 @@ class AppTheme {
       ),
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: accent,
-        foregroundColor: Colors.white,
+        foregroundColor:
+            ThemeData.estimateBrightnessForColor(accent) == Brightness.dark
+                ? Colors.white
+                : Colors.black87,
         elevation: palette.cardStyle == ShinenCardStyle.glass ? 1 : 0,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(
@@ -356,6 +374,7 @@ class AppTheme {
           border: border,
           accent: accent,
           paper: background,
+          scene: palette.scene,
           cardStyle: palette.cardStyle,
           chipStyle: palette.chipStyle,
           inputStyle: palette.inputStyle,
@@ -377,14 +396,7 @@ class AppTheme {
     required Color surface,
     required Color border,
   }) {
-    final radius = switch (palette.cardStyle) {
-      ShinenCardStyle.paper => 8.0,
-      ShinenCardStyle.clean => 12.0,
-      ShinenCardStyle.archive => 10.0,
-      ShinenCardStyle.glass => 16.0,
-      ShinenCardStyle.outline => 10.0,
-      ShinenCardStyle.letter => 12.0,
-    };
+    final radius = palette.scene.radius;
     final alpha = switch (palette.cardStyle) {
       ShinenCardStyle.paper => 1.0,
       ShinenCardStyle.clean => 1.0,
@@ -418,7 +430,13 @@ class AppTheme {
       clipBehavior: Clip.antiAlias,
       shadowColor: dark ? Colors.black.withValues(alpha: 0.22) : null,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(radius),
+        borderRadius: palette.scene == ThemeScene.garden
+            ? const BorderRadius.only(
+                topLeft: Radius.circular(26),
+                bottomRight: Radius.circular(26),
+                topRight: Radius.circular(6),
+                bottomLeft: Radius.circular(6))
+            : BorderRadius.circular(radius),
         side: BorderSide(color: cardBorder),
       ),
     );
@@ -552,7 +570,10 @@ class AppTheme {
     return ChipThemeData(
       backgroundColor: backgroundColor,
       selectedColor: selectedColor,
-      labelStyle: TextStyle(color: text),
+      labelStyle: TextStyle(
+          color: text,
+          fontFamily: 'Roboto',
+          fontFamilyFallback: const ['ShinenUICJK']),
       side: side,
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       labelPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
@@ -578,14 +599,16 @@ class AppTheme {
     return NavigationBarThemeData(
       backgroundColor: surface,
       indicatorColor: indicator,
-      indicatorShape: switch (palette.navStyle) {
-        ShinenNavStyle.underline => const StadiumBorder(),
-        ShinenNavStyle.pill => const StadiumBorder(),
-        ShinenNavStyle.dot => const CircleBorder(),
-        ShinenNavStyle.softBlock => RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(18),
-          ),
-      },
+      indicatorShape: palette.scene == ThemeScene.blueprint
+          ? const RoundedRectangleBorder()
+          : switch (palette.navStyle) {
+              ShinenNavStyle.underline => const StadiumBorder(),
+              ShinenNavStyle.pill => const StadiumBorder(),
+              ShinenNavStyle.dot => const CircleBorder(),
+              ShinenNavStyle.softBlock => RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(18),
+                ),
+            },
       labelTextStyle: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return TextStyle(
@@ -598,6 +621,54 @@ class AppTheme {
         final selected = states.contains(WidgetState.selected);
         return IconThemeData(color: selected ? primary : muted);
       }),
+    );
+  }
+}
+
+enum ThemeScene {
+  journal,
+  dawn,
+  film,
+  rain,
+  blueprint,
+  garden,
+  letter,
+  frost;
+
+  double get radius => switch (this) {
+        journal => 8,
+        dawn => 26,
+        film => 2,
+        rain => 20,
+        blueprint => 0,
+        garden => 24,
+        letter => 4,
+        frost => 10,
+      };
+
+  TextStyle heading(TextStyle base) {
+    final serif =
+        this == journal || this == film || this == letter || this == garden;
+    return base.copyWith(
+      fontFamily: serif
+          ? 'Georgia'
+          : this == blueprint
+              ? 'Consolas'
+              : null,
+      fontFamilyFallback: [
+        if (serif) ...['Songti SC', 'SimSun', 'Noto Serif CJK SC'],
+        if (kIsWeb) 'ShinenUICJK',
+      ],
+      letterSpacing: switch (this) {
+        letter => 2,
+        blueprint || film => 1,
+        _ => 0
+      },
+      fontWeight: switch (this) {
+        dawn || blueprint => FontWeight.bold,
+        frost => FontWeight.w400,
+        _ => FontWeight.w600
+      },
     );
   }
 }
@@ -620,6 +691,7 @@ class ThemePalette {
     required this.darkText,
     required this.darkTextMuted,
     required this.darkBorder,
+    required this.scene,
     required this.cardStyle,
     required this.chipStyle,
     required this.inputStyle,
@@ -643,6 +715,7 @@ class ThemePalette {
   final Color darkText;
   final Color darkTextMuted;
   final Color darkBorder;
+  final ThemeScene scene;
   final ShinenCardStyle cardStyle;
   final ShinenChipStyle chipStyle;
   final ShinenInputStyle inputStyle;
@@ -666,6 +739,7 @@ class TraceStoneColors extends ThemeExtension<TraceStoneColors> {
     required this.border,
     required this.accent,
     required this.paper,
+    required this.scene,
     required this.cardStyle,
     required this.chipStyle,
     required this.inputStyle,
@@ -682,6 +756,7 @@ class TraceStoneColors extends ThemeExtension<TraceStoneColors> {
   final Color border;
   final Color accent;
   final Color paper;
+  final ThemeScene scene;
   final ShinenCardStyle cardStyle;
   final ShinenChipStyle chipStyle;
   final ShinenInputStyle inputStyle;
@@ -693,16 +768,7 @@ class TraceStoneColors extends ThemeExtension<TraceStoneColors> {
   final Color anxious;
   final Color warm;
 
-  double get cardRadius {
-    return switch (cardStyle) {
-      ShinenCardStyle.paper => 8,
-      ShinenCardStyle.clean => 12,
-      ShinenCardStyle.archive => 10,
-      ShinenCardStyle.glass => 16,
-      ShinenCardStyle.outline => 10,
-      ShinenCardStyle.letter => 12,
-    };
-  }
+  double get cardRadius => scene.radius;
 
   double get controlRadius {
     return switch (shapeScale) {
@@ -747,6 +813,7 @@ class TraceStoneColors extends ThemeExtension<TraceStoneColors> {
     Color? border,
     Color? accent,
     Color? paper,
+    ThemeScene? scene,
     ShinenCardStyle? cardStyle,
     ShinenChipStyle? chipStyle,
     ShinenInputStyle? inputStyle,
@@ -763,6 +830,7 @@ class TraceStoneColors extends ThemeExtension<TraceStoneColors> {
       border: border ?? this.border,
       accent: accent ?? this.accent,
       paper: paper ?? this.paper,
+      scene: scene ?? this.scene,
       cardStyle: cardStyle ?? this.cardStyle,
       chipStyle: chipStyle ?? this.chipStyle,
       inputStyle: inputStyle ?? this.inputStyle,
@@ -784,6 +852,7 @@ class TraceStoneColors extends ThemeExtension<TraceStoneColors> {
       border: Color.lerp(border, other.border, t)!,
       accent: Color.lerp(accent, other.accent, t)!,
       paper: Color.lerp(paper, other.paper, t)!,
+      scene: t < 0.5 ? scene : other.scene,
       cardStyle: t < 0.5 ? cardStyle : other.cardStyle,
       chipStyle: t < 0.5 ? chipStyle : other.chipStyle,
       inputStyle: t < 0.5 ? inputStyle : other.inputStyle,

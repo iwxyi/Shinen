@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import '../../../core/theme/scene_paper.dart';
+import '../../../core/theme/theme_engine.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/constants/app_constants.dart';
@@ -224,7 +226,8 @@ class _ProfilePageState extends State<ProfilePage>
         AiAnalysisQueueRepository.userProfileJobId,
       );
       if (!mounted) return;
-      if (current?.canRun == true || current?.state == AiAnalysisJobState.running) {
+      if (current?.canRun == true ||
+          current?.state == AiAnalysisJobState.running) {
         await _refresh();
         return;
       }
@@ -312,7 +315,8 @@ class _ProfilePageState extends State<ProfilePage>
           ),
         ],
       ),
-      body: RefreshIndicator(
+      body: ScenePaper(
+          child: RefreshIndicator(
         onRefresh: _refresh,
         child: _ProfileContent(
           data: _data,
@@ -330,7 +334,7 @@ class _ProfilePageState extends State<ProfilePage>
             onOpenMembershipShop: _openMembershipShop,
           ),
         ),
-      ),
+      )),
     );
   }
 }
@@ -354,25 +358,18 @@ class _ProfileContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      key: const PageStorageKey('profile-content'),
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.all(20),
-      children: [
-        header,
-        const SizedBox(height: 16),
-        _ProfileAiToolsCard(
+    final layout=ThemeLayout.of(context).profile;
+    final tools=_ProfileAiToolsCard(
             memoryCount: loadingInitial ? null : data.memoryCount,
-            webdavConfigured: data.webdavConfigured),
-        const SizedBox(height: 24),
-        if (loadingInitial)
+            webdavConfigured: data.webdavConfigured);
+    final portrait=loadingInitial ?
           const Center(
             child: Padding(
               padding: EdgeInsets.all(24),
               child: CircularProgressIndicator(),
             ),
           )
-        else
+        :
           _UserProfileCard(
             profileState: data.profileState,
             profileJob: data.profileJob,
@@ -380,9 +377,21 @@ class _ProfileContent extends StatelessWidget {
             rebuildingProfile: rebuildingProfile,
             onRebuildProfile: onRebuildProfile,
             onReviseObservation: onReviseObservation,
-          ),
-      ],
-    );
+          );
+    return LayoutBuilder(builder:(context,box){
+      final wide=layout!=ProfileLayout.cards && box.maxWidth>=700;
+      final controls=Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+        if(layout==ProfileLayout.controlPanel) Padding(padding:const EdgeInsets.only(bottom:14),
+          child:Text('控制面板',style:Theme.of(context).textTheme.headlineSmall)),
+        header,const SizedBox(height:16),tools,
+      ]);
+      return ListView(key:const PageStorageKey('profile-content'),
+        physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.all(20),children:[
+          if(wide)Row(crossAxisAlignment:CrossAxisAlignment.start,children:[
+            Expanded(child:controls),const SizedBox(width:18),Expanded(child:portrait)
+          ])else ...[controls,const SizedBox(height:24),portrait],
+        ]);
+    });
   }
 }
 
@@ -636,7 +645,8 @@ class _UserProfileCardState extends State<_UserProfileCard> {
         [
           '侧面像 · ${_isCurrentPhase(observation) ? '最近的处境' : '较长期的线索'}',
           _portraitText(observation),
-          if (observation.portrait != null) '反例原文 “${observation.portrait!.counterQuote}”',
+          if (observation.portrait != null)
+            '反例原文 “${observation.portrait!.counterQuote}”',
           if (observation.portrait?.stage.isNotEmpty == true)
             '线索阶段 ${observation.portrait!.stage}',
         ].join('\n\n'),
@@ -705,7 +715,9 @@ class _UserProfileCardState extends State<_UserProfileCard> {
     }
     return {
       portrait.scene,
-      portrait.possibleProtection.isEmpty ? portrait.meaning : portrait.possibleProtection,
+      portrait.possibleProtection.isEmpty
+          ? portrait.meaning
+          : portrait.possibleProtection,
       portrait.possibleCost.isEmpty ? portrait.tension : portrait.possibleCost,
       portrait.counterpoint,
       portrait.counterCondition,

@@ -17,6 +17,7 @@ import '../../../core/routing/app_routes.dart';
 import '../../../core/widgets/simple_markdown_text.dart';
 import '../../../core/theme/app_motion.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/theme_engine.dart';
 import '../../../data/models/diary_analysis_status.dart';
 import '../../../data/models/diary_attachment.dart';
 import '../../../data/models/diary_entry.dart';
@@ -1513,6 +1514,14 @@ class _DiaryEditPageState extends State<DiaryEditPage>
 
   @override
   Widget build(BuildContext context) {
+    final layout=ThemeLayout.of(context);
+    final darkPaper=Theme.of(context).brightness==Brightness.dark;
+    final paperColor=diaryBackground(context,_backgroundColor)??switch(_isEditing ? layout.editor:layout.reader){
+      PaperStyle.original=>null,
+      PaperStyle.plain=>Theme.of(context).colorScheme.surface,
+      PaperStyle.cream=>darkPaper?const Color(0xff211e18):const Color(0xfffff7e5),
+    };
+
     super.build(context);
     final viewedVersion = _viewedVersion;
     final readTitle = viewedVersion == null
@@ -1559,9 +1568,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
           await _closeEditor();
         },
         child: Scaffold(
-          backgroundColor: diaryBackground(context, _backgroundColor),
+          backgroundColor: paperColor,
           appBar: AppBar(
-            backgroundColor: diaryBackground(context, _backgroundColor),
+            backgroundColor: paperColor,
             actionsIconTheme:
                 IconThemeData(color: Theme.of(context).colorScheme.onSurface),
             leading: IconButton(

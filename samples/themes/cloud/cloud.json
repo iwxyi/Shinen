@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "id": "user-cloud",
+  "name": "云水笺",
+  "author": "拾年示例",
+  "license": "个人使用",
+  "version": 1,
+  "description": "壁纸与四枚线绘图标，含开场动效参数。",
+  "palette": "rain",
+  "today": "book",
+  "navigation": "floating",
+  "history": "archive",
+  "chat": "letters",
+  "profile": "columns",
+  "editor": "plain",
+  "reader": "cream",
+  "motion": "normal",
+  "icons": "rain",
+  "backdrop": "rain",
+  "type": "journal",
+  "order": [
+    "entries",
+    "progress",
+    "memories",
+    "queue",
+    "summary"
+  ],
+  "full": [
+    "entries"
+  ],
+  "pattern": [],
+  "finish": "linen",
+  "entrance": "rise",
+  "speed": 95
+}

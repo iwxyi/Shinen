@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾年 · 主题商店</title>
+<style>
+body{margin:auto;max-width:900px;padding:clamp(20px,5vw,70px);background:#f7f4ea;color:#233b33;font:16px/1.6 system-ui}
+h1,h2{font-family:serif;letter-spacing:.05em;margin:0}h1{font-size:clamp(32px,6vw,58px)}h2{font-size:26px}small{color:#585e50}header,article{padding:24px 0;border-bottom:1px solid #c5c7be}header{border-bottom:3px double #233b33}
+a,button,select{font:inherit;color:#254936;border:1px solid #7b927e;padding:8px 14px;background:transparent;border-radius:8px;text-decoration:none;cursor:pointer}a{display:inline-block;color:white;background:#254936}div{display:flex;gap:10px;flex-wrap:wrap;align-items:center}footer{margin:26px 0;color:#525e53;font-size:14px}output{overflow-wrap:anywhere}button:hover,select:hover{background:#dfe8dd}
+</style>
+<header><small>SHINEN　/　主题精选</small><h1>拾年主题商店</h1>
+<p>下载单个主题包，在拾年「主题设置」中导入。也可在「在线目录」中打开本站的 HTTPS 目录地址。</p>
+<div><a href="/catalog.shinenstore" download>下载本期目录</a><button id="copy">复制目录地址</button><output></output></div></header>
+<main></main><footer>评分由你主动提交。本站按主题保存随机生成的浏览器标识和分数，重复评分会更新原记录。应用内的个人收藏不会上传。</footer>
+<script>
+const main=document.querySelector('main'),note=document.querySelector('output');
+document.querySelector('#copy').onclick=async()=>{
+ const url=location.origin+'/catalog.shinenstore';
+ if(location.protocol!=='https:'){note.textContent='本地预览，请下载单个主题包。应用的在线目录需要 HTTPS。';return}
+ try{await navigator.clipboard.writeText(url);note.textContent='已复制'}catch{note.textContent=url}
+};
+function tag(kind,text,parent){const node=document.createElement(kind);node.textContent=text;parent.append(node);return node}
+async function list(){
+ const res=await fetch('/themes');if(!res.ok)throw Error();
+ const items=await res.json();main.replaceChildren();
+ for(const item of items){
+  const card=tag('article','',main);
+  tag('h2',item.name,card);tag('small',item.author+' · v'+item.version+' · '+item.license,card);tag('p',item.description,card);
+  const controls=tag('div','',card);
+  const link=tag('a','下载主题包',controls);link.href='/'+item.id+'.shinentheme';link.download=item.id+'.shinentheme';
+  tag('span',item.votes?item.score.toFixed(1)+' / 5 · '+item.votes+' 票':'还没有评分',controls);
+  const select=tag('select','',controls);select.setAttribute('aria-label',item.name+'评分');select.add(new Option('选择星级',''));
+  for(let n=5;n>0;n--)select.add(new Option('★'.repeat(n),n));
+  const button=tag('button','提交评分',controls);
+  button.onclick=async()=>{
+   if(!select.value){select.focus();return}
+   button.disabled=true;
+   try{
+    const key='shinen-vote-'+item.id;
+    const voter=localStorage.getItem(key)||Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+    localStorage.setItem(key,voter);
+    const r=await fetch('/rating',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({theme:item.id,voter,stars:Number(select.value)})});
+    if(!r.ok)throw Error();await list();note.textContent='已保存评分';
+   }catch{note.textContent='提交失败，请稍后重试';button.disabled=false}
+  }
+ }
+}
+list().catch(()=>{main.textContent='目录暂时无法载入。'});
+</script></html>

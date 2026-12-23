@@ -1,0 +1,49 @@
+{
+  "format": 1,
+  "id": "user-night-voyage",
+  "name": "夜航手札",
+  "author": "拾年示例",
+  "license": "CC0-1.0",
+  "version": 1,
+  "description": "用纸书写今天，在星图中寻找过去。",
+  "palette": "rain",
+  "today": "book",
+  "navigation": "floating",
+  "history": "galaxy",
+  "chat": "letters",
+  "profile": "columns",
+  "editor": "plain",
+  "reader": "cream",
+  "motion": "normal",
+  "icons": "rain",
+  "backdrop": "rain",
+  "type": "journal",
+  "order": [
+    "entries",
+    "progress",
+    "memories",
+    "queue",
+    "summary"
+  ],
+  "full": [
+    "entries"
+  ],
+  "pattern": [
+    0,
+    0,
+    1024,
+    1024,
+    7936,
+    1024,
+    1024,
+    0,
+    0,
+    0,
+    16,
+    56,
+    16,
+    0,
+    0,
+    0
+  ]
+}

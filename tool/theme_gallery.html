@@ -1,0 +1,10 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾年 · 主题验收</title><style>
+body{margin:0;background:#f4f2ea;color:#203830;font:15px system-ui}header{position:sticky;top:0;background:#f4f2eaf5;padding:18px 4vw;border-bottom:1px solid #ccc;display:flex;flex-wrap:wrap;align-items:center;gap:12px}b{font:700 22px serif;margin-right:auto}select,button{font:inherit;padding:8px;border:1px solid #bccac1;background:white;border-radius:8px;color:inherit}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(420px,100%),1fr));gap:30px;padding:3vw}figure{margin:0;text-align:center}img{width:auto;max-width:100%;max-height:80vh;box-shadow:0 4px 18px #1c33251c;border-radius:6px}figcaption{margin:0 0 12px}a{color:inherit}small{color:#537366}</style>
+<header><b>拾年 · 主题验收</b><small>示例数据 · 点击原图查看细节</small></header><main></main>
+<script>
+const shots=/*SHOTS*/, filters={},root=document.querySelector('main'),bar=document.querySelector('header');
+for(const [key,name] of Object.entries({theme:'全部主题',page:'全部页面',size:'全部尺寸',mode:'明暗模式',scale:'全部字号'})){
+ const el=document.createElement('select');el.add(new Option(name,''));for(const v of new Set(shots.map(s=>s[key])))el.add(new Option(v,v));el.onchange=render;filters[key]=el;bar.append(el)}
+function render(){root.replaceChildren();for(const s of shots.filter(s=>Object.keys(filters).every(k=>!filters[k].value||s[k]===filters[k].value))){
+ const fig=document.createElement('figure'),cap=document.createElement('figcaption'),link=document.createElement('a'),img=new Image();cap.textContent=[s.theme,s.page,s.mode,s.size,'字号 ×'+s.scale].join(' · ');img.src=s.file;img.loading='lazy';img.alt=cap.textContent;link.href=s.file;link.target='_blank';link.append(img);fig.append(cap,link);root.append(fig)}}render()</script></html>

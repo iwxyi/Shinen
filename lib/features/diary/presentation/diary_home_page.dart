@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../core/theme/theme_tabs.dart';
 
 import '../../../core/routing/app_routes.dart';
 import '../../companion/presentation/companion_page.dart';
@@ -83,37 +84,10 @@ class _DiaryHomePageState extends State<DiaryHomePage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      // Opaque overlay entries preserve tab state without laying out hidden
-      // pages. IndexedStack still measures every child when switching tabs.
-      body: Overlay(key: _tabOverlayKey, initialEntries: [_entry(0)]),
-      bottomNavigationBar: NavigationBar(
+    return ThemeShell(
         selectedIndex: _currentIndex,
-        onDestinationSelected: _selectTab,
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.today_outlined),
-            selectedIcon: Icon(Icons.today),
-            label: '今日',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.history_outlined),
-            selectedIcon: Icon(Icons.history),
-            label: '时光',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.auto_awesome_outlined),
-            selectedIcon: Icon(Icons.auto_awesome),
-            label: '树洞',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            selectedIcon: Icon(Icons.person),
-            label: '我',
-          ),
-        ],
-      ),
-    );
+        onSelect: _selectTab,
+        child: Overlay(key: _tabOverlayKey, initialEntries: [_entry(0)]));
   }
 }
 

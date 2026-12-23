@@ -1,0 +1,105 @@
+c-full
+00:00 +0: loading test/theme_gallery_test.dart
+00:00 +0: render real responsive home pages using an isolated diary repository
+02:13 +1: All tests passed!
+
+Path
+----
+C:\Projects\Shinen\build\collection\index.html
+
+c-large3
+00:00 +0: loading test/theme_gallery_test.dart
+00:00 +0: render real responsive home pages using an isolated diary repository
+00:37 +1: All tests passed!
+
+Path
+----
+C:\Projects\Shinen\build\collection-large\index.html
+
+c-short2
+00:00 +0: loading test/theme_gallery_test.dart
+00:00 +0: render real responsive home pages using an isolated diary repository
+00:15 +1: All tests passed!
+
+Path
+----
+C:\Projects\Shinen\build\collection-short\index.html
+
+c-det2
+00:00 +0: loading test/theme_gallery_test.dart
+00:00 +0: render real responsive home pages using an isolated diary repository
+00:48 +1: All tests passed!
+
+Path
+----
+C:\Projects\Shinen\build\collection-details\index.html
+
+c-blind
+00:00 +0: loading test/theme_gallery_test.dart
+00:00 +0: render real responsive home pages using an isolated diary repository
+00:11 +1: All tests passed!
+
+Path
+----
+C:\Projects\Shinen\build\collection-blind\index.html
+
+c-tests
+00:00 +0: loading test/theme_flagship_test.dart
+00:00 +0: test/theme_flagship_test.dart: flagship offline store installs and removes real media
+00:11 +1: test/theme_flagship_test.dart: flagship font and sound reject malformed internal tables
+00:11 +2: test/theme_flagship_test.dart: flagship restore requires the original bundle after sync or corruption
+00:11 +3: test/theme_flagship_test.dart: flagship study archive opens the correct entry and preserves list access
+00:12 +4: test/theme_flagship_test.dart: flagship ink archive opens the correct entry and preserves list access
+00:12 +5: test/theme_flagship_test.dart: flagship daily archive opens the correct entry and preserves list access
+00:13 +6: test/theme_flagship_test.dart: flagship book archive opens the correct entry and preserves list access
+00:13 +7: test/theme_flagship_test.dart: flagship retro98 archive opens the correct entry and preserves list access
+00:14 +8: test/theme_flagship_test.dart: flagship board archive opens the correct entry and preserves list access
+00:15 +9: test/theme_flagship_test.dart: flagship reel archive opens the correct entry and preserves list access
+00:15 +10: test/theme_flagship_test.dart: flagship shelf archive opens the correct entry and preserves list access
+00:15 +11: test/theme_flagship_test.dart: flagship metrics archive opens the correct entry and preserves list access
+00:15 +12: test/theme_flagship_test.dart: flagship quest archive opens the correct entry and preserves list access
+00:16 +13: test/theme_flagship_test.dart: flagship draft actions never send a message across all conversation covers
+00:22 +14: test/theme_flagship_test.dart: flagship HTTPS mock returns a portable store and rejects unlicensed public bundles
+00:22 +15: test/theme_flagship_test.dart: flagship colorway survives export and the structural defaults stay unchanged
+00:22 +16: test/theme_flagship_test.dart: flagship store accepts the two creator packages
+00:22 +17: test/theme_flagship_test.dart: flagship colorways retain structure, old selection, module order and undo
+00:23 +18: test/theme_flagship_test.dart: flagship classic family previews before apply and remembers tint
+00:31 +19: test/theme_flagship_test.dart: flagship zip media round trips, rolls back, rejects tampering and unsafe assets
+00:32 +20: test/theme_flagship_test.dart: flagship study lamp and letter activate native navigation
+00:33 +21: loading test/theme_engine_test.dart
+00:39 +21: test/theme_engine_test.dart: stable ids, old names and fallback preserve the original themes
+00:39 +22: test/theme_engine_test.dart: selecting layouts in settings persists the id and keeps dark mode
+01:00 +23: test/theme_engine_test.dart: daily keeps search and writing available on an empty day
+01:01 +24: test/theme_engine_test.dart: daily opens real entries and keeps navigation on resize
+01:02 +25: test/theme_engine_test.dart: book keeps search and writing available on an empty day
+01:03 +26: test/theme_engine_test.dart: book opens real entries and keeps navigation on resize
+01:03 +27: loading test/theme_ecosystem_test.dart
+01:06 +27: test/theme_ecosystem_test.dart: pack accepts the published example and catalog
+01:06 +28: test/theme_ecosystem_test.dart: contrast of primary text on theme surfaces
+01:06 +29: test/theme_ecosystem_test.dart: size lab rotates and switches brightness in isolation
+01:13 +30: test/theme_ecosystem_test.dart: pack accepts only approved references and bounded assets
+01:13 +31: test/theme_ecosystem_test.dart: catalog uses one explicit request and rejects duplicate IDs and unsafe sources
+01:13 +32: test/theme_ecosystem_test.dart: install, rate, update, rollback, uninstall and reload preserve a usable selection
+01:14 +33: test/theme_ecosystem_test.dart: dashboard drag, width, reset and persistence
+01:15 +34: test/theme_ecosystem_test.dart: retro windows can close and reopen through the desktop
+01:16 +35: test/theme_ecosystem_test.dart: workshop creates an offline combination and undo returns to the original
+01:21 +36: test/theme_ecosystem_test.dart: galaxy handles empty, long history, date list and multiple entries
+01:22 +37: test/theme_ecosystem_test.dart: rings handles empty, long history, date list and multiple entries
+01:22 +38: test/theme_ecosystem_test.dart: garden handles empty, long history, date list and multiple entries
+01:23 +39: loading test/theme_scene_test.dart
+01:25 +39: test/theme_scene_test.dart: every palette has a distinct scene and navigation set
+01:25 +40: test/theme_scene_test.dart: theme samples render and respond at narrow widths in both modes
+01:38 +41: test/theme_scene_test.dart: changing scenes and rail layout keeps the chat draft
+01:40 +42: All tests passed!
+
+c-empty2
+00:00 +0: loading test/theme_engine_test.dart
+00:00 +0: collection checks every empty home, navigation geometry and compact title
+00:25 +1: All tests passed!
+
+c-web
+Compiling lib\main.dart for the Web...
+Font asset "CupertinoIcons.ttf" was tree-shaken, reducing it from 257628 to 844 bytes (99.7% reduction). Tree-shaking can be disabled by providing the --no-tree-shake-icons flag when building your app.
+Font asset "MaterialIcons-Regular.otf" was tree-shaken, reducing it from 1645184 to 30180 bytes (98.2% reduction). Tree-shaking can be disabled by providing the --no-tree-shake-icons flag when building your app.
+Compiling lib\main.dart for the Web...                             81.5s
+√ Built build\theme-collection-web

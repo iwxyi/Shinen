@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拾年 · 遮名对照</title><style>
+body{margin:0;padding:3vw;background:#f6f4ef;color:#163c36;font:16px system-ui}h1{font:700 32px serif}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:26px}article{min-width:0}img{width:100%;box-shadow:0 5px 16px #0001}select,button{padding:10px;font:inherit;border:1px solid #78938a;border-radius:8px;color:inherit;background:white}button{background:#194c41;color:white}div{margin:14px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}a{color:inherit}output{font-weight:bold}</style>
+<h1>全部 25 套 · 遮名对照</h1><p>同一份示例日记，同一尺寸。先看布局、导航与材质，再选出你认出的主题。结果只在当前页面显示。</p>
+<div><button id="grade">核对答案</button><button onclick="location.reload()">重新排列</button><output></output><a href="../../THEME_COLLECTION.md">验收说明</a></div>
+<main></main><script>
+const data=[["经典拾年", "journal-today-light-390x844x1.png"], ["人生日报", "daily-today-light-390x844x1.png"], ["拾年纸书", "book-today-light-390x844x1.png"], ["午后书房", "study-today-light-390x844x1.png"], ["水墨长卷", "ink-today-light-390x844x1.png"], ["液态玻璃", "glass-today-light-390x844x1.png"], ["自由桌面", "desk-today-light-390x844x1.png"], ["拾年 98", "retro98-today-light-390x844x1.png"], ["记忆星系", "galaxy-today-light-390x844x1.png"], ["人生年轮", "rings-today-light-390x844x1.png"], ["四季庭院", "courtyard-today-light-390x844x1.png"], ["便签墙", "board-today-light-390x844x1.png"], ["时光档案柜", "cabinet-today-light-390x844x1.png"], ["流金胶片", "reel-today-light-390x844x1.png"], ["时光书架", "shelf-today-light-390x844x1.png"], ["翻页台历", "tear-today-light-390x844x1.png"], ["数字简报", "metrics-today-light-390x844x1.png"], ["月历手帐", "month-today-light-390x844x1.png"], ["云朵浮雕", "soft-today-light-390x844x1.png"], ["霓虹电台", "neon-today-light-390x844x1.png"], ["生活月刊", "issue-today-light-390x844x1.png"], ["旅人手记", "quest-today-light-390x844x1.png"], ["窗边小物", "mini-today-light-390x844x1.png"], ["云朵绘本", "sketch-today-light-390x844x1.png"], ["时光小楼", "loft-today-light-390x844x1.png"]],box=document.querySelector('main'),answers=[];
+const choices=data.map(x=>x[0]).sort();
+for(let i=data.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[data[i],data[j]]=[data[j],data[i]]}
+for(const [i,[name,file]] of data.entries()){
+ const item=document.createElement('article'),bar=document.createElement('div'),s=document.createElement('select'),r=document.createElement('b'),img=new Image();
+ s.add(new Option('选择主题',''));for(const label of choices)s.add(new Option(label,label));
+ bar.append(String.fromCharCode(65+i),s,r);img.src=file;img.alt='画面 '+(i+1);item.append(bar,img);box.append(item);answers.push([name,s,r])}
+document.querySelector('#grade').onclick=()=>{let n=0;for(const [name,s,r] of answers){const hit=s.value===name;n+=hit?1:0;r.textContent=hit?'✓':'答案 · '+name}document.querySelector('output').textContent='认出 '+n+' / '+data.length}</script></html>

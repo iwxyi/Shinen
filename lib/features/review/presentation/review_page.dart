@@ -4,6 +4,9 @@ import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import '../../../core/theme/scene_paper.dart';
+import '../../../core/theme/theme_engine.dart';
+import '../../../core/theme/memory_atlas.dart';
 import '../../diary/presentation/diary_color_picker.dart';
 import 'package:trace_stone/data/repositories/sync_preferences.dart';
 
@@ -72,6 +75,7 @@ class _ReviewPageState extends State<ReviewPage> {
 
   final _repository = const DiaryRepository();
   int _selectedIndex = 2;
+  bool _classic=false;
 
   @override
   void initState() {
@@ -371,8 +375,23 @@ class _ReviewPageState extends State<ReviewPage> {
           ],
         ],
       ),
-      body: _buildBody(),
+      body: ScenePaper(child: _themedHistory()),
     );
+  }
+
+  Widget _themedHistory(){
+    final kind=ThemeLayout.of(context).history;
+    if(kind==HistoryLayout.classic||_selectedIndex!=2||_isSelectionMode||_isLoadingEntries||_entriesError!=null){
+      return _buildBody();
+    }
+    return Column(children:[
+      Align(alignment:Alignment.centerRight,child:TextButton.icon(
+        onPressed:()=>setState(()=>_classic=!_classic),icon:Icon(_classic?Icons.auto_awesome:Icons.view_list),
+        label:Text(_classic?'主题视图':'时间线'))),
+      Expanded(child:_classic?_buildBody():ListView(padding:const EdgeInsets.fromLTRB(20,0,20,28),children:[
+        MemoryAtlas(kind:kind,dates:_entryDates,open:_openEntry),
+      ])),
+    ]);
   }
 
   Widget _buildBody() {

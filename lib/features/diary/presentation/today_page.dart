@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart'
     show kIsWeb, ValueListenable, ValueNotifier;
 import 'package:flutter/material.dart';
+import '../../../core/theme/scene_paper.dart';
+import '../../../core/theme/theme_engine.dart';
+import '../../../app/theme_controller.dart';
+import '../../../core/theme/today_template.dart';
 import 'package:trace_stone/core/widgets/ai_queue_retry_countdown.dart';
 import 'package:flutter/services.dart';
 
@@ -49,6 +53,19 @@ class TodayPage extends StatefulWidget {
   State<TodayPage> createState() => _TodayPageState();
 }
 
+// A panel may unmount while its request completes. Reuse the result on
+// the first frame when it comes back, and discard it with the request.
+class _PanelData<T> {
+  _PanelData(Future<T> request) {
+    future = request.then((result) {
+      value = result;
+      return result;
+    });
+  }
+  late final Future<T> future;
+  T? value;
+}
+
 class _TodayPageState extends State<TodayPage> {
   bool _routeCurrent = true;
   bool _entriesDirty = false;
@@ -87,9 +104,8 @@ class _TodayPageState extends State<TodayPage> {
       _queueSnapshot.value = future;
   late Future<_PendingSummaryData> _pendingSummaryFuture =
       _loadPendingSummaryData();
-  late Future<_TodayProgressData> _todayProgressFuture =
-      _loadTodayProgressData();
-  late Future<List<_TodayEchoItem>> _todayEchoFuture = _loadTodayEchoes();
+  late _PanelData<_TodayProgressData> _progress = _PanelData(_loadTodayProgressData());
+  late _PanelData<List<_TodayEchoItem>> _echoes = _PanelData(_loadTodayEchoes());
   late final Future<LocationWeather> _locationWeatherFuture =
       locationWeatherService.getCachedCurrent();
   late Future<bool> _developerModeFuture = _loadDeveloperMode();
@@ -138,8 +154,8 @@ class _TodayPageState extends State<TodayPage> {
       _summaryQueueState = null;
       _entriesFuture = _loadTodayEntries();
       _pendingSummaryFuture = _loadPendingSummaryData();
-      _todayProgressFuture = _loadTodayProgressData();
-      _todayEchoFuture = _loadTodayEchoes();
+      _progress = _PanelData(_loadTodayProgressData());
+      _echoes = _PanelData(_loadTodayEchoes());
     });
   }
 
@@ -226,7 +242,7 @@ class _TodayPageState extends State<TodayPage> {
         reduced: MediaQuery.disableAnimationsOf(origin));
     final entries =
         entryId == null ? const <DiaryEntry>[] : await _entriesFuture;
-    final preferences = entryId == null ? await _todayProgressFuture : null;
+    final preferences = entryId == null ? await _progress.future : null;
     if (!mounted || source?.isCurrent == false) return;
     final result = await Navigator.of(context).pushNamed(
       AppRoutes.diaryEditPath(entryId),
@@ -383,7 +399,8 @@ class _TodayPageState extends State<TodayPage> {
       for (final job in queue?.jobs ?? await queueRepository.listJobs())
         job.id: job,
     };
-    final ignored = await queueRepository.ignoredDiaryIds(jobs: jobs.values.toList());
+    final ignored =
+        await queueRepository.ignoredDiaryIds(jobs: jobs.values.toList());
     final months = <String, _PeriodScope>{};
     final years = <String, _PeriodScope>{};
     for (final item in entries.entries) {
@@ -462,15 +479,21 @@ class _TodayPageState extends State<TodayPage> {
   Future<_TodayProgressData> _loadTodayProgressData() async {
     final now = DateTime.now();
     final dates = await _allDatesFuture;
-    final entries = dates.values.map(DateTime.parse).toList();
-    final monthEntries = entries
-        .where((date) => date.year == now.year && date.month == now.month)
-        .toList();
-    final yearEntries = entries.where((date) => date.year == now.year).toList();
-    final newest = dates.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final latestEntry =
-        newest.isEmpty ? null : await repository.getEntryById(newest.first.key);
+    final monthEntries = <DateTime>[];
+    final yearEntries = <DateTime>[];
+    String? newestId;
+    var newestDay = '';
+    for (final item in dates.entries) {
+      if (item.value.compareTo(newestDay) > 0) {
+        newestDay = item.value;
+        newestId = item.key;
+      }
+      if (!item.value.startsWith('${now.year}-')) continue;
+      final date = DateTime.parse(item.value);
+      yearEntries.add(date);
+      if (date.month == now.month) monthEntries.add(date);
+    }
+    final latestEntry = newestId == null ? null : await repository.getEntryById(newestId);
     final monthStart = DateTime(now.year, now.month);
     final yearStart = DateTime(now.year);
     return _TodayProgressData(
@@ -671,7 +694,8 @@ class _TodayPageState extends State<TodayPage> {
 
   Widget _buildProgressCard() {
     return FutureBuilder<_TodayProgressData>(
-      future: _todayProgressFuture,
+      future: _progress.future,
+      initialData: _progress.value,
       builder: (context, snapshot) {
         final data = snapshot.data;
         if (data == null) return const SizedBox.shrink();
@@ -685,10 +709,19 @@ class _TodayPageState extends State<TodayPage> {
 
   Widget _buildEchoCard() {
     return FutureBuilder<List<_TodayEchoItem>>(
-      future: _todayEchoFuture,
+      future: _echoes.future,
+      initialData: _echoes.value,
       builder: (context, snapshot) {
         final items = snapshot.data ?? const <_TodayEchoItem>[];
-        if (items.isEmpty) return const SizedBox.shrink();
+        if (items.isEmpty) {
+          final layout = ThemeLayout.of(context).today;
+          if(const {TodayLayout.soft,TodayLayout.neon,TodayLayout.mini,TodayLayout.issue,TodayLayout.cabinet,TodayLayout.retro,TodayLayout.board}.contains(layout)){
+            return Padding(padding:const EdgeInsets.symmetric(vertical:20),child:Text(
+              snapshot.hasError?'暂时无法加载回忆':snapshot.hasData?'今天还没有往日回忆':'正在读取回忆…',
+              textAlign:TextAlign.center));
+          }
+          return const SizedBox.shrink();
+        }
         return Padding(
           padding: const EdgeInsets.only(bottom: 16),
           child: _TodayEchoCard(items: items),
@@ -742,8 +775,10 @@ class _TodayPageState extends State<TodayPage> {
   Widget build(BuildContext context) {
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(
-          maxWidth: AppConstants.diaryPageMaxWidth,
+        constraints: BoxConstraints(
+          maxWidth: ThemeLayout.of(context).today == TodayLayout.feed
+              ? AppConstants.diaryPageMaxWidth
+              : 1120,
         ),
         child: _buildToday(),
       ),
@@ -757,7 +792,10 @@ class _TodayPageState extends State<TodayPage> {
         if (snapshot.hasError) {
           return Scaffold(
             appBar: AppBar(
-              titleSpacing: 20,
+              toolbarHeight: SceneDate.toolbarHeight(context),
+              flexibleSpace:
+                  const ScenePaper(header: true, child: SizedBox.expand()),
+              titleSpacing: Theme.of(context).shinenColors.scene.inset,
               title: _TodayTitle(
                 date: DateTime.now(),
                 locationWeatherFuture: _locationWeatherFuture,
@@ -775,68 +813,40 @@ class _TodayPageState extends State<TodayPage> {
         final entries = snapshot.data ?? [];
         final latestEntry = entries.isEmpty ? null : entries.first;
 
-        return Scaffold(
-          appBar: AppBar(
-            titleSpacing: 20,
-            actionsPadding: const EdgeInsets.only(right: 12),
-            title: _TodayTitle(
+        final data = TodayModules(
+          desk:ThemeLayout.of(context).desk,saveDesk:themeController.saveDesk,
+          dates:_allDatesFuture,
+          openMemory:(id,origin) async {
+            final dates=await _allDatesFuture;
+            if(!dates.containsKey(id))return;
+            final ids=await repository.chronologicalIds(dates);
+            if(!mounted||!origin.mounted||ModalRoute.of(origin)?.isCurrent==false)return;
+            Navigator.of(context).pushNamed(AppRoutes.diaryEditPath(id),arguments: DiaryRouteArguments(
+              reading:DiaryReadingSequence(id,ids),
+              motion:DiarySurfaceMotion(()=>origin,reduced:MediaQuery.disableAnimationsOf(origin))));
+          },
+          date: _TodayTitle(
               date: DateTime.now(),
-              locationWeatherFuture: _locationWeatherFuture,
-            ),
-            actions: [
-              IconButton(
-                tooltip: '搜索',
-                onPressed: () =>
-                    Navigator.of(context).pushNamed(AppRoutes.search),
-                icon: const Icon(Icons.search),
-              ),
-            ],
-          ),
-          floatingActionButton: Builder(
-            builder: (button) => FloatingActionButton(
-              onPressed: () => _openEditor(button),
-              child: const Icon(Icons.add),
-            ),
-          ),
-          body: ListView(
-            key: const PageStorageKey('today-feed'),
-            padding: const EdgeInsets.all(20),
-            children: [
-              if (entries.isEmpty &&
-                  snapshot.connectionState == ConnectionState.done)
-                _HomeCard(
-                  onTap: _openEditor,
-                  child: Row(
-                    children: [
-                      const Icon(Icons.edit_outlined),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Text(
-                          '写日记',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              else
-                for (final entry in entries) ...[
-                  _DiaryPreviewCard(
-                    key: ValueKey(entry.id),
-                    entry: entry,
-                    onTap: (card) => _openEditor(card, entry.id),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-              const SizedBox(height: 12),
-              _buildQueueCard(latestEntry),
-              const SizedBox(height: 12),
-              _buildProgressCard(),
-              _buildPendingSummaryCard(),
-              _buildEchoCard(),
-            ],
-          ),
+              locationWeatherFuture: _locationWeatherFuture),
+          loading: snapshot.connectionState != ConnectionState.done,
+          stories: [
+            for (final entry in entries)
+              TodayStory(
+                id: entry.id,
+                title: entry.title,
+                excerpt: entry.bodyPreview,
+                color: diaryBackground(context, entry.backgroundColor),
+                open: (card) => _openEditor(card, entry.id),
+              )
+          ],
+          write: _openEditor,
+          search: () => Navigator.of(context).pushNamed(AppRoutes.search),
+          queue: _buildQueueCard(latestEntry),
+          progress: _buildProgressCard(),
+          summary: _buildPendingSummaryCard(),
+          memories: _buildEchoCard(),
         );
+        return TodayTemplate(data);
       },
     );
   }
@@ -957,7 +967,7 @@ class _PendingSummaryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return _HomeCard(
+    return TodayCard(
       child: Row(
         children: [
           Icon(Icons.auto_stories_outlined, color: theme.colorScheme.primary),
@@ -1054,7 +1064,7 @@ class _TodayProgressCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _HomeCard(
+    return TodayCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1224,7 +1234,7 @@ class _TodayEchoCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return _HomeCard(
+    return TodayCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1298,9 +1308,6 @@ class _TodayTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
-    final title = '${date.month}月${date.day}日 ${weekdays[date.weekday - 1]}';
-
     return FutureBuilder<LocationWeather>(
       future: locationWeatherFuture,
       initialData: LocationWeatherService.cachedCurrent,
@@ -1312,17 +1319,7 @@ class _TodayTitle extends StatelessWidget {
             ? '定位中'
             : _locationWeatherLabel(snapshot.data);
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(title),
-            if (metaLabel != null) ...[
-              const SizedBox(height: 2),
-              Text(metaLabel, style: Theme.of(context).textTheme.bodySmall),
-            ],
-          ],
-        );
+        return SceneDate(date: date, subtitle: metaLabel);
       },
     );
   }
@@ -1340,52 +1337,6 @@ class _TodayTitle extends StatelessWidget {
     ];
     if (parts.isEmpty) return '地点天气未获取';
     return parts.join(' · ');
-  }
-}
-
-class _DiaryPreviewCard extends StatelessWidget {
-  const _DiaryPreviewCard(
-      {super.key, required this.entry, required this.onTap});
-
-  final DiaryEntry entry;
-  final ValueChanged<BuildContext> onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final title = entry.title;
-    return _HomeCard(
-      color: diaryBackground(context, entry.backgroundColor),
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (title != null) ...[
-            Text(
-              title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w600,
-                height: 1.4,
-              ),
-            ),
-            const SizedBox(height: 8),
-          ],
-          Text(
-            entry.bodyPreview,
-            maxLines: 5,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: title == null
-                  ? theme.colorScheme.onSurface
-                  : theme.colorScheme.onSurfaceVariant,
-              height: 1.5,
-            ),
-          ),
-        ],
-      ),
-    );
   }
 }
 
@@ -1423,7 +1374,9 @@ class _AiQueueCardState extends State<_AiQueueCard> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final jobs = snapshot.jobs.where((job) => job.state != AiAnalysisJobState.ignored).toList();
+    final jobs = snapshot.jobs
+        .where((job) => job.state != AiAnalysisJobState.ignored)
+        .toList();
     final job = snapshot.currentJob ?? jobs.where((j) => j.canRun).firstOrNull;
     final runningJobs = snapshot.runningJobs;
     final running = AiAnalysisQueueRunner.isRunning || runningJobs.isNotEmpty;
@@ -1487,7 +1440,7 @@ class _AiQueueCardState extends State<_AiQueueCard> {
         ),
       ),
     );
-    return _HomeCard(
+    return TodayCard(
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         Icon(Icons.auto_awesome_motion_outlined,
@@ -1791,7 +1744,7 @@ class _TodayAnalysisCard extends StatelessWidget {
     final insight = data?.insight;
     if (status?.state == DiaryAnalysisState.analyzing) {
       final message = status?.message?.trim();
-      return _HomeCard(
+      return TodayCard(
         child: DiaryAnalysisStatusLine(
           message == null || message.isEmpty ? '分析中' : message,
           running: true,
@@ -1799,17 +1752,17 @@ class _TodayAnalysisCard extends StatelessWidget {
       );
     }
     if (status?.state == DiaryAnalysisState.queued) {
-      return const _HomeCard(child: DiaryAnalysisStatusLine('等待整理'));
+      return const TodayCard(child: DiaryAnalysisStatusLine('等待整理'));
     }
     final failed = status?.state == DiaryAnalysisState.failed ||
         status?.state == DiaryAnalysisState.incomplete;
     if (failed && (insight == null || data?.proposal == null)) {
-      return _HomeCard(
+      return TodayCard(
         child: DiaryAnalysisStatusLine(status?.message ?? '分析未完成'),
       );
     }
     if (insight == null) {
-      return const _HomeCard(child: DiaryAnalysisStatusLine('等待分析'));
+      return const TodayCard(child: DiaryAnalysisStatusLine('等待分析'));
     }
     return _AnalysisResultCard(
       insight: insight,
@@ -1841,7 +1794,7 @@ class _AnalysisResultCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _HomeCard(
+    return TodayCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1985,33 +1938,4 @@ class _UpdateDebugGroup extends StatelessWidget {
 
   String _confidence(double? value) =>
       value == null ? '' : value.toStringAsFixed(2);
-}
-
-class _HomeCard extends StatelessWidget {
-  const _HomeCard({required this.child, this.onTap, this.color});
-
-  final Widget child;
-  final ValueChanged<BuildContext>? onTap;
-  final Color? color;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final shinen = theme.shinenColors;
-    return Card(
-      elevation: theme.cardTheme.elevation ?? 0,
-      color: color ?? theme.cardTheme.color,
-      clipBehavior: Clip.antiAlias,
-      shape: theme.cardTheme.shape ??
-          RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(shinen.cardRadius),
-            side: shinen.cardBorderSide(theme.colorScheme.outline),
-          ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(shinen.cardRadius),
-        onTap: onTap == null ? null : () => onTap!(context),
-        child: Padding(padding: const EdgeInsets.all(18), child: child),
-      ),
-    );
-  }
 }
