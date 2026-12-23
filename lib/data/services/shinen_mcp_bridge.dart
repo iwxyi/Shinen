@@ -647,6 +647,15 @@ class ShinenMcpTools {
                 'include_model_response': _boolean,
                 'continue_from': _string,
                 'verdict_note': _string,
+                'day_quotes': {
+                  'type': 'object',
+                  'properties': {
+                    'entry_id': _string, 'corpus_revision': _string,
+                    'quotes': {'type': 'array', 'items': _string, 'minItems': 1},
+                  },
+                  'required': ['entry_id', 'corpus_revision', 'quotes'],
+                  'additionalProperties': false,
+                },
                 'day_draft': {
                   'type':'object',
                   'properties': {'title':_string,'analysis':_string,'entry_id':_string,'corpus_revision':_string},
@@ -1057,6 +1066,7 @@ class ShinenMcpTools {
             continueFrom: args['continue_from'] as String?,
             verdictNote: args['verdict_note'] as String?,
             dayDraft: args['day_draft'] as Map<String, dynamic>?,
+            dayQuotes: args['day_quotes'] as Map<String, dynamic>?,
             references: (args['reference_memories'] as List? ?? [])
                 .cast<Map<String, dynamic>>()
                 .map(NarrativeSampleReference.fromJson)

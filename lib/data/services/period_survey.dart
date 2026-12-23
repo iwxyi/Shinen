@@ -15,10 +15,13 @@ class PeriodSurvey {
   final priorities = <String>{};
   int unique = 0, batches = 0, failures = 0;
   bool get yearly => editor.yearly;
+  bool _direct = false;
+  static const batchUnits = 14000;
+  static const batchRows = 100;
 
   // Bound individual calls by material, not number of diaries. Long paragraphs
   // are split on Unicode scalar boundaries; every excerpt is still verbatim.
-  Future<void> collect(List<DiaryEntry> entries) async {
+  Future<void> collect(List<DiaryEntry> entries, {bool directIfSmall = false}) async {
     final ordered = [...entries]..sort((a, b) => a.date.compareTo(b.date));
     final seen = <String>{};
     final windows =
@@ -43,6 +46,21 @@ class PeriodSurvey {
       }
     }
     unique = seen.length;
+    // If all monthly scenes fit the planner, let it select once. Unlike
+    // model picks these candidates have no rank and must not trigger fill.
+    if (directIfSmall && !yearly && windows.isNotEmpty) {
+      final rows = windows.values.single;
+      if (rows.length <= batchRows &&
+          rows.fold<int>(0, (n, row) => n + row.text.length) <= batchUnits) {
+        _direct = true;
+        for (final row in rows) {
+          picks['D${picks.length + 1}'] =
+              (entry: row.entry, text: row.text, why: '');
+        }
+        editor.notes.add('本月去重后 $unique 段，直接交给构思选材');
+        return;
+      }
+    }
     if (unique < 5) return;
     final byWindow =
         <int, List<({DiaryEntry entry, String text, String why, int rank})>>{};
@@ -52,8 +70,8 @@ class PeriodSurvey {
         final start = i;
         var size = 0;
         while (i < rows.length &&
-            size + rows[i].text.length <= 14000 &&
-            i - start < 100) {
+            size + rows[i].text.length <= batchUnits &&
+            i - start < batchRows) {
           size += rows[i++].text.length;
         }
         batches++;
@@ -71,7 +89,7 @@ class PeriodSurvey {
         try {
           final result = jsonDecode(await editor.client.completeJson(
               systemPrompt:
-                  '拾年分批选材。${PeriodEditor.rules} 读完这一批，挑出值得带入${editor.period}回顾的经历，按重要性排序。'
+                  '拾年分批选材。$narrativeUnderstanding ${PeriodEditor.rules} 读完这一批，挑出值得带入${editor.period}回顾的经历，按重要性排序。'
                   '优先影响后续选择的事件、关系或生活条件的转变、持续投入与代价、反例和未解决的关键问题。'
                   '只出现一次也可能比高频琐事重要。别只挑容易解释的心理模式。标题、日志、重复日常不单独成篇。'
                   '仅返回 JSON {"picks":[{"id":原文整数编号,"why":"对本人有何分量或与什么形成对照"}]}，最多12项，允许空数组。不要写正文。',
@@ -127,26 +145,39 @@ class PeriodSurvey {
           {
             ...editor.scene(row.value.text, row.value.entry.dayKey),
             'ref': row.key,
-            'why': row.value.why
+            if (row.value.why.isNotEmpty) 'why': row.value.why
           }
       ];
 
   /// Ask the author to assess actual prose, not the number of attached
   /// references. A cited diary may contain several unrelated scenes.
   Future<void> fill(List<PeriodPassage> parts) async {
-    if (picks.isEmpty || parts.isEmpty) return;
+    if (_direct || picks.isEmpty || parts.isEmpty) return;
+    // A monthly outline has already made the selection. Reopening every
+    // discarded scene here turned a finished piece back into a diary list.
+    final arc = editor.outline?['arc'];
+    final candidates = material;
+    if (!yearly && arc is List && arc.isNotEmpty) {
+      final selected = {
+        for (final group in arc.whereType<Map>())
+          if (group['refs'] case final List refs) ...refs.whereType<String>(),
+      };
+      candidates.removeWhere((row) => !selected.contains(row['ref']));
+      if (candidates.isEmpty) return;
+    }
+    final allowed = candidates.map((row) => row['ref']).toSet();
     final body = parts.map((p) => p.text).join('\n\n');
     if (body.runes.length >= editor.ceiling) return;
     try {
       final response = jsonDecode(await editor.client.completeJson(
           systemPrompt: '拾年重要经历复查。$narrativeVoice ${PeriodEditor.rules} ${editor.lengthGuide} '
-              '对照整篇草稿、提纲和独立选出的重点原文，检查有没有漏掉影响后续选择的重要事、人物、持续投入或转折。'
+              '先把草稿当成已经写完的信。缺哪一处原文会令读者误解它，或错过足以改变整篇理解的经历？没有就返回空数组。即使提纲选过，也不必把它写进去。'
               '每个补段只讲一个发现。若两幕之间没有具体联系，挑更重要的一幕写出它如何改变全文的理解。不要并列无关的经历。只为真正缺失的发现写完整自然段。相似材料合并，正文已有的不要改写。小事仅在能改变理解时带入，宁缺毋滥。不用每条都提。'
               '第二人称，写出这件事的分量和前后呼应。可写有据可查的具体场景，也可引用「原文短句」。直引须逐字准确。只用本段 refs 的原文，why 和提纲不能作证。'
               '返回 JSON {"additions":[{"after":草稿段落整数索引,"refs":["D1"],"text":"完整段落"}]}。没有遗漏返回空数组。',
           userPrompt: jsonEncode({
             'outline': editor.outline,
-            'candidates': material,
+            'candidates': candidates,
             'draft': [
               for (final (i, p) in parts.indexed) {'index': i, 'text': p.text}
             ]
@@ -166,7 +197,7 @@ class PeriodSurvey {
             text.trim().isEmpty ||
             refs is! List ||
             refs.isEmpty ||
-            refs.any((id) => !picks.containsKey(id) || used.contains(id)))
+            refs.any((id) => !allowed.contains(id) || used.contains(id)))
           continue;
         final sources = [for (final id in refs.toSet()) picks[id]!];
         final quotes = RegExp('「([^」]+)」|“([^”]+)”')

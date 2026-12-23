@@ -899,6 +899,62 @@ void main() {
     expect(editor.facts,{2});
   });
 
+  test('combined review requires a verbatim claim before fact repair', () async {
+    final client = _SurveyClient()..probe = true..combinedClaims = true;
+    final editor = PeriodEditor(client, false, []);
+    final result = await editor.finish([
+      for (var i = 0; i < 3; i++)
+        {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
+    ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {},
+        singleReview: true);
+    expect(client.groups, isEmpty);
+    expect(editor.issues.single['claim'], '五封信');
+    expect(result.edits, {2: '你寄了四封信。'});
+  });
+
+  test('short monthly review recovers fact checks on malformed output', () async {
+    final client = _SurveyClient()..probe = true..brokenReview = true;
+    final editor = PeriodEditor(client, false, []);
+    await editor.review([
+      {'index': 0, 'text': '你寄了四封信。', 'refs': [0]},
+    ], [{'text': '我寄了四封信。'}], singleReview: true);
+    expect(client.groups, [[0]]);
+    expect(editor.notes.join(), contains('终审未完成'));
+  });
+
+  test('large monthly review retains separate fact checks', () async {
+    final client = _SurveyClient()..probe = true;
+    final editor = PeriodEditor(client, false, []);
+    await editor.review([
+      {'index': 0, 'text': '你写了信。', 'refs': [0]},
+    ], [{'text': '我写了信。' * 3000}], singleReview: true);
+    expect(client.groups, [[0]]);
+  });
+
+  test('reviewer can flag a self-narrated correction even when facts pass', () async {
+    final client = _SurveyClient()..probe = true..selfNarration = true;
+    final editor = PeriodEditor(client, false, []);
+    final result = await editor.finish([
+      for (var i = 0; i < 3; i++)
+        {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
+    ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {});
+    expect(client.authorCalls, 2);
+    expect(result.edits, {2: '你寄了四封信。'});
+    expect(result.keep, {2});
+  });
+
+  test('verbatim revision goes back to the writer without losing the draft', () async {
+    final client = _SurveyClient()..probe = true..copyFirst = true;
+    final editor = PeriodEditor(client, false, []);
+    final result = await editor.finish([
+      for (var i = 0; i < 3; i++)
+        {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
+    ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {});
+    expect(client.authorCalls, 2);
+    expect(result.edits, {2: '你寄了四封信。'});
+    expect(result.keep, {2});
+  });
+
   test('comparison keeps only grounded gains and defaults to the original', () async {
     final client = _SurveyClient();
     final editor = PeriodEditor(client, true, []);
@@ -920,6 +976,21 @@ void main() {
     expect(await compare(), {3});
     client.comparison = 'invalid';
     expect(await compare(), isEmpty);
+  });
+
+  test('monthly additions only revisit material chosen for the outline', () async {
+    final source = entry('solo', DateTime(2025, 1, 1), text: '我签下了第一份独立演出的合同。');
+    final editor = PeriodEditor(_SurveyClient(), false, [source]);
+    final survey = PeriodSurvey(editor);
+    survey.picks['D1'] = (entry: source, text: source.content, why: '合同');
+    final parts = [const PeriodPassage(text: '练习渐渐有了节奏。', entryIds: ['first'])];
+    editor.outline = {'arc': [{'refs': ['E1']}]};
+    await survey.fill(parts);
+    expect(parts, hasLength(1));
+    editor.outline = {'arc': [{'refs': ['E1', 'D1']}]};
+    await survey.fill(parts);
+    expect(parts, hasLength(2));
+    expect(parts.last.directSources.single.matches(source), isTrue);
   });
 
   test('survey scans four quarters and can recover a one-off decision outside the archive', () async {
@@ -2065,6 +2136,10 @@ class _DayNarrativeClient extends AiClientService {
 }
 
 class _SurveyClient extends AiClientService {
+  bool brokenReview = false;
+  bool combinedClaims = false;
+  bool copyFirst = false;
+  bool selfNarration = false;
   bool probe=false;
   final groups=<List<int>>[];
   int authorCalls=0;
@@ -2074,17 +2149,39 @@ class _SurveyClient extends AiClientService {
   Future<String> completeJson({required String systemPrompt,required String userPrompt,
     required int maxTokens,String? idempotencyKey,bool retryTransientFailures=true,
     bool requireJsonResponse=true}) async {
+    if (combinedClaims && systemPrompt.startsWith('拾年整篇终审')) {
+      return '{"issues":[{"index":0,"kind":"fact","issue":"缺少细节"},{"index":1,"kind":"fact","claim":"并不存在的句子","issue":"误读"},{"index":2,"kind":"fact","claim":"五封信","issue":"数量不符"}]}';
+    }
+    if (brokenReview && systemPrompt.startsWith('拾年整篇终审')) return '{}';
     if(probe && systemPrompt.startsWith('拾年事实对照')){
       final batch=jsonDecode(userPrompt) as List;
       groups.add([for(final p in batch) p['index'] as int]);
       return '{"issues":[{"index":2,"claim":"五封信","issue":"数量不符"},{"index":0,"claim":"缺失原句","issue":"不应采纳"}]}';
     }
     if(probe && systemPrompt.startsWith('拾年作者修订')){
-      if(++authorCalls==1) return '{"edits":[{"index":2,"text":"你寄了三封信。"}]}';
-      expect(jsonDecode(userPrompt)['rejected'].single['reason'],'数量依然不符');
+      expect(systemPrompt, isNot(contains('到了再回')));
+      if (++authorCalls == 1 && copyFirst) {
+        return '{"edits":[{"index":2,"text":"我寄了四封信。"}]}';
+      }
+      if (authorCalls == 1 && selfNarration) {
+        return '{"edits":[{"index":2,"text":"我一共寄了四封信。"}]}';
+      }
+      if(authorCalls==1) return '{"edits":[{"index":2,"text":"你寄了三封信。"}]}';
+      expect(userPrompt, isNot(contains('三封信')));
+      expect(userPrompt, isNot(contains('五封信')));
+      expect(userPrompt, isNot(contains('地址一')));
+      expect(jsonDecode(userPrompt)['scenes'].single['originals'].single['text'], '我寄了四封信。');
+      expect(jsonDecode(userPrompt)['rejected'].single['reason'], selfNarration ? contains('日记自述') : copyFirst ? contains('整段照抄') : '数量依然不符');
       return '{"edits":[{"index":2,"text":"你寄了四封信。"}]}';
     }
     if(probe && systemPrompt.startsWith('拾年成稿对读')){
+      expect(userPrompt, isNot(contains('required_correction')));
+      final pairs = jsonDecode(userPrompt)['pairs'] as List;
+      expect(pairs[2]['checks'].first['claim'], '五封信');
+      expect(pairs[0].containsKey('checks'), isFalse);
+      if (authorCalls == 1 && selfNarration) {
+        return '{"choices":[{"index":2,"prefer":"after","self_narration":true,"grounded":true,"preserves_quality":true,"gain":"数量正确"}]}';
+      }
       if(authorCalls==1) return '{"choices":[{"index":2,"prefer":"before","gain":"数量依然不符"}]}';
       return '{"choices":[{"index":2,"prefer":"after","gain":"数量正确","grounded":true,"preserves_quality":true}]}';
     }

@@ -66,7 +66,9 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 
 - 目标 `fresh:YYYY-MM-DD[:模型ID]` 隔离试写一次，只给模型当篇全文，要求该日期唯一。可从下列同平台、同提供方模型中临时选择，不改默认配置。返回 `receipt.independent` 原稿、实际模型、原文输入摘要 `inputHash` 和提示摘要 `promptHash`，用于区分输入和写法的变化。按所选模型计费，不触发正式整理。
 - 目标 `trial-models` 列出当前模型和同一官方平台、同一提供方的可选模型。自定义端点只用已配置模型。该查询不验证深度思考状态。
-- 目标 `edit:YYYY-MM-DD` 比较两种精读。传入 `day_draft` 对象，包含前次隔离样本的 `corpus_revision`、本篇 `entry_id`、初稿 `title` 和 `analysis`。只用于仅依赖本篇原文的初稿。原文集合版本不符时中止。随机顺序调用两次，返回 `receipt.edits.current` 和 `receipt.edits.grounded`，分别为正式精读提示和撤回无依据前提、保留有效对照的实验提示。旧实验回执中的 `local` 表示只改局部。两者都只读本篇与初稿，不执行后续引文订正和保存。keep 对应原初稿，`inputHash` 用于确认输入一致。不要提交含个人日记的样本回执。
+- 目标 `tone:YYYY-MM-DD` 固定日记和选句，比对两种接话方式。传 `day_quotes`，包含 `entry_id`、`corpus_revision` 和来自该篇的逐字原话数组 `quotes`，可沿用 feed 的选句。不传旧初稿。共两次写作调用，模型、原文与选句相同，只有口吻指令不同。按 `receipt.order` 顺序取 `receipt.readings`，遮住键名后评阅。用 `receipt.inputHash` 检查重复试验输入一致。该目标不执行正式精读、不写回。
+- 目标 `feed:YYYY-MM-DD` 复用下方 `edit:` 的 `day_draft` 和版本检查。一次完整实验共调用 4 次。先由独立请求从本篇逐字选材，再随机顺序用同一模型配置和写作提示生成 `receipt.readings.source`（原文）、`quotes`（原文加选句）、`draft`（原文加旧初稿正文，不含标题）。请求失败时报告阶段和已收到的 JSON 对象数，不代表计费次数。选句不能逐字定位时终止该实验，不影响正式分析。回执另含 `quotes`、`order`、`model`、`inputHash`（原文和初稿）、`promptHash`（选材及写作提示）。同一输入重复运行时，仍需核对实际选句。仅用于隔离对照，不写回日记。
+- 目标 `edit:YYYY-MM-DD` 比较两种精读。传入 `day_draft` 对象，包含前次隔离样本的 `corpus_revision`、本篇 `entry_id`、初稿 `title` 和 `analysis`。只用于仅依赖本篇原文的初稿。原文集合版本不符时中止。随机顺序调用两次，返回 `receipt.edits.current` 和 `receipt.edits.listening`。前者用正式精读提示，后者先看作者补充的哪句话会改变理解，再决定初稿怎么改。旧回执中的 `grounded` 为撤回无依据前提、保留有效对照，`local` 为只改局部。两者都只读本篇与初稿，不执行后续引文订正和保存。keep 对应原初稿，`inputHash` 用于确认输入一致。不要提交含个人日记的样本回执。
 - 目标 `links:YYYY-MM-DD` 用同一份材料随机顺序生成两份日分析初稿。`receipt.split.combined` 为正式初稿提示，`links.day.connection` 记录模型选择的场景关系。single 表示单一场景，explicit 需给出连接两处的原话，parallel 仅表示读法上的对照。该标记只供实验核对，不写进正式档案，不用于拦截正文。
 - 目标 `verbs:YYYY-MM-DD` 隔离比较同一篇日记的两份初稿。随机顺序各请求一次，`receipt.split.combined` 使用正式初稿提示，`verbs` 只增加保留原文动词与语气的说明。两者共用材料、模型和输出字段，均不精读或写回。
 - 目标 `scope:YYYY-MM-DD` 用同一模型对照写作要求和历史材料。随机执行四次独立写作，`full` 沿用原有写作要求，`light` 允许平实表达，`solo` 只读本篇，`history` 另读早于本篇且可在原文核对的历史引文。无可核验旧引文时不发起请求。四份初稿位于 `receipt.split`，每份均包含 `day` 与 `ms`。`quoteCount` 是提供的旧引文数，不代表稿件引用数。用 `inputHash` 比较同一目标在多轮中的四组输入。该实验不写回正式队列和日分析。
@@ -86,6 +88,10 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 批量刷新显式传入 `day_ids`、`months`、`years` 和可选的 `profile: true`。返回 `batchId` 与各目标的任务 ID。日记最多 100 篇，月和年合计最多 24 项。同批重复目标会合并，等待中或运行中的任务可复用。`start: true` 会在队列允许时开始，手动暂停仍需通过 `queue_set_paused` 继续。
 
 MCP 设置页底部可翻页查看调用记录。桥接使用 `--credentials` 时，历史保存在本机凭据目录中的 `history.sqlite3`。详情保存参数摘要、耗时、成功或失败和响应字段，正文、提问和令牌均省略。桥接状态与历史查询本身不计入应用调用记录。
+
+月度单句对照使用 `kind=month`、`target=focus:2025-01`。在同一轮选材上额外调用一次当前模型，不跑其他对照。用 `experiment.focus` 对比选材后的初稿和终稿，`anchor_verified` 仅表示摘句能在标注的本月来源中逐字找到，不能证明解读成立。抽样和长度限制同下。
+
+月度对照可用 `kind=month`、`target=trial:2025-01`。仅用于调试。正常抽样完成后，若走常规月度写作路径且完整的本月材料不超过 16000 个 UTF-16 单元，再做三次写作对照。回执 `experiment.full` 沿用正式写作提示，`experiment.simple` 采用简短提示。两者只读同一份本月全文，不带上期、不复核。按 `ids` 顺序从 D1 起对应全文输入。`selected_simple` 在正式选材上使用简短提示。可选 `trial:2025-01:模型ID` 额外调用一次同平台同供应商的另一模型，`alternate` 复用正式选材和写作提示，模型可用范围沿用日分析实验，不修改模型设置。对比 `month.editorial_trace.writing` 和 `month.brief` 查看正式路径修订效果。未进入对照时查看 `experiment.skipped`。实验稿均未核验，不能直接发布。普通月份目标不增加请求。
 
 叙事抽样使用当前日记和线索的临时副本。`kind` 取 `day`、`month`、`year`、`profile` 或 `hollow`，`target` 分别填日期、月份、年份或问题，画像省略 `target`。启动需要可修改权限，因为可能消耗模型额度。`simulate_outage` 可用于模拟精读故障。`include_model_response` 可在验收时保留有限长度的模型原始响应。回执中的 `corpus_revision` 用于核对多次抽样是否采用同版日记。一次可运行一个样本，结果保留在当前拾年实例的内存里。
 
