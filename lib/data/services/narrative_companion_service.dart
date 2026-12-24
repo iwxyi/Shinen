@@ -81,9 +81,9 @@ class NarrativeCompanionService {
   };
 
   static final _dateMention = RegExp(
-      r'(?:(?<year>\d{4})年|(?<relative>今年|去年|前年))'
-      r'(?:(?<month>\d{1,2})月(?:(?<day>\d{1,2})[日号])?'
-      r'(?:(?:至|到|—)(?<throughMonth>\d{1,2})月(?:(?<throughDay>\d{1,2})[日号])?)?)?|'
+      r'(?:(?<year>\d{4})\s*年|(?<relative>今年|去年|前年))'
+      r'(?:\s*(?<month>\d{1,2})\s*月(?:\s*(?<day>\d{1,2})\s*[日号])?'
+      r'(?:\s*(?:至|到|—)\s*(?<throughMonth>\d{1,2})\s*月(?:\s*(?<throughDay>\d{1,2})\s*[日号])?)?)?|'
       r'(?<!\d)(?<isoYear>\d{4})-(?<isoMonth>\d{2})(?:-(?<isoDay>\d{2}))?(?!\d)|'
       r'(?<relativeMonth>上个月|本月|这个月)');
 
@@ -283,6 +283,11 @@ class NarrativeCompanionService {
     };
     if (rangeLabel != null && cues.isEmpty) {
       final continuing = isFollowUp || questionBeforeSelection != null;
+      // The archive is one source. A new question can still be answered
+      // from diaries within the requested range, even before any analysis.
+      if (threadOnly && !continuing && range != null &&
+          (await diaries.listEntryDates(from: range.start, through: range.end))
+              .isNotEmpty) return null;
       return CompanionAnswer(
           answer: '$rangeLabel 的记录里暂时没有找到可核对的相关线索。',
           followUp: questionBeforeSelection == null ? '' : '你想接着核对哪一条线索？',

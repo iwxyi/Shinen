@@ -647,6 +647,18 @@ class ShinenMcpTools {
                 'include_model_response': _boolean,
                 'continue_from': _string,
                 'verdict_note': _string,
+                'profile_sources': {
+                  'type':'object',
+                  'properties':{
+                    'corpus_revision':_string,
+                    'draft':{'type':'string','minLength':1,'maxLength':6000},
+                    'sources':{'type':'array','minItems':1,'maxItems':8,'items':{
+                      'type':'object','properties':{'entry_id':_string,'quote':_string},
+                      'required':['entry_id','quote'],'additionalProperties':false,
+                    }},
+                  },
+                  'required':['corpus_revision','sources'],'additionalProperties':false,
+                },
                 'day_quotes': {
                   'type': 'object',
                   'properties': {
@@ -654,6 +666,21 @@ class ShinenMcpTools {
                     'quotes': {'type': 'array', 'items': _string, 'minItems': 1},
                   },
                   'required': ['entry_id', 'corpus_revision', 'quotes'],
+                  'additionalProperties': false,
+                },
+                'period_draft': {
+                  'type': 'object',
+                  'properties': {
+                    'corpus_revision': _string, 'text': _string,
+                    'second': _string,
+                    'first_count': {'type':'integer','minimum':1,'maximum':19},
+                    'after': _string,
+                    'checks': {'type':'array', 'minItems':1, 'maxItems':12,
+                      'items': {'type':'object', 'properties':{'claim':_string, 'issue':_string},
+                        'required':['claim','issue'], 'additionalProperties':false}},
+                    'sources': {'type': 'array', 'items': _string, 'minItems': 1, 'maxItems': 20},
+                  },
+                  'required': ['corpus_revision', 'text', 'sources'],
                   'additionalProperties': false,
                 },
                 'day_draft': {
@@ -1058,13 +1085,20 @@ class ShinenMcpTools {
         return NarrativeSampleService.instance.read(_text(args, 'id'));
       case 'narrative_sample_start':
         final kind = NarrativeSampleKind.values.byName(_text(args, 'kind'));
-        final target =
-            kind == NarrativeSampleKind.profile ? '' : _text(args, 'target');
+        const trials = {'compare-pairs', 'compare-scope', 'compare-index','fixed-scenes'};
+        final target = kind == NarrativeSampleKind.profile && !trials.contains(args['target'])
+            ? '' : _text(args, 'target');
+        if (kind == NarrativeSampleKind.profile && trials.contains(target) &&
+            args['include_model_response'] != true) {
+          throw StateError('画像实验需要开启 include_model_response');
+        }
         return NarrativeSampleService.instance.start(kind, target,
             simulateOutage: args['simulate_outage'] == true,
             includeModelResponse: args['include_model_response'] == true,
             continueFrom: args['continue_from'] as String?,
             verdictNote: args['verdict_note'] as String?,
+            profileSources: args['profile_sources'] as Map<String,dynamic>?,
+            periodDraft: args['period_draft'] as Map<String, dynamic>?,
             dayDraft: args['day_draft'] as Map<String, dynamic>?,
             dayQuotes: args['day_quotes'] as Map<String, dynamic>?,
             references: (args['reference_memories'] as List? ?? [])

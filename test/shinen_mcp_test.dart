@@ -355,6 +355,16 @@ void main() {
     );
     expect(verdictResult['state'], 'failed');
     expect(verdictResult['error'], contains('抽样副本里没有这条画像提案'));
+    const comparison = {
+      'kind': 'profile', 'target': 'compare-pairs', 'simulate_outage': true,
+    };
+    expect((await writer.call('narrative_sample_start', comparison))['isError'], true);
+    final probe = await writer.call('narrative_sample_start', {
+      ...comparison, 'include_model_response': true,
+    });
+    final trial = await waitForSample(
+        (probe['structuredContent'] as Map)['run_id'] as String);
+    expect(trial['target'], 'compare-pairs');
     final liveThreads = await reader.call('threads_list', {});
     expect((liveThreads['structuredContent'] as Map)['items'], isEmpty);
     expect(await reader.call('analysis_get', target), before);

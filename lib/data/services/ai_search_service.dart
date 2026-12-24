@@ -161,6 +161,7 @@ class AiSearchService {
     );
     final keywordMatches = await _keywordMatches(
       queryTokens,
+      proximity: onlyDiaryIds == null ? null : _nearbyTerms(query),
       limit: limit,
       diagnostics: diagnostics,
       onlyDiaryIds: onlyDiaryIds,
@@ -355,13 +356,49 @@ class AiSearchService {
     return '${start == 0 ? '' : '…'}${normalized.substring(start, end)}${end == normalized.length ? '' : '…'}';
   }
 
+  // In a scoped lookup a short query can omit the middle of a compound,
+  // or put a verb before an object which came first in the diary. Keep
+  // just one extra lead, and give the reader the actual continuous text.
+  RegExp? _nearbyTerms(String query) {
+    final pair = RegExp(r'^[一-鿿]{2}$');
+    final terms = query.split(RegExp(r'[\s、，,]+'))
+        .where(pair.hasMatch).toSet().take(8);
+    if (terms.length < 2) return null;
+    final alternatives = <String>[];
+    for (final term in terms) {
+      final a = term[0], b = term[1];
+      alternatives.add('($term|($a[一-鿿]{1,2}$b|$b[一-鿿]{0,2}$a))');
+    }
+    return RegExp(alternatives.join('|'));
+  }
+
+  String? _nearbyExcerpt(String text, RegExp pattern) {
+    final recent = <int, ({int start, bool exact})>{};
+    final boundary = RegExp(r'[。！？；.!?;\r\n]');
+    for (final match in pattern.allMatches(text)) {
+      var index = 1;
+      while (match.group(index) == null) { index += 2; }
+      final exact = match.group(index + 1) == null;
+      for (final other in recent.entries) {
+        if (other.key == index || (exact && other.value.exact) ||
+            match.end - other.value.start > 48) continue;
+        final span = text.substring(other.value.start, match.end);
+        if (!span.contains(boundary)) return span;
+      }
+      recent[index] = (start:match.start, exact:exact);
+    }
+    return null;
+  }
+
   Future<List<AiSearchMatch>> _keywordMatches(
     Set<String> queryTokens, {
+    RegExp? proximity,
     required int limit,
     required _AiSearchDiagnosticsBuilder diagnostics,
     Set<String>? onlyDiaryIds,
   }) async {
     final matches = <AiSearchMatch>[];
+    AiSearchMatch? nearby;
     final candidateBudget = _keywordCandidateBudget(limit);
     final sources = <_SearchSource>[];
     Future<void> flushSources() async {
@@ -383,6 +420,17 @@ class AiSearchService {
       diagnostics.keywordPages++;
       diagnostics.keywordEntriesScanned += page.length;
       for (final entry in page) {
+        if (proximity != null) {
+          final span = _nearbyExcerpt(entry.content, proximity);
+          if (span != null && (nearby == null || span.length < nearby.summary.length)) {
+            nearby = AiSearchMatch(
+              sourceType: 'entry', sourceId: entry.id, entryId: entry.id,
+              title: entry.title ?? entry.excerpt, summary: span, date: entry.date,
+              score: 3, reasons: const ['同句中有两处近似表达，需核对原文'],
+              matchedTokens: [span], rerankSignals: const {'proximity': 3},
+            );
+          }
+        }
         final stored = await _summaryRepository.getSummary(entry.id);
         final summary = onlyDiaryIds == null ||
                 stored?.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt) == true
@@ -453,6 +501,7 @@ class AiSearchService {
       diagnostics.keywordCandidatesTrimmed +=
           _trimCandidates(matches, candidateBudget);
     }
+    if (nearby != null) matches.add(nearby);
     if (onlyDiaryIds == null) {
       for (final memory in await _memoryRepository.listUsableMemories()) {
         final source = _sourceForMemory(memory);

@@ -53,10 +53,10 @@ void main() {
           temperature: null);
 
   Future<ThreadEvidence> record(
-      DiaryEntry source, ThreadIncrement increment) async {
+      DiaryEntry source, ThreadIncrement increment, {String? quote}) async {
     await diaries.saveEntry(source);
     final evidence = ThreadEvidence.anchor(
-        source, source.content, increment, '练习', source.date);
+        source, quote ?? source.content, increment, '练习', source.date);
     expect(
         await threads.replaceObservations(source, [
           ThreadObservation(id, type, name, evidence, tension: '继续练习的安排'),
@@ -66,6 +66,92 @@ void main() {
   }
 
   setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  test('a callback in a later paragraph can reuse one identifiable page', () {
+    const pages = {
+      'a': '门口那盆薄荷，我把它搬回窗台。后来才发现浇多了。',
+      'b': '春天窗台上开了一朵花。',
+    };
+    Set<String> find(String text) => PeriodEditor.recalledPages(text, pages);
+    expect(find('又见到那盆薄荷，你还是把它搬回窗台。'), {'a'});
+    expect(find('你把它搬回窗台。'), isEmpty);
+    expect(find('那盆薄荷。你把它搬回窗台。'), isEmpty);
+    expect(find('那盆薄荷，又是那盆薄荷。'), isEmpty);
+    expect(PeriodEditor.recalledPages('那盆薄荷，你把它搬回窗台。', {
+      ...pages, 'c':'那盆薄荷，我今天又把它搬回窗台。',
+    }), isEmpty);
+  });
+
+  test('crossings need independently located scenes on separate days', () async {
+    const other = '等人';
+    final peer = ThreadObservation.idFor(type, other);
+    final entries = <String, DiaryEntry>{};
+    final left = <ThreadEvidence>[];
+    final right = <ThreadEvidence>[];
+    Future<void> add(int day, String body) async {
+      final e = entry('scene-${entries.length}', DateTime(2025, 1, day), text: body);
+      entries[e.id] = e;
+      await diaries.saveEntry(e);
+      ThreadEvidence cite(String text) => ThreadEvidence.anchor(
+          e, text, ThreadIncrement.newEvidence, '', e.date);
+      left.add(cite('练车'));
+      right.add(cite('等我'));
+      await threads.replaceObservations(e, [
+        ThreadObservation(id, type, name, left.last),
+        ThreadObservation(peer, type, other, right.last),
+      ]);
+    }
+    Future<bool> linked() async => (await threads.archive(asOf: DateTime(2025, 2)))
+        .every((thread) => thread.crossThreads.isNotEmpty);
+    bool reusable(int a, int b) => PeriodThreadCrossing([name, other], {
+      id: [left[a], left[b]], peer: [right[a], right[b]],
+    }).hasIndependentScenes(entries);
+    await add(1, '早上练车。\r\n晚上她在餐馆等我。');
+    await add(2, '练车结束。\n同事等我交班。');
+    await add(3, '练车之前她等我。\n练车之后我先走。');
+    expect(await linked(), isFalse);
+    expect(reusable(0, 1), isFalse);
+    expect(left.last.crossingScene(entries.values.last), isNull);
+    await add(4, '练车时她在等我。');
+    await add(4, '练车回来她还在等我。');
+    expect(await linked(), isFalse);
+    expect(reusable(3, 4), isFalse);
+    await add(5, '练车时她在等我。\n另外记了一件事。');
+    expect(reusable(3, 5), isFalse);
+    expect(reusable(4, 5), isTrue);
+    expect(await linked(), isTrue);
+    entries.remove(left.last.entryId);
+    expect(reusable(4, 5), isFalse);
+  });
+
+  test('portrait reserves space for an independent outcome before limiting sources', () {
+    final entries = <String, DiaryEntry>{};
+    final chain = <EvidenceCertificate>[];
+    void add(int i, String end, String quote) {
+      final e = entry('record-$i', DateTime(2025, i, 1),
+          text:'另记第 $i 天。\r\n下班时我去等她。$end');
+      entries[e.id] = e;
+      final source = ThreadEvidence.anchor(e, quote, ThreadIncrement.newEvidence, '', e.date);
+      chain.add(EvidenceCertificate(source, ThreadStage.active, EvidenceValidity.valid));
+    }
+    NarrativeGrounding select() => AiUserProfileService.portraitGrounding([
+      NarrativeThread(id:id, type:type, name:name, stage:ThreadStage.active,
+        stateSince:chain.first.evidence.date, chain:chain, silentMonths:0,
+        crossThreads:const {}, verdicts:const []),
+    ], {'record-4':'下班时我去等她。她没来。'}, null, entries);
+    for (var i=1;i<=9;i++) {
+      add(i, '她没来。', i.isEven ? '她没来。' : '下班时我去等她。');
+    }
+    expect(select().evidence.single.entryId, 'record-4');
+    add(10, '我们一起回去。', '下班时我去等她。');
+    for (var i=11;i<=20;i++) {
+      add(i, '她没来。', '下班时我去等她。');
+    }
+    final grounded = select();
+    expect(grounded.evidence.map((s) => s.entryId), unorderedEquals(['record-4','record-10']));
+    expect(grounded.threads[id]!.chain, hasLength(20));
+    expect(NarrativeGrounding(grounded.threads.values, perThread:6).evidence, hasLength(6));
+  });
 
   test('old memory contributes verified originals to the same archive',
       () async {
@@ -261,6 +347,20 @@ void main() {
     expect(window.entryCount, 2);
     expect(refreshed.profile!.createdAt, original.createdAt);
     expect(refreshed.profile!.profileObservations.single.toJson(), observation.toJson());
+
+    final copy = entry('profile-window-copy', DateTime(2025, 10, 1),
+        text: '今天另有安排。\n${newer.content}');
+    await record(copy, ThreadIncrement.silenceBroken, quote: '又回头调了一遍');
+    final unchanged = await profile.currentState(includeCorpusChanges: false);
+    expect(unchanged.evidenceWindow(observation), window);
+
+    final different = entry('profile-window-outcome', DateTime(2025, 11, 1),
+        text: '${newer.content}这回才发现镜子一直没有固定好。');
+    await record(different, ThreadIncrement.newEvidence, quote: '又回头调了一遍');
+    final changed = (await profile.currentState()).evidenceWindow(observation)!;
+    expect(changed.entryCount, 3);
+    expect(changed.firstSeen, older.date);
+    expect(changed.lastSeen, different.date);
   });
 
   test('relationship navigation joins confirmed aliases across seven years',
@@ -920,11 +1020,73 @@ void main() {
         {'index': i, 'text': i == 2 ? '你寄了五封信。' : '你写下了地址。', 'refs': [i]},
     ], [for (final t in ['地址一', '地址二', '我寄了四封信。']) {'text': t}], {},
         singleReview: true);
-    expect(client.groups, isEmpty);
+    expect(client.groups, [[0, 1]]);
     expect(editor.issues.single['claim'], '五封信');
     expect(client.authorCalls, 1);
     expect(result.keep, {2});
     expect(result.edits, {2: '你寄了四封信。'});
+  });
+
+  test('scene position survives selection order without guessing ambiguous origins', () {
+    final day = DateTime(2025, 3, 4);
+    final a = entry('private-A', day, text: '姑姑来了。\n\n下雨了。\n她把窗推开了。');
+    final b = entry('private-B', day, text: '下雨了。\n哥哥走了。');
+    final editor = PeriodEditor(_SurveyClient(), false, [a,b]);
+    Map<String, Object> scene(String text) => editor.scene(text, a.dayKey);
+    expect(scene('她把窗推开了。')['location'], '(1, 3)');
+    expect(scene('姑姑来了。')['location'], '(1, 1)');
+    expect(scene('哥哥走了。')['location'], '(2, 2)');
+    expect(scene('下雨了。'), isNot(contains('location')));
+    expect(scene('下雨了。')['repeated_text'], true);
+    expect(scene('下雨了。'), isNot(contains('recorded')));
+    expect(scene('她把窗'), isNot(contains('location')));
+    expect(editor.scene('姑姑来了。', '2025-03-03'), isNot(contains('location')));
+    expect(jsonEncode(scene('姑姑来了。')), isNot(contains(a.id)));
+    final selected = [
+      scene('她把窗推开了。'), scene('哥哥走了。'), scene('下雨了。'),
+      scene('姑姑来了。'), scene('她把窗'),
+    ];
+    final ordered = editor.byDiary(selected);
+    expect(ordered, [
+      [selected[3], selected[0]], [selected[1]], [selected[2]], [selected[4]],
+    ]);
+    expect(selected.first['text'], '她把窗推开了。');
+  });
+
+  test('survey keeps a title out of the scene pool but preserves standalone short notes', () async {
+    final entries = [
+      entry('a',DateTime(2025,3,2),text:'# 一个问题\n\n我把书还了。'),
+      entry('b',DateTime(2025,3,3),text:'# 终于等到了'),
+      entry('c',DateTime(2025,3,4),text:'#日常\n换了条路。'),
+    ];
+    final survey = PeriodSurvey(PeriodEditor(_SurveyClient(),false,entries));
+    await survey.collect(entries,directIfSmall:true);
+    expect(survey.material.map((row)=>row['text']),
+        ['我把书还了。','# 终于等到了','#日常','换了条路。']);
+  });
+
+  test('shared background excludes variable inserts and reversed copies', () async {
+    const opening = '阿宁来还书。';
+    const action = '她指了指最后一行。';
+    final entries = [
+      entry('one',DateTime(2025,3,2),text:'$opening\n我把门关上了。\n$action'),
+      entry('two',DateTime(2025,7,2),text:'$opening\n钟响了。\n$action'),
+    ];
+    for (final yearly in [false, true]) {
+      final editor = PeriodEditor(_SurveyClient(), yearly, entries);
+      expect(editor.scene(action,entries.first.dayKey)['shared_before'],opening);
+      for (final other in ['$action\n$opening', '阿青来取信。\n$action', opening]) {
+        final mixed = PeriodEditor(_SurveyClient(),yearly,[...entries,
+          entry('three',DateTime(2025,9,2),text:other)]);
+        expect(mixed.scene(action,entries.first.dayKey),isNot(contains('shared_before')));
+      }
+    }
+    final long = '甲' * 3610;
+    final copies = [for (final n in [1,2]) entry('c$n',DateTime(2025,3,n),text:long)];
+    final survey = PeriodSurvey(PeriodEditor(_SurveyClient(),false,copies));
+    await survey.collect(copies,directIfSmall:true);
+    expect(survey.material,hasLength(2));
+    expect(survey.material.every((r) => r['repeated_text']==true && !r.containsKey('recorded')),isTrue);
   });
 
   test('long reviews require a located claim and deduplicate batch findings', () async {
@@ -1004,6 +1166,24 @@ void main() {
     expect(editor.writing.last, '你寄了五封信。');
   });
 
+  test('multi-passage reading separates quoted speech from new narration errors', () async {
+    final client = _SurveyClient();
+    final editor = PeriodEditor(client, true, []);
+    const edits = ['你刚要走。', '你写“我没在场”。', '他亲口跟我讲。'];
+    client.comparison = jsonEncode({'choices': [
+      for (final (i, text) in edits.indexed) {
+        'index':i, 'prefer':'after', 'grounded':true,
+        'preserves_quality':true, 'gain':'核对动作',
+        'narration_excerpt':text,
+        'remaining_errors': [if (i == 2) text],
+      },
+    ]});
+    final kept = await editor.compare([
+      for (final _ in edits) {'text':'你不在。','refs':[0]},
+    ], [{'text':'我刚要走。他后来告诉我，我没在场。'}], edits.asMap(), {});
+    expect(kept, {0,1});
+  });
+
   test('comparison keeps only grounded gains and defaults to the original', () async {
     final client = _SurveyClient();
     final editor = PeriodEditor(client, true, []);
@@ -1021,6 +1201,23 @@ void main() {
         'index':i, 'prefer':i==1?'before':'after', 'grounded':i!=2,
         'preserves_quality':i!=0, 'gain':'补充演出结果'
       }
+    ]});
+    expect(await compare(), {3});
+    client.comparison = jsonEncode({'choices': [
+      for (final i in [0, 3]) {
+        'index':i, 'prefer':'after', 'grounded':true,
+        'evidence':i == 0 ? '练习有了一个去处。' : '签下第一份演出合同。',
+        'preserves_quality':true, 'gain':'核对演出结果'
+      }
+    ]});
+    expect(await compare(), {3}, reason: '不能拿回顾自己的句子给改稿作证');
+    client.comparison = jsonEncode({'choices': [
+      {'index': 0, 'prefer': 'after', 'grounded': true,
+       'preserves_quality': true, 'gain': '更清晰',
+       'remaining_errors': ['修订仍把同一次签约写成两次']},
+      {'index': 3, 'prefer': 'after', 'grounded': true,
+       'preserves_quality': true, 'gain': '补充演出结果',
+       'remaining_errors': []},
     ]});
     expect(await compare(), {3});
     client.comparison = 'invalid';
@@ -1080,42 +1277,44 @@ void main() {
     expect(editor.scene(c.content,c.dayKey)['recorded'],c.dayKey);
   });
 
-  test('one reading can join distinct scenes across threads without counting copied text twice', () async {
-    final a = entry('studio', DateTime(2025, 3, 4), text:'录音时我关掉了节拍器。');
-    final b = entry('garden', DateTime(2025, 3, 28), text:'我把浇水的闹钟关掉，先摸了摸泥土。');
-    final c = entry('copy', DateTime(2025, 3, 9), text:a.content);
-    for (final e in [b,c,a]) {
-      await diaries.saveEntry(e);
-      final topic = e == b ? '养花' : '录音';
-      await threads.replaceObservations(e, [
-        ThreadObservation(ThreadObservation.idFor(type,topic), type,topic,
-            ThreadEvidence.anchor(e,e.content,ThreadIncrement.newEvidence,topic,e.date)),
-      ]);
-    }
-    final client = _PeriodNarrativeClient(selectScenes: (request) {
-      final rows = (request['scene_sequence'] as List).cast<Map>();
-      expect(rows,hasLength(2));
-      expect(rows.first['repeated_text'],true);
-      expect(rows.first['refs'],hasLength(2));
-      expect(rows.last['text'], b.content);
-      expect(request['editor_outline']['focus'],'测试共读');
-      return {'stories':[{
-        'hypothesis_key':'notice_before_following_a_signal',
-        'thread_ids':['stale-model-id'],
-        'evidence_ids':[rows.first['refs'].first,rows.last['refs'].first],
-        'text':'从关掉节拍器到「先摸了摸泥土」，也许你在试着听清眼前的节奏。',
-        'direction':'observing','evidence_level':'inferred',
-      }]};
+  for (final prefix in ['', '照着日程表忙了一整天。' * 55]) {
+    test('cross-thread scenes distinguish endings after ${prefix.length} shared characters and merge true copies', () async {
+      final a = entry('studio', DateTime(2025, 3, 4), text:'${prefix}录音时我关掉了节拍器。');
+      final b = entry('garden', DateTime(2025, 3, 28), text:'${prefix}我把浇水的闹钟关掉，先摸了摸泥土。');
+      final c = entry('copy', DateTime(2025, 3, 9), text:a.content);
+      for (final e in [b,c,a]) {
+        await diaries.saveEntry(e);
+        final topic = e == b ? '养花' : '录音';
+        await threads.replaceObservations(e, [
+          ThreadObservation(ThreadObservation.idFor(type,topic), type,topic,
+              ThreadEvidence.anchor(e,e.content,ThreadIncrement.newEvidence,topic,e.date)),
+        ]);
+      }
+      final client = _PeriodNarrativeClient(selectScenes: (request) {
+        final rows = (request['scene_sequence'] as List).cast<Map>();
+        expect(rows,hasLength(2));
+        expect(rows.first['repeated_text'],true);
+        expect(rows.first['refs'],hasLength(2));
+        expect(rows.last['text'], b.content);
+        expect(request['editor_outline'], {'arc': []});
+        return {'stories':[{
+          'hypothesis_key':'notice_before_following_a_signal',
+          'thread_ids':['stale-model-id'],
+          'evidence_ids':[rows.first['refs'].first,rows.last['refs'].first],
+          'text':'从关掉节拍器到「先摸了摸泥土」，也许你在试着听清眼前的节奏。',
+          'direction':'observing','evidence_level':'inferred',
+        }]};
+      });
+      final summary = await NarrativePeriodService(diaries,client).build(
+        id:'month:2025-03',type:PeriodSummaryType.month,start:DateTime(2025,3),
+        end:DateTime(2025,3,31),entries:[b,c,a],previous:null,months:const []);
+      final proposal = summary!.passages.single.proposal!;
+      expect(proposal.claim,'从关掉节拍器到「先摸了摸泥土」，也许你在试着听清眼前的节奏。');
+      expect(summary.brief,proposal.claim);
+      expect(proposal.threadIds,hasLength(2));
+      expect(proposal.sources.map((s) => s.entryId), unorderedEquals(['studio','garden']));
     });
-    final summary = await NarrativePeriodService(diaries,client).build(
-      id:'month:2025-03',type:PeriodSummaryType.month,start:DateTime(2025,3),
-      end:DateTime(2025,3,31),entries:[b,c,a],previous:null,months:const []);
-    final proposal = summary!.passages.single.proposal!;
-    expect(proposal.claim,'从关掉节拍器到「先摸了摸泥土」，也许你在试着听清眼前的节奏。');
-    expect(summary.brief,proposal.claim);
-    expect(proposal.threadIds,hasLength(2));
-    expect(proposal.sources.map((s) => s.entryId), unorderedEquals(['studio','garden']));
-  });
+  }
 
   test('first month can tell a current story without prior evidence or boilerplate', () async {
     final first = entry('first', DateTime(2025, 2, 1), text: '今天先调了后视镜。');
@@ -1200,6 +1399,7 @@ void main() {
     expect(counter.quote, entries.last.content);
     expect(counterPassage.text, isNot(contains('还有一处对照，你写的是')));
     final crossing = result.threadCrossings.single;
+    expect(crossing.hasIndependentScenes({for (final e in entries) e.id: e}), isTrue);
     expect(crossing.threadNames, unorderedEquals([name, person]));
     expect(crossing.entryIds, unorderedEquals(['dense-one', 'dense-two']));
     expect(crossing.evidenceByThread[personId]!.single.quote, '林岚陪我去练车');
@@ -1398,8 +1598,19 @@ void main() {
     expect(result.passages.single.text, isNot(contains(earlier.content)));
     expect(result.brief, isNot(contains('较早的记录')));
     expect(result.outlook, isEmpty);
-    expect(result.representativeEntryIds,[work.id,current.id,log.id]);
+    expect(result.representativeEntryIds,[work.id,current.id]);
+    expect(result.entryCount, 3);
+    expect(result.passages.single.entryIds, [work.id, current.id]);
+    expect(result.coveredEntryIds, unorderedEquals([work.id,current.id,log.id]));
+    expect(result.passageSourceVersions.keys, unorderedEquals([work.id,current.id]));
     expect(result.quietThreads,isNotEmpty);
+    final month = (await NarrativePeriodService(diaries, _AnnualNarrativeClient()).build(
+        id:'month:2025-11', type:PeriodSummaryType.month, start:DateTime(2025,11),
+        end:DateTime(2025,11,30), entries:[log,current,work],previous:null,months:const []))!;
+    expect(month.generator, 'ai-month-short-v1');
+    expect(month.passages.single.entryIds, result.passages.single.entryIds);
+    expect(month.representativeEntryIds, [work.id, current.id]);
+    expect(month.brief, contains(current.content));
     final long = entry('long', DateTime(2025, 6), text: '练习。' * 6000);
     await diaries.saveEntry(long);
     final sampled = await NarrativePeriodService(diaries, _AnnualNarrativeClient()).build(
@@ -2211,7 +2422,7 @@ class _SurveyClient extends AiClientService {
     if(probe && systemPrompt.startsWith('拾年事实对照')){
       final batch=jsonDecode(userPrompt) as List;
       groups.add([for(final p in batch) p['index'] as int]);
-      return '{"issues":[{"index":2,"claim":"五封信","issue":"数量不符"},{"index":0,"claim":"缺失原句","issue":"不应采纳"}]}';
+      return '{"issues":[{"index":2,"claim":"五封信","changed":"五","issue":"数量不符"},{"index":0,"claim":"缺失原句","issue":"不应采纳"},{"index":0,"claim":"你写下了地址。","changed":"电话","issue":"误称成稿写了电话"}]}';
     }
     if(probe && systemPrompt.startsWith('拾年作者修订')){
       expect(systemPrompt, isNot(contains('到了再回')));
@@ -2228,13 +2439,18 @@ class _SurveyClient extends AiClientService {
     if(probe && systemPrompt.startsWith('拾年成稿对读')){
       expect(userPrompt, isNot(contains('required_correction')));
       final pairs = jsonDecode(userPrompt)['pairs'] as List;
-      expect(pairs[2]['checks'].first['claim'], '五封信');
-      expect(pairs[0].containsKey('checks'), isFalse);
+      expect(pairs.single['index'], 2);
+      expect(pairs.single.containsKey('checks'), isFalse);
+      expect(systemPrompt, contains('先单读 after'));
+      expect(pairs.single['sources'], isNotEmpty);
       if (authorCalls == 1 && selfNarration) {
-        return '{"choices":[{"index":2,"prefer":"after","self_narration":true,"grounded":true,"preserves_quality":true,"gain":"数量正确"}]}';
+        expect(systemPrompt, contains('摘到 remaining_errors'));
+        expect(systemPrompt, isNot(contains('narration_excerpt')));
+        expect(pairs.single['after'], '我一共寄了四封信。');
+        return '{"choices":[{"index":2,"prefer":"after","remaining_errors":["我一共寄了四封信。"],"grounded":true,"preserves_quality":true,"gain":"数量正确"}]}';
       }
       if (quotedEdit != null) {
-        expect(pairs[2]['after'], quotedEdit);
+        expect(pairs.single['after'], quotedEdit);
         expect(systemPrompt, contains('原话和对白须逐字有据'));
         if (!acceptQuoted) return '{"choices":[{"index":2,"prefer":"before","gain":"虚构对白"}]}';
       }
@@ -2448,18 +2664,46 @@ class _AnnualNarrativeClient extends AiClientService {
     bool retryTransientFailures = true,
     bool requireJsonResponse = true,
   }) async {
-    if (systemPrompt.startsWith('拾年事实对照')) return '{"issues":[]}';
+    if (systemPrompt.startsWith('拾年事实对照')) {
+      expect(systemPrompt, PeriodEditor.pairedFacts);
+      expect(systemPrompt, contains('说话人和听话人'));
+      expect(systemPrompt, contains('重复原话不能证明变化'));
+      final sources = (jsonDecode(userPrompt) as List).first['sources'] as List;
+      if (sources.length == 2 && sources.first['text'] == '今天在上班，上完班午睡，午睡完下午上班，然后等晚上。') {
+        expect(sources.map((row) => row['recorded']), ['2025-11-26', '2025-11-27']);
+      }
+      return '{"issues":[]}';
+    }
     if (systemPrompt.startsWith('拾年分批选材')) return '{"picks":[]}';
-    if (systemPrompt.startsWith('拾年整篇构思')) return '{"focus":"构思","arc":[]}';
+    if (systemPrompt.startsWith('拾年整篇构思')) {
+      final rows = (jsonDecode(userPrompt)['material'] as List).cast<Map>();
+      if (rows.length == 3 && rows[1]['ref'] == '2') {
+        expect(systemPrompt, contains('"arc":[{"ref":'));
+        expect(systemPrompt, isNot(contains('"refs":')));
+        return jsonEncode({'arc': [
+          {'ref': '1', 'quote': '等晚上'},
+          {'ref': 2, 'quote': '终于快要周末了！'},
+          {'ref': '2', 'quote': '终于快要周末了！'},
+          {'ref': '1', 'quote': '终于快要周末了！'},
+          {'ref': '3', 'quote': '改写的日志'},
+        ]});
+      }
+      return '{"focus":"构思","arc":[]}';
+    }
     if (systemPrompt.startsWith('拾年整篇终审')) return '{"issues":[]}';
-    if (systemPrompt.startsWith('拾年短年记')) {
+    if (systemPrompt.startsWith('拾年短年记') || systemPrompt.startsWith('拾年短月记')) {
+      expect(systemPrompt, contains(PeriodEditor.writerVoice));
+      expect(systemPrompt, isNot(contains(PeriodEditor.reading)));
       final rows = (jsonDecode(userPrompt)['entries'] as List).cast<Map>();
       if (rows.length == 1) {
         expect(systemPrompt, contains('本年原文节选'));
         expect(rows.single['text'], '练习。' * 5333 + '练');
         return jsonEncode({'text':'你写下的这一页里，反复出现的是「练习」。'});
       }
-      expect(rows.map((e) => e['text']), ['今天在上班，上完班午睡，午睡完下午上班，然后等晚上。','终于快要周末了！','TraceStone error report']);
+      expect(rows.map((e) => e['text']), ['今天在上班，上完班午睡，午睡完下午上班，然后等晚上。','终于快要周末了！']);
+      expect(rows.map((e) => e['highlights']), [['等晚上'], ['终于快要周末了！']]);
+      expect(userPrompt, isNot(contains('改写的日志')));
+      expect(userPrompt, isNot(contains('作品集第三页')));
       return jsonEncode({'text':'十一月你写了「${rows[1]['text']}」，还记了上班和一次报错。','closing_question':'那时想记下什么？'});
     }
     if (systemPrompt.startsWith('拾年转述核对')) {

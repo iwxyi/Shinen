@@ -389,13 +389,13 @@ class DiaryRepository {
       final page = reconciledIndex.skip(offset).take(64);
       rawRecords.addAll(
           (await prefs.readMany(page.map((id) => '$_entryPrefix$id'))).values);
-      await Future<void>.delayed(Duration.zero);
+      await yieldDiaryWork();
     }
     final decoded = await decodeDiaryRecords(rawRecords);
     final entries = <DiaryEntry>[];
     for (var offset = 0; offset < decoded.length; offset += 32) {
       entries.addAll(decoded.skip(offset).take(32).map(DiaryEntry.fromJson));
-      await Future<void>.delayed(Duration.zero);
+      await yieldDiaryWork();
     }
     return entries;
   }

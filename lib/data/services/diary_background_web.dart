@@ -3,6 +3,23 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
 
+// Hidden tabs can batch consecutive zero-delay timers a minute apart. Yield
+// to a browser task without making each page of records wait for a timer.
+Future<void> yieldDiaryWork() async {
+  if (html.document.hidden != true) {
+    return Future<void>.delayed(Duration.zero);
+  }
+  final channel = html.MessageChannel();
+  try {
+    final ready = channel.port1.onMessage.first;
+    channel.port2.postMessage(null);
+    await ready;
+  } finally {
+    channel.port1.close();
+    channel.port2.close();
+  }
+}
+
 html.Worker? _worker;
 final _requests = <int, Completer<Object?>>{};
 int _nextRequest = 0;
@@ -101,12 +118,12 @@ Future<Object?> _typedJson(Object? raw) async {
       for (final item in source.entries) {
         (target as Map<String, dynamic>)[item.key as String] =
             typed(item.value);
-        if (++processed % 128 == 0) await Future<void>.delayed(Duration.zero);
+        if (++processed % 128 == 0) await yieldDiaryWork();
       }
     } else {
       for (final value in source as List) {
         (target as List).add(typed(value));
-        if (++processed % 128 == 0) await Future<void>.delayed(Duration.zero);
+        if (++processed % 128 == 0) await yieldDiaryWork();
       }
     }
   }

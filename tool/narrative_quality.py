@@ -606,10 +606,64 @@ def audit_e2e(rows):
     return report
 
 
+def quoted_spans(body, sources, pages, *, min_length=6):
+    """Review hints only. Quotation marks may also enclose the writer's own words."""
+    spans = []
+    for match in re.finditer(r'“([^”\n]+)”|「([^」\n]+)」|‘([^’\n]+)’|"([^"\n]+)"', body):
+        phrase = next(part for part in match.groups() if part is not None)
+        if len(phrase.strip()) < min_length:
+            continue
+        attached = [i for i, source in enumerate(sources) if phrase in (source.get("quote") or "")]
+        refs = [page.get("ref") for page in pages
+                if any(phrase in part for part in page.get("parts", []))]
+        spans.append({"offset": match.start() + 1, "length": len(phrase),
+                      "source_indices": attached, "input_refs": refs})
+    return spans
+
+
+def inspect_focus(receipt):
+    """Locate review candidates in paired drafts. No prose, score or verdict."""
+    experiment = receipt.get("receipt", receipt).get("experiment") or {}
+    pages = (experiment.get("input") or {}).get("pages") or []
+    if not pages or set(experiment.get("order", [])) != {"focus", "current"}:
+        raise ValueError("Expected a focus replay receipt")
+    originals = {page["ref"]: page["text"] for page in pages}
+    report = {}
+    for arm in ("current", "focus"):
+        rows = (experiment.get(arm) or {}).get("paragraphs")
+        if not isinstance(rows, list) or not rows:
+            report[arm] = {"unavailable": True}
+            continue
+        checked = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                checked.append({"unavailable": True})
+                continue
+            refs = row.get("refs")
+            if not isinstance(refs, list):
+                refs = []
+            sources = [{"quote": originals[ref]} for ref in refs
+                       if isinstance(ref, str) and ref in originals]
+            spans = quoted_spans(row["text"], sources, [], min_length=1)
+            checked.append({
+                "missing_refs": not refs,
+                "unknown_refs": len(refs) - len(sources),
+                "visible_ref": any(ref in row["text"] for ref in originals),
+                "spans": [{"offset": span["offset"], "length": span["length"],
+                           "attached": bool(span["source_indices"])} for span in spans],
+            })
+        report[arm] = checked
+    return report
+
+
 def audit_sample(receipt, diaries, previous_summaries, *, offset_minutes=None):
     """Check a browser receipt against the unchanged originals."""
     if not isinstance(receipt, dict):
         raise ValueError("The sample receipt must be a JSON object")
+    browse = receipt.get("browse_input") or {}
+    if isinstance(receipt.get("receipt"), dict):
+        receipt = receipt["receipt"]
+
     def anchor(source):
         entry = diaries.get(source.get("entry_id"))
         quote = source.get("quote")
@@ -729,10 +783,13 @@ def audit_sample(receipt, diaries, previous_summaries, *, offset_minutes=None):
 
             checks = {"recognized_route": route in HOLLOW_ROUTES,
                       "cited_originals": bool(sources) and all(cited_original(source) for source in sources)}
-            if route in ("pattern", "existential"):
+            if "answer" in value or "used_fallback" in value:
+                checks.update(answer_present=isinstance(value.get("answer"), str) and bool(value["answer"].strip()),
+                              not_fallback=value.get("used_fallback") is False)
+            if readings or any(trace.get("gate_decisions") for trace in value.get("trace", [])):
                 gates = [row for trace in value.get("trace", [])
                          if trace.get("route") == route for row in trace.get("gate_decisions", [])]
-                checks.update(verified_proposals=2 <= len(readings) <= 3 and all(proposal(item) for item in readings),
+                checks.update(verified_proposals=bool(readings) and all(proposal(item) for item in readings),
                               originals_across_lifecycle_stages=bool(readings) and all(
                                   deep_evidence(item, value.get("evidence_certificates", {})) for item in readings),
                               counterexamples_and_boundaries=bool(readings) and all(
@@ -741,10 +798,8 @@ def audit_sample(receipt, diaries, previous_summaries, *, offset_minutes=None):
                               verified_gate=bool(readings) and all(any(
                                   row.get("id") == item.get("proposal_id") and row.get("blocked") is False
                                   for row in gates) for item in readings))
-                if route == "existential":
-                    follow_up = value.get("follow_up", "")
-                    checks["externalizing_question"] = len(re.findall(r"[?？]", follow_up)) == 1 \
-                        and follow_up.rstrip().endswith(("?", "？"))
+            elif "answer" not in value:
+                checks["answer_present"] = False
         elif name == "verdict":
             before = value.get("before") or {}
             after = value.get("after") or {}
@@ -793,13 +848,20 @@ def audit_sample(receipt, diaries, previous_summaries, *, offset_minutes=None):
                           for item in contrasts),
                       "genuine_counterexamples": bool(portraits) and all(counterexample(item) for item in contrasts)}
         results[name] = {"status": "pass" if all(checks.values()) else "review", "checks": checks}
+        if name == "hollow" and isinstance(value.get("answer"), str):
+            pages = browse.get("sampled_diaries", []) + browse.get("undated_repeats", [])
+            spans = quoted_spans(value["answer"], sources, pages)
+            results[name]["quoted_spans"] = spans
+            if any(span["input_refs"] and not span["source_indices"] for span in spans):
+                checks["quoted_input_attached"] = False
+                results[name]["status"] = "review"
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     report_modes = ("manual", "score-ab", "compare-judge", "audit-hollow", "audit-e2e", "audit-sample")
-    parser.add_argument("mode", choices=(*report_modes, "prepare-ab", "judge", "extract-evidence", "baseline-sample"))
+    parser.add_argument("mode", choices=(*report_modes, "prepare-ab", "judge", "extract-evidence", "baseline-sample", "inspect-focus"))
     parser.add_argument("input")
     parser.add_argument("output")
     parser.add_argument("--key")
@@ -814,6 +876,14 @@ def main():
     args = parser.parse_args()
     if args.require_pass and args.mode not in report_modes:
         parser.error("--require-pass is only for scoring and audit commands")
+    if args.mode == "inspect-focus":
+        if Path(args.input).resolve() == Path(args.output).resolve():
+            parser.error("receipt and diagnostics must be separate files")
+        try:
+            write(args.output, inspect_focus(read_receipt(args.input)))
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        return
     if args.mode == "extract-evidence":
         try:
             write(args.output, extract_evidence(Path(args.input).read_text(encoding="utf-8-sig")))

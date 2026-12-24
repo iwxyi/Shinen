@@ -1,3 +1,4 @@
+import 'diary_entry.dart';
 import 'narrative_proposal.dart';
 import 'narrative_thread.dart';
 
@@ -189,6 +190,30 @@ class PeriodThreadCrossing {
   final List<String> threadNames;
   final Map<String, List<ThreadEvidence>> evidenceByThread;
   final List<List<String>> subjectThreadIds;
+
+  // Older summaries paired entire entries. Recheck both sides before reuse.
+  bool hasIndependentScenes(Map<String, DiaryEntry> entries) {
+    final groups = subjectThreadIds.isEmpty
+        ? evidenceByThread.keys.map((id) => [id]).toList()
+        : subjectThreadIds;
+    if (groups.length != 2) return false;
+    final sides = <Set<CrossingScene>>[];
+    for (final group in groups) {
+      final scenes = <CrossingScene>{};
+      for (final id in group) {
+        for (final item in evidenceByThread[id] ?? const <ThreadEvidence>[]) {
+          final scene = item.crossingScene(entries[item.entryId]);
+          if (scene == null) return false;
+          scenes.add(scene);
+        }
+      }
+      sides.add(scenes);
+    }
+    return sides.first.length == sides.last.length &&
+        sides.first.containsAll(sides.last) &&
+        independentScenes(sides.first).length == sides.first.length &&
+        sides.first.length >= 2;
+  }
 
   Iterable<ThreadEvidence> get evidence =>
       evidenceByThread.values.expand((items) => items);

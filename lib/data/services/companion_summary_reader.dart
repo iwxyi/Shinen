@@ -28,7 +28,11 @@ class CompanionSummaryReader {
     final follow = previous != null &&
         RegExp(r'^(那(?:\d+月|上个月|去年|今年|这句|句话|段话)|为什么这么说|为什么这样说|你为什么|这句|这段|不对|我不是这个意思|继续说)')
             .hasMatch(q);
-    final explicit = RegExp(r'总结|月报|年报|日分析|回顾').hasMatch(q);
+    // A request to look back can be answered from diaries even if there
+    // is no saved review. Only a reference to a document requires one.
+    final explicit = RegExp(
+        r'月报|年报|日分析|(?:年|月|日|年度|月度|季度|那期|这期|那篇|这篇|上次|之前|生成的|写的)(?:的)?(?:总结|回顾)|(?:总结|回顾)(?:里|中|上|说|提到|怎么说|写了|原文)')
+        .hasMatch(q.replaceAll(RegExp(r'\s+'), ''));
     final recent = RegExp(r'^我?最近(我)?(过得)?怎么[样了][？?]?$').hasMatch(q);
     final clarifying = prior?.role == 'assistant' &&
         (prior!.text.startsWith('你说的是哪一年的') ||
@@ -156,7 +160,7 @@ class CompanionSummaryReader {
     final items = await Future.wait(dates.map(read));
     for (final item in items) {
       if (item.text.isEmpty)
-        return recent
+        return recent || (!explicit && !follow && !clarifying)
             ? null
             : say('${item.label.substring(5)}暂时没有可引用的最新正文。你想聊的是哪一段？');
     }

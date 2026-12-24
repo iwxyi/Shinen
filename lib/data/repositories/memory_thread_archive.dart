@@ -377,6 +377,7 @@ class MemoryThreadArchive {
 
   Future<List<NarrativeThread>> archive({
     required DateTime asOf,
+    void Function(ThreadEvidence evidence, DiaryEntry entry)? onVerifiedSource,
     Set<String>? sourceIds,
     Set<String>? threadIds,
     Set<String> excludedEntryIds = const {},
@@ -416,7 +417,7 @@ class MemoryThreadArchive {
         entry.id: entry,
     };
     final byThread = <String, List<ThreadObservation>>{};
-    final byEntry = <String, Set<String>>{};
+    final byScene = <CrossingScene, Set<String>>{};
     for (final item in observations) {
       final source = currentEntries[item.evidence.entryId];
       if (item.evidence.increment == ThreadIncrement.none ||
@@ -429,15 +430,18 @@ class MemoryThreadArchive {
             throughEntry.firstSavedAt ?? throughEntry.createdAt, throughEntry.id);
         if (order > 0 || (order == 0 && !includeThroughEntry)) continue;
       }
+      onVerifiedSource?.call(item.evidence, source!);
       byThread.putIfAbsent(item.threadId, () => []).add(item);
-      byEntry.putIfAbsent(item.evidence.entryId, () => {}).add(item.threadId);
+      final scene = item.evidence.crossingScene(source);
+      if (scene != null) byScene.putIfAbsent(scene, () => {}).add(item.threadId);
     }
-    final pairs = <String, Map<String, int>>{};
-    for (final ids in byEntry.values.where((ids) => ids.length > 1)) {
+    final pairs = <String, Map<String, List<CrossingScene>>>{};
+    for (final MapEntry(key: scene, value: ids) in byScene.entries) {
+      if (ids.length < 2) continue;
       for (final id in ids) {
         final counts = pairs.putIfAbsent(id, () => {});
         for (final other in ids.where((other) => id != other)) {
-          counts.update(other, (count) => count + 1, ifAbsent: () => 1);
+          counts.putIfAbsent(other, () => []).add(scene);
         }
       }
     }
@@ -461,8 +465,8 @@ class MemoryThreadArchive {
           DateTime.tryParse(metadata['$_endings${row.key}'] ?? ''),
           {
             for (final pair
-                in (pairs[row.key] ?? const <String, int>{}).entries)
-              if (pair.value >= 2) pair.key,
+                in (pairs[row.key] ?? const <String, List<CrossingScene>>{}).entries)
+              if (independentScenes(pair.value).length >= 2) pair.key,
           },
           (verdicts[row.key] ?? [])
             ..sort((a, b) => a.createdAt.compareTo(b.createdAt)),

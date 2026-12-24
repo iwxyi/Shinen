@@ -13,6 +13,9 @@ class PeriodSurvey {
   final PeriodEditor editor;
   final picks = <String, ({DiaryEntry entry, String text, String why})>{};
   final priorities = <String>{};
+  final _copiedFragments = <(String, String)>{};
+  final _headings = <(String, String), String>{};
+  static final _heading = RegExp(r'^#{1,6}[ \t]+\S');
   int unique = 0, batches = 0, failures = 0;
   bool get yearly => editor.yearly;
   bool _direct = false;
@@ -27,29 +30,44 @@ class PeriodSurvey {
     final windows =
         <int, List<({DiaryEntry entry, String text, bool repeated})>>{};
     for (final e in ordered) {
-      for (final raw in e.content.split('\n')) {
-        final line = raw.trim();
+      final lines = e.content.split('\n').map((s) => s.trim())
+          .where((s) => s.isNotEmpty).toList();
+      // A title can orient the reader but isn't an independent event.
+      // A note made up solely of headings is still a note in its own right.
+      final hasBody = lines.any((line) => !_heading.hasMatch(line));
+      String? heading;
+      for (final line in lines) {
+        if (hasBody && _heading.hasMatch(line)) {
+          heading = line;
+          continue;
+        }
+        final title = heading;
+        heading = null;
         final key = PeriodEditor.identity(line);
         if (key.isEmpty || !seen.add(key)) continue;
-        final repeated = (editor.dates[key]?.length ?? 0) > 1;
+        final repeated = editor.paragraphs.copied(line) ||
+            (editor.dates[key]?.length ?? 0) > 1;
         final window = yearly ? (e.date.month - 1) ~/ 3 : 0;
         final rows = windows.putIfAbsent(window, () => []);
         final chars = line.runes.toList();
         for (var i = 0; i < chars.length; i += 3600) {
-          rows.add((
-            entry: e,
-            text: String.fromCharCodes(
-                chars, i, (i + 3600).clamp(0, chars.length)),
-            repeated: repeated
-          ));
+          final fragment = String.fromCharCodes(
+              chars, i, (i + 3600).clamp(0, chars.length));
+          if (i == 0 && title != null && !repeated && title.length <= 180) {
+            _headings[(e.id, fragment)] = title;
+          }
+          if (repeated && chars.length > 3600) {
+            _copiedFragments.add((e.id, fragment));
+          }
+          rows.add((entry: e, text: fragment, repeated: repeated));
         }
       }
     }
     unique = seen.length;
-    // If all monthly scenes fit the planner, let it select once. Unlike
+    // If the scenes fit the planner, let it select once. Unlike
     // model picks these candidates have no rank and must not trigger fill.
-    if (directIfSmall && !yearly && windows.isNotEmpty) {
-      final rows = windows.values.single;
+    if ((yearly ? unique < 5 : directIfSmall) && windows.isNotEmpty) {
+      final rows = windows.values.expand((window) => window).toList();
       if (rows.length <= batchRows &&
           rows.fold<int>(0, (n, row) => n + row.text.length) <= batchUnits) {
         _direct = true;
@@ -57,11 +75,11 @@ class PeriodSurvey {
           picks['D${picks.length + 1}'] =
               (entry: row.entry, text: row.text, why: '');
         }
-        editor.notes.add('本月去重后 $unique 段，直接交给构思选材');
+        editor.notes.add('本${editor.period}去重后 $unique 段，直接交给构思选材');
         return;
       }
     }
-    if (unique < 5) return;
+    if (!yearly && unique < 5) return;
     final byWindow =
         <int, List<({DiaryEntry entry, String text, String why, int rank})>>{};
     for (final window in windows.entries) {
@@ -80,6 +98,8 @@ class PeriodSurvey {
             {
               'id': j,
               'text': rows[j].text,
+              if (_headings[(rows[j].entry.id, rows[j].text)] case final title?)
+                'heading': title,
               if (rows[j].repeated)
                 'repeated_text': true
               else
@@ -90,8 +110,8 @@ class PeriodSurvey {
           final result = jsonDecode(await editor.client.completeJson(
               systemPrompt:
                   '拾年分批选材。$narrativeUnderstanding ${PeriodEditor.rules} 读完这一批，挑出值得带入${editor.period}回顾的经历，按重要性排序。'
-                  '优先影响后续选择的事件、关系或生活条件的转变、持续投入与代价、反例和未解决的关键问题。'
-                  '只出现一次也可能比高频琐事重要。别只挑容易解释的心理模式。标题、日志、重复日常不单独成篇。'
+                  '看事件、关系、投入和选择，也留意不为解决问题而写的片刻。别因篇幅短、没有后果或没有明确转折就排除。'
+                  '只出现一次也可能比高频琐事重要。别只挑容易解释的心理模式。标题、日志、重复日常不单独成篇。heading 是该段所在日记的标题，只作背景。'
                   '仅返回 JSON {"picks":[{"id":原文整数编号,"why":"对本人有何分量或与什么形成对照"}]}，最多12项，允许空数组。不要写正文。',
               userPrompt: jsonEncode(input),
               maxTokens: 1400,
@@ -143,7 +163,9 @@ class PeriodSurvey {
   List<Map<String, Object>> get material => [
         for (final row in picks.entries)
           {
-            ...editor.scene(row.value.text, row.value.entry.dayKey),
+            if (_copiedFragments.contains((row.value.entry.id, row.value.text))) ...{
+              'text': row.value.text, 'repeated_text': true,
+            } else ...editor.scene(row.value.text, row.value.entry.dayKey),
             'ref': row.key,
             if (row.value.why.isNotEmpty) 'why': row.value.why
           }
@@ -177,7 +199,7 @@ class PeriodSurvey {
               '返回 JSON {"additions":[{"after":草稿段落整数索引,"refs":["D1"],"text":"完整段落"}]}。没有遗漏返回空数组。',
           userPrompt: jsonEncode({
             'outline': editor.outline,
-            'candidates': candidates,
+            'candidates': yearly ? [for (final row in candidates) {...row}..remove('why')] : candidates,
             'draft': [
               for (final (i, p) in parts.indexed) {'index': i, 'text': p.text}
             ]

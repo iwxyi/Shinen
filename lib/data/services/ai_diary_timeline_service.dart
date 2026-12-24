@@ -291,7 +291,7 @@ class AiDiaryTimelineService {
   }
 
   Future<Map<String, AiTimelineEvidence>> evidenceFromSearch(
-      Map<String, List<String>> matchedTerms) async {
+      Map<String, List<String>> matchedTerms, {bool focusParagraph = false}) async {
     if (matchedTerms.isEmpty) return {};
     final entries = await _diaryRepository.getEntriesByIds(matchedTerms.keys);
     final corrections = await _feedbackRepository.listCorrections(
@@ -303,7 +303,7 @@ class AiDiaryTimelineService {
           day: entry.dayKey,
           entryVersion: entry.updatedAt,
           title: entry.title ?? '日记 ${entry.dayKey}',
-          excerpt: _excerpt(entry.content,
+          excerpt: (focusParagraph ? _matchedParagraph : _excerpt)(entry.content,
               _normalizeTerms(matchedTerms[entry.id] ?? const []).toList()),
           correction: corrections[entry.id]?.note,
           wasCorrected: corrections.containsKey(entry.id),
@@ -369,6 +369,24 @@ class AiDiaryTimelineService {
           : DateTime(start.year, start.month, start.day + 7),
       granularity,
     );
+  }
+
+  // An entry may contain several unrelated scenes. Keep the outcome of
+  // the matched scene with its lead-in, without borrowing the next one.
+  String _matchedParagraph(String content, List<String> terms) {
+    var best = '';
+    var score = 0;
+    for (final part in content.split(RegExp(r'\r?\n[ \t]*\r?\n'))) {
+      final lower = part.toLowerCase();
+      final weight = terms.where(lower.contains).fold<int>(
+          0, (sum, term) => sum + term.length);
+      if (weight > score) {
+        best = part.trim();
+        score = weight;
+      }
+    }
+    if (best.isEmpty) return _excerpt(content, terms);
+    return best.length <= 360 ? best : _excerpt(best, terms);
   }
 
   String _excerpt(String content, List<String> terms) {

@@ -123,13 +123,13 @@
     },
     "profile_reading": {
       "type": "object",
-      "required": ["form", "kind", "text", "hypothesis_key", "evidence_ids"],
+      "required": ["form", "evidence_ids", "kind", "hypothesis_key", "text"],
       "properties": {
         "form": {"type": "string", "enum": ["narrative"]},
+        "evidence_ids": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}},
         "kind": {"type": "string", "enum": ["contextChoice", "recentNeed", "hypothesis"]},
-        "text": {"$ref": "#/$defs/text"},
         "hypothesis_key": {"$ref": "#/$defs/text"},
-        "evidence_ids": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/text"}}
+        "text": {"$ref": "#/$defs/text"}
       }
     },
     "portrait": {

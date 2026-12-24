@@ -10,11 +10,13 @@ class NarrativeGrounding {
       {int perThread = 12,
       DateTime? periodStart,
       bool includeCounterExamples = true,
+      bool Function(String threadId, ThreadEvidence source)? includeSource,
       int preferredPerThread = 2,
       Map<String, Set<String>> preferredEvidence = const {}})
       : threads = {for (final thread in archive) thread.id: thread} {
     for (final thread in threads.values) {
       final usable = thread.chain.where((item) => item.supportsProposal &&
+          (includeSource == null || includeSource(thread.id, item.evidence)) &&
           (includeCounterExamples || item.evidence.increment != ThreadIncrement.counterExample)).toList();
       if (usable.isEmpty) continue;
       final earlier = <String>{};

@@ -13,6 +13,27 @@ from unittest.mock import patch
 import narrative_quality as quality
 
 
+class FocusReviewTest(unittest.TestCase):
+    def test_short_quotes_use_only_attached_pages_and_do_not_echo_private_text(self):
+        result = quality.inspect_focus({"receipt": {"experiment": {
+            "order": ["focus", "current"],
+            "input": {"pages": [{"ref": "D1", "text": "说有空。"},
+                                {"ref": "D2", "text": "没有答应。"}]},
+            "current": {"error": "failure"},
+            "focus": {"paragraphs": [
+                {"text": "D1“有空”与「答应」", "refs": ["D1", "P2"]},
+                {"text": "没有来源。"},
+            ]},
+        }}})
+        self.assertEqual(result["current"], {"unavailable": True})
+        first, second = result["focus"]
+        self.assertEqual(first["unknown_refs"], 1)
+        self.assertTrue(first["visible_ref"])
+        self.assertEqual([s["attached"] for s in first["spans"]], [True, False])
+        self.assertTrue(second["missing_refs"])
+        self.assertNotIn("答应", str(result))
+
+
 def scores(value):
     return dict.fromkeys(quality.DIMENSIONS, value)
 
@@ -151,6 +172,37 @@ class NarrativeQualityTest(unittest.TestCase):
 
 
 class NarrativeEndToEndAuditTest(unittest.TestCase):
+    def test_chat_answer_uses_real_sources_without_forcing_proposals_or_follow_up(self):
+        original = "我把剩下的车票夹在书里。"
+        diaries = {"a": {"date": "2025-02-01", "content": original}}
+        chat = {"classified_route": "existential", "used_fallback": False,
+                "sources": [{"entry_id": "a", "date": "2025-02-01", "quote": original}],
+                "answer": "你写“我把剩下的车票夹在书里”。后来那句「这本书我还留着」也在。"}
+        run = {"receipt": {"hollow": chat}, "browse_input": {
+            "sampled_diaries": [{"ref": "B1", "parts": [original]}],
+            "undated_repeats": [{"ref": "R2", "parts": ["这本书我还留着。"]}]}}
+        def audit():
+            return quality.audit_sample(run, diaries, {})["hollow"]
+        report = audit()
+        self.assertEqual(report["status"], "review")
+        self.assertFalse(report["checks"]["quoted_input_attached"])
+        first, missing = report["quoted_spans"]
+        self.assertEqual(first["source_indices"], [0])
+        self.assertEqual(missing["source_indices"], [])
+        self.assertEqual(missing["input_refs"], ["R2"])
+        self.assertNotIn("车票", json.dumps(report, ensure_ascii=False))
+        chat["answer"] = "你写“我把剩下的车票夹在书里”。"
+        self.assertEqual(audit()["status"], "pass")
+        chat["used_fallback"] = True
+        self.assertEqual(audit()["status"], "review")
+        chat["used_fallback"] = False
+        chat["answer"] = "  "
+        self.assertEqual(audit()["status"], "review")
+        chat["answer"] = "你写“我把所有车票夹在书里”。"
+        self.assertFalse(audit()["quoted_spans"][0]["input_refs"])
+        chat["sources"][0]["date"] = "2026-02-01"
+        self.assertFalse(audit()["checks"]["cited_originals"])
+
     def test_baseline_sample_uses_selected_periods_and_preserves_missing_sections(self):
         with tempfile.TemporaryDirectory() as directory:
             snapshot = Path(directory) / "sample.json.gz"

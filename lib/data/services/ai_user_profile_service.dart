@@ -18,18 +18,23 @@ import '../repositories/insight_repository.dart';
 import '../repositories/memory_repository.dart';
 import '../repositories/period_summary_repository.dart';
 import 'narrative_voice.dart';
+import 'paragraph_context.dart';
 import 'ai_client_service.dart';
 import 'ai_queue_storage.dart';
 import 'profile_projection_service.dart';
 import 'narrative_grounding.dart';
-import 'narrative_evidence_service.dart';
 import 'narrative_schema.dart';
+import 'narrative_evidence_service.dart';
 
 typedef ProfileEvidenceWindow = ({DateTime firstSeen, DateTime lastSeen,
     int entryCount, int silentMonths});
 
 class AiUserProfileService {
+  // Only replay the previous pairing hints in isolated comparisons.
+  final bool replayPairHints;
+
   const AiUserProfileService({
+    this.replayPairHints = false,
     AiClientService? client,
     DiaryRepository? diaryRepository,
     EntrySummaryRepository? summaryRepository,
@@ -147,7 +152,7 @@ class AiUserProfileService {
 
   Future<({Map<String, String> excerpts, List<String> notes})> _planEvidence(
     List<DiaryEntry> entries,
-    List<EntrySummary> summaries,
+    List<String> dayPreviews,
     List<DiaryInsight> insights,
     List<PeriodSummary> periods,
     List<RelationshipProfile> relationships,
@@ -171,8 +176,8 @@ ${periods.map(_periodLine).join('\n')}
 人物互动：
 ${relationships.map(_relationshipLine).join('\n')}
 
-日记摘要：
-${_sampleAcross(summaries, 48).map(_summaryLine).join('\n')}
+单篇原文选段（仅供定位，分隔处可能还有其他内容）：
+${_sampleAcross(dayPreviews, 48).join('\n')}
 
 不同日期的单篇观察、原话和愿想线索：
 ${_sampleAcross(insights, 18).map(_insightLine).join('\n')}
@@ -363,8 +368,21 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
       final replacedProposals =
           await archive.proposalsWithReplacedEvidence(proposals, asOf: asOf);
       final threadIds = proposals.expand((proposal) => proposal.threadIds).toSet();
+      // Reuse the archive's version-checked read, including later evidence
+      // outside the proposal. A copied paragraph cannot break silence.
+      final sceneKeys = <String, String?>{};
+      void indexScene(ThreadEvidence evidence, DiaryEntry entry) {
+        sceneKeys.putIfAbsent(evidence.id, () => _sceneKey(entry.content, evidence.quote));
+      }
+      for (final proposal in proposals) {
+        for (final source in proposal.sources) {
+          final entry = byId[source.entryId];
+          if (entry != null && source.matches(entry)) indexScene(source, entry);
+        }
+      }
       final threads = threadIds.isEmpty ? <String, NarrativeThread>{} : {
-        for (final thread in await archive.archive(asOf: asOf, threadIds: threadIds))
+        for (final thread in await archive.archive(asOf: asOf, threadIds: threadIds,
+            onVerifiedSource: indexScene))
           thread.id: thread,
       };
       final changedIds = <String>{...stale};
@@ -411,7 +429,7 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
         evidenceWindows: {
           for (final proposal in proposals)
             if (!replacedProposals.contains(proposal.id))
-              proposal.id: _evidenceWindow(proposal, byId, threads, asOf),
+              proposal.id: _evidenceWindow(proposal, byId, threads, asOf, sceneKeys),
         },
         recentEvidenceSince: recordedDays.length > _recentEvidenceDays
             ? recordedDays[recordedDays.length - _recentEvidenceDays]
@@ -434,13 +452,13 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
 
   ProfileEvidenceWindow _evidenceWindow(NarrativeProposal proposal,
       Map<String, DiaryEntry> entries, Map<String, NarrativeThread> threads,
-      DateTime asOf) {
-    final evidence = {
+      DateTime asOf, Map<String, String?> sceneKeys) {
+    final sources = <ThreadEvidence>[
       for (final source in proposal.sources)
         if (!proposal.counterEvidenceIds.contains(source.id) &&
-            source.matches(entries[source.entryId])) source.entryId: source.date,
-    };
-    if (evidence.isNotEmpty) {
+            source.matches(entries[source.entryId])) source,
+    ];
+    if (sources.isNotEmpty) {
       for (final id in proposal.threadIds) {
         for (final item in threads[id]?.chain ?? const <EvidenceCertificate>[]) {
           final source = item.evidence;
@@ -448,12 +466,19 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
               (source.increment == ThreadIncrement.newEvidence ||
                   source.increment == ThreadIncrement.silenceBroken) &&
               !proposal.counterEvidenceIds.contains(source.id)) {
-            evidence[source.entryId] = source.date;
+            sources.add(source);
           }
         }
       }
     }
-    final dates = evidence.values.toList()..sort();
+    final seen = proposal.counterEvidenceIds.map((id) => sceneKeys[id]).nonNulls.toSet();
+    final evidence = <String, DateTime>{};
+    sources.sort((a,b) => a.date.compareTo(b.date));
+    for (final source in sources) {
+      final scene = sceneKeys[source.id];
+      if (scene == null || seen.add(scene)) evidence[source.entryId] = source.date;
+    }
+    final dates = evidence.values.toList();
     final first = dates.firstOrNull ?? asOf;
     final last = dates.lastOrNull ?? asOf;
     return (firstSeen: first, lastSeen: last, entryCount: dates.length,
@@ -481,12 +506,12 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
     final archivedThreads = await const MemoryRepository()
         .threads(diaries: _diaryRepository)
         .archive(asOf: startedAt);
-    final summaries = <EntrySummary>[];
+    final dayPreviews = <String>[];
     for (final entry in _sampleAcross(entries, 100)) {
       final summary = await _summaryRepository.getSummary(entry.id);
-      if (summary != null &&
+      if (summary != null && summary.entryId == entry.id &&
           summary.entryUpdatedAt.isAtSameMomentAs(entry.updatedAt)) {
-        summaries.add(summary);
+        dayPreviews.add(_dayPreview(entry, summary));
       }
     }
     final insights = (await _insightRepository.listInsights()).where((insight) {
@@ -511,14 +536,14 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
     final deepReview = periods.length >= 2 || entries.length >= 30;
     final planned = deepReview
         ? await _planEvidence(
-            entries, summaries, insights, periods, relationships)
+            entries, dayPreviews, insights, periods, relationships)
         : (excerpts: <String, String>{}, notes: <String>[]);
     final names = archivedThreads
             .any((item) => item.type == NarrativeThreadType.relationship)
         ? await NarrativeRelationshipNames.read()
         : const NarrativeRelationshipNames();
-    final grounding = _portraitGrounding(
-        archivedThreads.where(names.isVisible), planned.excerpts, review);
+    final grounding = portraitGrounding(
+        archivedThreads.where(names.isVisible), planned.excerpts, review, entriesById);
     final reviewedSources = review == null
         ? null
         : grounding.resolve(review.sources.map((source) => source.id).toList(),
@@ -561,35 +586,44 @@ ${jsonEncode({
       for (final (index, option) in stageExamples.indexed)
         'S${index + 1}': option,
     };
-    final originals = grounding.promptCatalog;
+    final originals = portraitCatalog(grounding.promptCatalog, entriesById);
+    // A certificate identifies the original excerpt. Keep that identity for
+    // version checks, but let the portrait quote the scene the writer saw.
+    final scenes = <String, String>{};
+    final primaryById = <String, String>{};
     for (final row in originals) {
-      final body = entriesById[row['entry_id']]?.content;
-      if (body == null) continue;
-      final scene = sourceParagraph(body, row['quote'] as String);
-      if (scene != null) row['scene'] = scene;
+      final primary = grounding.canonicalEvidenceId(row['evidence_id'] as String);
+      if (row['scene'] case final String scene) {
+        scenes[primary] = scene;
+      }
+      for (final alias in (row['same_scene_refs'] as List? ?? const [])) {
+        final id = grounding.canonicalEvidenceId(alias['evidence_id'] as String);
+        primaryById[id] = primary;
+        scenes[id] = (row['scene'] ?? row['quote']) as String;
+      }
     }
-    final byReference = {
-      for (final row in originals) row['evidence_id']: row,
-    };
-    final portraitChoices = {
-      for (final choice in sourceOptions.entries)
-        choice.key: {
-          'thread_name': grounding
-              .threads[(choice.value['thread_ids'] as List).single]!.name,
-          'originals': [
-            for (final id in choice.value['evidence_ids'] as List)
-              if (byReference[id] case final row?)
-                {'ref': id, 'date': row['date'], 'quote': row['quote']},
-          ],
+    // Give each scene one address. Archive excerpts and example pairs used
+    // to repeat parts of the scene outside the writer's citable catalogue.
+    final threadIndex = {
+      for (final thread in grounding.threads.values)
+        thread.id: {
+          'name': thread.name,
+          'stage': thread.stage.name,
+          'silent_months': thread.silentMonths,
+          if (thread.verdicts.isNotEmpty)
+            'user_verdicts': [
+              for (final verdict in thread.verdicts.reversed.take(8))
+                verdict.toJson(),
+            ],
         },
     };
     final rawExcerpts = <String, String>{...planned.excerpts};
     for (final anchor in grounding.evidence) {
+      final excerpt = scenes[anchor.id] ?? anchor.quote;
       rawExcerpts.update(
           anchor.entryId,
-          (text) =>
-              text.contains(anchor.quote) ? text : '$text\n${anchor.quote}',
-          ifAbsent: () => anchor.quote);
+          (text) => text.contains(excerpt) ? text : '$text\n$excerpt',
+          ifAbsent: () => excerpt);
     }
     for (final entry
         in _sampleAcross(entries, planned.excerpts.isEmpty ? 20 : 8)) {
@@ -600,7 +634,7 @@ ${jsonEncode({
     };
     final systemPrompt = '你是拾年的长期用户画像助手。$narrativeVoice 先找最值得理解的感受、处境或选择，不按时间线复述总结。总结与旧画像只能提示去哪里找原文。先对照独立场景里的处境和结果，分清跨期仍然成立的部分与只在某个阶段出现的部分。同样的动作可能各有缘由。别把不同日期重复抄写的同一件事当作多次印证。若写对照，反例要能改变读法成立的条件。重复的同一场景不能充当支持与反例。不要生成裁决问句或邀请用户回应。'
         '透过各时期的原话和线索理解这个人在意什么、哪些处境会改变选择。解释可以比行为描述多走一步，但不能补造动机。材料有限时停在具体观察，不强求顿悟。结构字段只用于整理依据，text 独立成文，不逐项翻译，不写成建议、练习或行动计划。'
-        '所有展示给用户的段落都直接写给本人，用第二人称“你”，上下文清楚时可以自然省略主语。'
+        '$sharedContextRule所有展示给用户的段落都直接写给本人，用第二人称“你”，上下文清楚时可以自然省略主语。'
         '描述他人和逐字引用日记时，保留原有的人称。'
         '你可以借鉴心理学、社会学和发展研究中的成熟观察维度，但必须由证据决定采用哪些维度，不能做诊断、贴标签、套模板或把用户简化成类型。'
         '若材料中出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，只能作为需要温柔支持和现实安全资源的信号处理，不能写成性格特征或成长素材。'
@@ -611,7 +645,7 @@ ${jsonEncode({
               for (final entry in rawEvidence.values)
                 '${entry.id}｜${_dateLabel(entry.date)}｜${rawExcerpts[entry.id]}',
             ],
-            summaries: summaries,
+            dayPreviews: dayPreviews,
             insights: insights,
             memories: memories,
             corrections: corrections.take(24),
@@ -621,16 +655,16 @@ ${jsonEncode({
           )
         : '''
 
-先读原文，找最值得递还给作者的经历。再看有没有哪种处境下这个理解不成立，或另有独立重要的一面。单篇只写当时的处境。只返回 JSON 对象，主字段 observations 为数组。
-可以写连贯肖像，尤其是情绪、情境、尚无对照的选择。每项用 {"form":"narrative","text":"写给本人的完整短文","kind":"contextChoice","hypothesis_key":"英文短键","evidence_ids":["E编号"]}，不填 portrait。kind 可选 contextChoice、recentNeed、hypothesis。引用实际 E 编号，用具体原话或场景限定理解，保留不确定性与空白，不从孤例断言稳定人格。没有真实反例或代价就用这种写法，不要编造。
-若确有相反选择能改变读法的适用条件，也可用下列对照写法。text 写成适合直接阅读的短文，不在其中放入内部编号、分类或问句。先确定哪段是场景、哪段是反例，再写关于这两段原文的观察。对照项含 text（写给本人的一段观察）、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。先判断这些记录里最值得本人重新理解的是什么，再决定写一个核心判断、连贯的叙事或几个独立读法。按本人关切选择感受、行动或关系的视角，近期文字重心变了不等于性格变了。没有条数目标。
-只有对照项填写 portrait.quoteSourceId 和 portrait.counterSourceId，各填一个 E 编号，可交换组合中的角色。也可比较两条线索中同一模式的不同做法，但只选下列证据里日期和阶段都不同的原文。对照项不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。程序按编号从档案读取出处和引文。counterpoint 和 counterCondition 说清反例中的哪个动作与提案不同。text 是可以独立阅读的第二人称短文，让作者从一句原话或一个具体动作认出自己。用真实例外限定适用范围，保护和代价仅在有依据时自然写进短文，不逐项复述字段。区分阶段状态与长期模式。同一件事或没有反例时不做对照。仍值得说的处境用 narrative 单独写，不为凑反例丢掉它。
+先读到目录末尾，再选最能改变你对作者理解的细节。一条说透就可以，最多 $_portraitLimit 条。单篇只写当时的处境。只返回 JSON 对象，主字段 observations 为数组。
+所有写法的 text 都是本人直接读到的话。编号只填在出处字段，text 里用具体场景或原话指代，读者看不见目录。分清本人明确说在意的是谁、喜欢的是哪一点。把两个场景连起来之前，想想后一个细节让你重新听懂了前面哪句话。若只是题材相近，别替它们归一个原因。别把身份未明的人写成同一个人。
+通常用连贯肖像。每项用 {"form":"narrative","evidence_ids":["E编号"],"kind":"contextChoice","hypothesis_key":"英文短键","text":"写给本人的完整短文"}，不填 portrait。kind 可选 contextChoice、recentNeed、hypothesis。evidence_ids 列全这段使用的原文，别把另一段里的事借来说明。保留不确定性，不从孤例断言稳定人格。
+若确有相反选择能改变读法的适用条件，可用对照写法。对照项含 text、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。分别把场景和反例的 E 编号填在 portrait.quoteSourceId 和 portrait.counterSourceId，日期和阶段都要不同。不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。counterpoint 和 counterCondition 说清情境与做法的差别。只在有依据时自然地写出得失。没有真实例外就用 narrative。
 已有提案沿用 hypothesis_key。历史纠正只限定内容，不在正文转述反馈流程。
 目录里若有用户亲自写下、谈到自己能做什么或主动选择什么的一句原话，可另返回 user_affirmation（entry_id、quote）。
-线索档案与历史资料：${const NarrativeEvidenceService().promptContext(grounding.threads.values)}
-$reviewContext
-候选原文组合：${jsonEncode(portraitChoices)}
-先读完 scene 中同一段的后续，再解释 quote。分清过程与结果，不把不同日期的片段接成同一件事。想想这些经历放在一起，你对这个人的理解具体变在哪儿。只说能帮他认出自己的那部分。别给每件事各写一则小结，也不安排对方接下来该学什么。
+线索索引只帮助定位，不给正文提供事实：${jsonEncode(threadIndex)}
+$reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOptions.values.map((v) => v['evidence_ids']).toList())}' : ''}
+先列 evidence_ids 或对照的两个出处，最后写 text。same_scene_refs 是完全相同原段的其他出处，只算一次，不能用各份的记录日期推断持续时间或变化。通常引用主编号。编号只指向这一段，同一篇里用到另一段也要另列出处。分清当初怎么想、后来发现什么，已推翻的猜测别当作事实。打算做的事别写成已经做了。一次选择不能推出长期习惯。
+读完整个 scene，分清作者亲历、听来的事和他自己对这件事的反应。先看作者在哪个细节上停了下来。另一段经历若能改变你对这个细节的理解，再把它带进来。仅仅同一个人、同一个词或同一条线索，不足以推断相同的用意。各次经历保留各自的前因后果。
 原文证据：${jsonEncode(originals)}
 ''';
     final schema =
@@ -658,6 +692,8 @@ $reviewContext
     List<ProfileObservation> verified(Map<String, dynamic> parsed) {
       problems.clear();
       return _profileObservations(parsed['observations'], rawEvidence,
+          scenes: scenes,
+          primaryById: primaryById,
           verifiedExcerpts: deepReview || schema != null ? rawExcerpts : null,
           grounding: schema == null ? null : grounding,
           schema: schema,
@@ -802,7 +838,45 @@ $reviewContext
   // Distinct dates and distinct substrings can still be the same copied scene.
   // A short quote can omit how the interaction ended. Only add context
   // when the source paragraph is unambiguous. Keep citation IDs unchanged.
+  // An archive can index several excerpts of one paragraph under different
+  // threads. Keep all certificates addressable, but show the paragraph once.
+  static List<Map<String, Object?>> portraitCatalog(
+      List<Map<String, Object?>> rows, Map<String, DiaryEntry> entries) {
+    if (rows.isEmpty) return [];
+    final paragraphs = ParagraphContext(entries.values);
+    final result = <Map<String, Object?>>[];
+    final seen = <String, Map<String, Object?>>{};
+    for (final source in rows) {
+      final row = Map<String, Object?>.of(source);
+      final entry = entries[row['entry_id']];
+      final quote = row['quote'] as String;
+      // Across threads even distinct entries can index verbatim copies.
+      // Compare complete paragraphs only, never short excerpts or prefixes.
+      final scene = entry == null ? null : _visibleParagraph(entry.content, quote);
+      if (scene != null) {
+        final primary = seen[scene];
+        if (primary != null) {
+          final aliases = primary.putIfAbsent('same_scene_refs',
+              () => <Map<String, Object?>>[]) as List<Map<String, Object?>>;
+          aliases.add(row..remove('quote'));
+          continue;
+        }
+        seen[scene] = row;
+        if (scene != quote) row['scene'] = scene;
+        final prior = paragraphs.sharedBefore(scene);
+        if (prior != null) row['shared_before'] = prior;
+      }
+      result.add(row);
+    }
+    return result;
+  }
+
   static String? sourceParagraph(String body, String quote) {
+    final scene = _visibleParagraph(body, quote);
+    return scene == quote ? null : scene;
+  }
+
+  static String? _visibleParagraph(String body, String quote) {
     if (quote.trim().isEmpty) return null;
     final matches = body.split(RegExp(r'[\r\n]+'))
         .where((line) => line.contains(quote))
@@ -810,34 +884,39 @@ $reviewContext
         .toSet();
     if (matches.length != 1) return null;
     final scene = matches.single;
-    if (scene == quote || scene.length > quote.length + 420) return null;
+    if (scene.length > quote.length + 420) return null;
     return scene;
   }
 
-  static bool sameRecordedScene(String left,String quote,String right,String counter) {
-    Set<String> scenes(String body,String excerpt) => body.split('\n')
-        .where((line)=>line.contains(excerpt))
-        .map((line)=>line.trim().replaceAll(RegExp(r'\s+'),' ')).toSet();
-    final a=scenes(left,quote), b=scenes(right,counter);
-    return a.length==1 && b.length==1 && a.single==b.single;
+  static String? _sceneKey(String body, String excerpt) {
+    if (excerpt.trim().isEmpty) return null;
+    final matches = body.split(RegExp(r'[\r\n]+'))
+        .where((line) => line.contains(excerpt))
+        .map((line) => line.trim().replaceAll(RegExp(r'\s+'), ' ')).toSet();
+    return matches.length == 1 ? matches.single : null;
   }
 
-  NarrativeGrounding _portraitGrounding(Iterable<NarrativeThread> archive,
-      Map<String, String> plannedExcerpts, NarrativeProposal? review) {
+  static bool sameRecordedScene(String left,String quote,String right,String counter) {
+    final first = _sceneKey(left, quote);
+    return first != null && first == _sceneKey(right, counter);
+  }
+
+  static NarrativeGrounding portraitGrounding(Iterable<NarrativeThread> archive,
+      Map<String, String> plannedExcerpts, NarrativeProposal? review,
+      Map<String, DiaryEntry> entries) {
     final candidates = <NarrativeThread>[];
     final singleScenes = <NarrativeThread>[];
     final preferred = <String, Set<String>>{};
+    final eligible = <String, Set<String>>{};
+    final spans = <String, Duration>{};
+    final sceneKeys = <String, String?>{};
+    var hasCopies = false;
     for (final thread in archive) {
       final sources = thread.chain
           .where((certificate) => certificate.supportsProposal)
           .map((certificate) => certificate.evidence)
           .toList();
       if (sources.isEmpty) continue;
-      if (sources.map((source) => source.entryId).toSet().length == 1) {
-        singleScenes.add(thread);
-      } else {
-        candidates.add(thread);
-      }
       preferred[thread.id] = {
         if (review != null && review.threadIds.contains(thread.id))
           ...review.sources.map((source) => source.id),
@@ -845,6 +924,32 @@ $reviewContext
           if (plannedExcerpts[source.entryId]?.contains(source.quote) == true)
             source.id,
       };
+      // Deduplicate before ranking and applying the six-source budget. Never
+      // collapse different outcomes just because their short quotes match.
+      final seen = <String>{};
+      final chosen = <String>{};
+      for (final source in [
+        if (review != null && review.threadIds.contains(thread.id))
+          ...sources.where((s) => review.sources.any((r) => r.id == s.id)),
+        ...sources.where((s) => preferred[thread.id]!.contains(s.id)),
+        ...sources.reversed.where((s) => s.increment == ThreadIncrement.counterExample),
+        ...sources.reversed,
+      ]) {
+        final scene = sceneKeys.putIfAbsent(source.id,
+            () => _sceneKey(entries[source.entryId]?.content ?? '', source.quote));
+        if (scene == null || seen.add(scene)) chosen.add(source.id);
+      }
+      eligible[thread.id] = chosen;
+      preferred[thread.id]!.retainAll(chosen);
+      final unique = sources.where((s) => chosen.contains(s.id)).toList();
+      hasCopies |= sources.map((s) => s.entryId).toSet().length >
+          unique.map((s) => s.entryId).toSet().length;
+      if (unique.map((s) => s.entryId).toSet().length == 1) {
+        singleScenes.add(thread);
+      } else {
+        candidates.add(thread);
+        spans[thread.id] = unique.last.date.difference(unique.first.date);
+      }
     }
     candidates.sort((a, b) {
       final byPrompt =
@@ -856,9 +961,7 @@ $reviewContext
       return byDate == 0 ? a.id.compareTo(b.id) : byDate;
     });
     final longest = candidates.toList()
-      ..sort((a, b) => b.lastSeen
-          .difference(b.firstSeen)
-          .compareTo(a.lastSeen.difference(a.firstSeen)));
+      ..sort((a, b) => spans[b.id]!.compareTo(spans[a.id]!));
     final includedTypes = <NarrativeThreadType>{};
     // Keep the original-excerpt path for a new diary. In a mixed archive
     // allow one situated reading without treating it as a stable trait.
@@ -873,16 +976,19 @@ $reviewContext
       ...candidates.where((thread) => includedTypes.add(thread.type)),
       ...longest.take(1),
       if (candidates.isNotEmpty) ...singleScenes.take(1),
+      if (candidates.isNotEmpty || hasCopies)
+        ...singleScenes.where((thread) => includedTypes.add(thread.type)),
       ...candidates,
-      if (candidates.isNotEmpty) ...singleScenes,
+      if (candidates.isNotEmpty || hasCopies) ...singleScenes,
     };
     return NarrativeGrounding(selected.take(8),
-        perThread: 6, preferredEvidence: preferred);
+        perThread: 6, preferredEvidence: preferred,
+        includeSource: (id, source) => eligible[id]!.contains(source.id));
   }
 
   String _buildPrompt({
     required List<String> originalEvidence,
-    required List<EntrySummary> summaries,
+    required List<String> dayPreviews,
     required List<DiaryInsight> insights,
     required List<MemoryEntry> memories,
     required Iterable<AiFeedback> corrections,
@@ -942,8 +1048,8 @@ ${relationships.isEmpty ? '无' : relationships.map(_relationshipLine).join('\n'
 本次回查的线索和可能反例（需要核读原文）：
 ${evidenceNotes.isEmpty ? '无' : evidenceNotes.join('\n')}
 
-日记摘要：
-${summaries.isEmpty ? '无' : _sampleAcross(summaries, 36).map(_summaryLine).join('\n')}
+单篇原文选段（仅供定位，分隔处可能还有其他内容）：
+${dayPreviews.isEmpty ? '无' : _sampleAcross(dayPreviews, 36).join('\n')}
 
 长期记忆：
 ${memories.isEmpty ? '无' : _sampleAcross(memories, 24).map(_memoryLine).join('\n')}
@@ -958,8 +1064,34 @@ ${corrections.isEmpty ? '无' : corrections.map((feedback) => '- entry:${feedbac
 ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
   }
 
-  String _summaryLine(EntrySummary summary) =>
-      '- ${_dateLabel(summary.date)}｜${_clip(summary.title, 45)}｜${_clip(summary.dayNarrative.isEmpty ? summary.brief : summary.dayNarrative, 105)}｜${summary.dayUserLine.isEmpty ? summary.keyPoints.take(2).map((point) => _clip(point, 50)).join('；') : '作者补写：${_clip(summary.dayUserLine, 100)}'}';
+  // Daily interpretations can conflate two people or motives. Use their
+  // anchors as pointers only, keeping nearby context and the original order.
+  String _dayPreview(DiaryEntry entry, EntrySummary summary) {
+    const budget = 240;
+    final text = entry.content.trim();
+    var preview = text;
+    if (text.length > budget) {
+      final anchors = {summary.dayAnchor.trim(), summary.dayQuote.trim()}
+          .where((q) => q.isNotEmpty && text.contains(q))
+          .toList();
+      if (anchors.isEmpty) anchors.add(text);
+      final width = budget ~/ anchors.length;
+      final excerpts = <String>{};
+      for (final quote in anchors) {
+        final scene = sourceParagraph(text, quote);
+        excerpts.add(scene != null && scene.length <= width ? scene : quote);
+      }
+      final ordered = excerpts.toList()..sort((a,b) => text.indexOf(a).compareTo(text.indexOf(b)));
+      preview = ordered.map((part) => part.runes.length > width
+          ? '${_clip(part, width)}…' : part).join(' … ');
+    }
+    return [
+      _dateLabel(entry.date),
+      if (entry.title?.trim().isNotEmpty == true) _clip(entry.title!,45),
+      preview,
+      if (summary.dayUserLine.isNotEmpty) '作者补写：${_clip(summary.dayUserLine,100)}',
+    ].join('｜');
+  }
 
   String _memoryLine(MemoryEntry memory) =>
       '- ${_dateLabel(memory.date)}｜${_clip(memory.summary, 140)}｜${[
@@ -982,6 +1114,8 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
   List<ProfileObservation> _profileObservations(
       Object? value, Map<String, DiaryEntry> visibleEntries,
       {Map<String, String>? verifiedExcerpts,
+      required Map<String, String> scenes,
+      required Map<String, String> primaryById,
       NarrativeGrounding? grounding,
       NarrativeSchema? schema,
       required Map<String, Map<String, Object?>> sourceOptions,
@@ -1024,12 +1158,19 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
             problems.add(violation);
             continue;
           }
+          // Collapse only co-selected copies. A lone alias must still resolve
+          // to the diary, date and thread actually cited by the writer.
+          final selected = <String, String>{};
+          for (final id in refs) {
+            final primary = primaryById[id] ?? id;
+            if (id == primary || !selected.containsKey(primary)) selected[primary] = id;
+          }
           final owners = <String>{
             for (final row in grounding.catalog)
-              if (refs.contains(row['evidence_id']))
+              if (selected.containsValue(row['evidence_id']))
                 ..._stringList(row['threads']),
           };
-          final originals = grounding.resolve(refs, owners, coverThreads: true);
+          final originals = grounding.resolve(selected.values.toList(), owners, coverThreads: true);
           final key = _stringValue(item['hypothesis_key']).trim();
           if (originals == null || kind == null || key.isEmpty || text.isEmpty ||
               suppliedIds.isNotEmpty || related.isNotEmpty ||
@@ -1093,14 +1234,16 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
           ('counterSourceId', 'counterQuote'),
         ]) {
           if (portrait.containsKey(quoteField) ||
-              portrait[sourceField] is! String) continue;
+              portrait[sourceField] is! String) {
+            continue;
+          }
           final ref = portrait[sourceField] as String;
           final id = grounding.canonicalEvidenceId(ref);
           final matches = evidence
               .where((source) => source.id == id || source.entryId == ref)
               .toList();
           if (matches.length == 1) {
-            portrait[quoteField] = matches.single.quote;
+            portrait[quoteField] = scenes[matches.single.id] ?? matches.single.quote;
             portrait[sourceField] = matches.single.id;
           }
         }
@@ -1169,6 +1312,7 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
         continue;
       }
       final portraitData = _mapValue(item['portrait']);
+      final cited = <String, String>{};
       if (evidence != null) {
         portraitData['possibleCost'] =
             _stringValue(item['possible_cost']).trim();
@@ -1178,8 +1322,10 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
         for (final key in ['quoteSourceId', 'counterSourceId']) {
           if (portraitData[key] case final String reference) {
             final id = grounding!.canonicalEvidenceId(reference);
-            if (selectedIds[id] case final entryId?)
+            if (selectedIds[id] case final entryId?) {
+              cited[key] = id;
               portraitData[key] = entryId;
+            }
           }
         }
       }
@@ -1229,12 +1375,12 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
           problems.add(portraitProblem ?? '缺少可能的代价字段');
           continue;
         }
-        if (!evidence.any((anchor) =>
-                anchor.entryId == portrait!.quoteSourceId &&
-                anchor.quote.contains(portrait.quote)) ||
-            !evidence.any((anchor) =>
-                anchor.entryId == portrait!.counterSourceId &&
-                anchor.quote.contains(portrait.counterQuote))) {
+        bool supports(String field, String entry, String quote) => evidence!.any(
+            (anchor) => anchor.entryId == entry &&
+                (cited[field] == null || cited[field] == anchor.id) &&
+                (scenes[anchor.id] ?? anchor.quote).contains(quote));
+        if (!supports('quoteSourceId', portrait.quoteSourceId, portrait.quote) ||
+            !supports('counterSourceId', portrait.counterSourceId, portrait.counterQuote)) {
           problems
               .add('引文和反例须逐字出现在已选的 evidence_ids 中，证据须跨日期和阶段，且覆盖 thread_ids');
           continue;
@@ -1248,7 +1394,7 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
             related: related,
             sources: evidence,
             counterEvidenceIds: evidence
-                .where((source) => source.entryId == portrait!.counterSourceId)
+                .where((source) => source.entryId == portrait.counterSourceId)
                 .map((source) => source.id)
                 .toSet());
         if (proposal == null || !identities.add(proposal.id)) {

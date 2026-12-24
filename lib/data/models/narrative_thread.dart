@@ -4,6 +4,29 @@ import 'package:crypto/crypto.dart';
 
 import 'diary_entry.dart';
 
+// Ephemeral source coordinates. Never persist the surrounding paragraph.
+typedef CrossingScene = ({String entryId, String day, String text});
+
+List<CrossingScene> independentScenes(Iterable<CrossingScene> candidates) {
+  final ordered = candidates.toList()..sort((a, b) => b.day.compareTo(a.day));
+  final days = <String>{};
+  final texts = <String>{};
+  final chosen = <CrossingScene>[];
+  for (final scene in ordered) {
+    if (days.contains(scene.day) || texts.contains(scene.text)) continue;
+    days.add(scene.day);
+    texts.add(scene.text);
+    chosen.add(scene);
+  }
+  // A copied paragraph on the newest day can hide another scene on that day.
+  if (chosen.length == 1 && ordered.length > 2) {
+    final otherDay = ordered.where((s) => s.day != chosen.first.day).firstOrNull;
+    final otherText = ordered.where((s) => s.text != chosen.first.text).firstOrNull;
+    if (otherDay != null && otherText != null) return [otherText, otherDay];
+  }
+  return chosen;
+}
+
 enum NarrativeThreadType { event, relationship, pattern, state }
 
 enum ThreadStage { seed, active, turning, dormant, echo, ended }
@@ -107,6 +130,18 @@ class ThreadEvidence {
       entry.dayKey == DiaryEntry.dateKey(date) &&
       quote.trim().isNotEmpty &&
       entry.content.contains(quote);
+
+  CrossingScene? crossingScene(DiaryEntry? entry) {
+    if (entry == null || !matches(entry)) return null;
+    String? paragraph;
+    for (final line in entry.content.split('\n')) {
+      if (!line.contains(quote.trim())) continue;
+      if (paragraph != null) return null;
+      paragraph = line.trim().replaceAll(RegExp(r'\s+'), ' ');
+    }
+    if (paragraph == null) return null;
+    return (entryId: entryId, day: entry.dayKey, text: paragraph);
+  }
 
   Map<String, Object?> toJson() => {
         'evidence_id': id,

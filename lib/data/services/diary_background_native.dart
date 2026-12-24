@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 
+Future<void> yieldDiaryWork() => Future<void>.delayed(Duration.zero);
+
 Future<List<Map<String, dynamic>>> decodeDiaryRecords(List<String> records) =>
     compute(_decodeRecords, records);
 
