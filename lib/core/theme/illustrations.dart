@@ -2,7 +2,8 @@ part of 'today_template.dart';
 
 /// Normalized drawing space shared with the scene's accessible buttons.
 class _Illustration extends CustomPainter {
-  const _Illustration(this.kind, this.ink, this.dark, this.active);
+  const _Illustration(this.kind, this.ink, this.dark, this.active, this.time);
+  final double time;
   final TodayLayout kind;
   final Color ink;
   final bool dark, active;
@@ -109,6 +110,8 @@ class _Illustration extends CustomPainter {
         line(75, 75, 131, 47, white);
         block(123, 69, 58, 44, 27, gold, red, brown);
         block(130, 65, 25, 19, 4, white, cream, cream);
+        oval(102, 65, 26 + 3 * math.sin(time * 1.6), 22,
+            gold.withValues(alpha: .26 + .1 * math.sin(time * 1.6)));
         line(102, 87, 102, 57, brown);
         oval(102, 59, 12, 8, red);
         block(155, 110, 23, 22, 16, leaf, night, ink);
@@ -142,7 +145,8 @@ class _Illustration extends CustomPainter {
         oval(180, 200, 166, 23, ink.withValues(alpha: .10));
         rect(22, 195, 316, 7, accent, 3);
         for (int i = -2; i <= 2; i++) {
-          final x = 180.0 + 22 * i, y = 43.0 + 13 * i.abs();
+          final x = 180.0 + 22 * i + 5 * math.sin(time * 1.6 + i * .5),
+              y = 43.0 + 13 * i.abs();
           line(180, 143, x, y, leaf, 3);
           oval(x, y, 12, 20, i.isEven ? leaf : accent);
         }
@@ -163,8 +167,8 @@ class _Illustration extends CustomPainter {
         poly([284, 170, 310, 142, 325, 170], ink);
       case TodayLayout.sketch:
         oval(180, 120, 150, 102, ink.withValues(alpha: .12));
-        cloud(83, 80);
-        cloud(272, 55);
+        cloud(83 + 8 * math.sin(time * .65), 80);
+        cloud(272 - 6 * math.sin(time * .57), 55);
         oval(182, 217, 118, 15, accent.withValues(alpha: .35));
         for (final x in [149.0, 208.0]) {
           oval(x, 77, 19, 54, brown);
@@ -176,7 +180,7 @@ class _Illustration extends CustomPainter {
         oval(178, 122, 79, 58, brown);
         oval(178, 122, 76, 55, white);
         for (final x in [149.0, 207.0]) {
-          if (active) {
+          if (active || time % 5.3 > 5.12) {
             line(x - 4, 121, x + 4, 121, brown);
           } else {
             oval(x, 120, 4, 6, brown);
@@ -198,8 +202,13 @@ class _Illustration extends CustomPainter {
       case TodayLayout.quest:
         rect(0, 0, 360, 248, night);
         for (int i = 0; i < 41; i++)
-          rect((i * 73 % 358).toDouble(), (i * i * 11 % 128).toDouble(), 3, 3,
-              cream);
+          rect(
+              (i * 73 % 358).toDouble(),
+              (i * i * 11 % 128).toDouble(),
+              3,
+              3,
+              cream.withValues(
+                  alpha: .68 + .31 * math.sin(time * 1.4 + i * 7)));
         rect(268, 24, 46, 46, gold);
         rect(259, 15, 42, 40, night);
         for (int i = 0; i < 36; i++) {
@@ -228,10 +237,11 @@ class _Illustration extends CustomPainter {
             if (color != null) rect(132 + i * 10, 100 + j * 10, 10, 10, color);
           }
         line(239, 107, 239, 198, cream, 5);
-        poly([242, 107, 288, 123, 242, 140], active ? gold : red);
+        poly([242, 107, 288, 123 + 6 * math.sin(time * 2.6), 242, 140],
+            active ? gold : red);
       case TodayLayout.issue:
         rect(0, 0, 360, 248, Color.lerp(ink, cream, .65)!);
-        oval(252, 85, 50, 50, cream);
+        oval(252, 85 + 5 * math.sin(time * .7), 50, 50, cream);
         poly([0, 184, 145, 54, 305, 222, 360, 155, 360, 248, 0, 248], ink);
         poly([0, 248, 0, 180, 107, 136, 223, 225, 360, 108, 360, 248], leaf);
         poly([
@@ -256,7 +266,8 @@ class _Illustration extends CustomPainter {
         for (int i = 0; i < 60; i++) {
           final h = 14 +
               85 *
-                  (math.cos(i * (active ? .32 : .17)) * math.sin(i * .37))
+                  (math.cos(i * (active ? .32 : .17)) *
+                          math.sin(i * .37 + time * 1.2))
                       .abs();
           rect(6.0 * i, 124 - h, 3, h * 2,
               Color.lerp(Colors.cyanAccent, Colors.pinkAccent, i / 60)!, 1);
@@ -272,5 +283,6 @@ class _Illustration extends CustomPainter {
       kind != old.kind ||
       ink != old.ink ||
       dark != old.dark ||
+      time != old.time ||
       active != old.active;
 }

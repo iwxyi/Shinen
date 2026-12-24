@@ -12,6 +12,7 @@ import '../../../core/routing/app_routes.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/theme/scene_paper.dart';
 import '../../../core/theme/theme_engine.dart';
+import '../../../core/theme/theme_guide.dart';
 import '../../../core/theme/theme_tabs.dart';
 import '../../../core/theme/today_template.dart';
 import '../../../data/models/diary_version.dart';
@@ -492,11 +493,15 @@ class ThemeSample extends StatelessWidget {
       {super.key,
       required this.manifest,
       this.grouped = false,
+      this.onColors,
+      this.onAction,
       required this.selected,
       required this.onTap});
   final ThemeManifest manifest;
   final bool selected;
   final bool grouped;
+  final VoidCallback? onColors;
+  final ValueChanged<String>? onAction;
   final VoidCallback onTap;
 
   @override
@@ -524,27 +529,34 @@ class ThemeSample extends StatelessWidget {
                   child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const _LayoutPreview(),
+                        if (onAction != null)
+                          _PreviewMenu(
+                              item: manifest,
+                              onAction: onAction!,
+                              child: _LayoutPreview(manifest: manifest))
+                        else
+                          _LayoutPreview(manifest: manifest),
                         Padding(
-                            padding: const EdgeInsets.all(12),
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 4),
                             child: Row(children: [
                               Expanded(
-                                  child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                    Text(
-                                        grouped
-                                            ? manifest.familyName
-                                            : manifest.name,
-                                        style: theme.textTheme.titleMedium),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                        grouped && manifest.classic
-                                            ? '8 款配色 · ${manifest.name}'
-                                            : manifest.description,
-                                        style: theme.textTheme.bodySmall),
-                                  ])),
+                                  child: Text(
+                                      grouped
+                                          ? manifest.familyName
+                                          : manifest.name,
+                                      style: theme.textTheme.titleMedium)),
+                              if (onColors != null)
+                                Flexible(
+                                    child: TextButton.icon(
+                                        key: ValueKey('colors-${manifest.id}'),
+                                        onPressed: onColors,
+                                        style: TextButton.styleFrom(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 4)),
+                                        icon: const Icon(Icons.palette_outlined,
+                                            size: 17),
+                                        label: Text(manifest.toneName))),
                               if (selected)
                                 Icon(Icons.check_circle, color: colors.primary),
                             ])),
@@ -555,6 +567,68 @@ class ThemeSample extends StatelessWidget {
   }
 }
 
+class _PreviewMenu extends StatefulWidget {
+  const _PreviewMenu(
+      {required this.item, required this.onAction, required this.child});
+  final ThemeManifest item;
+  final ValueChanged<String> onAction;
+  final Widget child;
+  @override
+  State<_PreviewMenu> createState() => _PreviewMenuState();
+}
+
+class _PreviewMenuState extends State<_PreviewMenu> {
+  final menu = MenuController();
+  bool hovered = false, focused = false;
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    final custom = themeController.installedById(item.id) != null;
+    final visible = hovered || focused;
+    Widget action(String key, String label, IconData icon) => MenuItemButton(
+        leadingIcon: Icon(icon),
+        onPressed: () => widget.onAction(key),
+        child: Text(label));
+    return MouseRegion(
+        onEnter: (_) => setState(() => hovered = true),
+        onExit: (_) => setState(() => hovered = false),
+        child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onLongPress: () => menu.open(),
+            child: Stack(children: [
+              widget.child,
+              Positioned(
+                  top: 6,
+                  right: 6,
+                  child: MenuAnchor(
+                      controller: menu,
+                      consumeOutsideTap: true,
+                      menuChildren: [
+                        action('export', '导出主题包', Icons.file_download_outlined),
+                        action('copy', '混搭副本', Icons.copy_outlined),
+                        if (custom) ...[
+                          action('edit', '编辑并更新', Icons.edit_outlined),
+                          if (themeController.canRollback(item.id))
+                            action('rollback', '回退上一版', Icons.undo),
+                          action('remove', '卸载', Icons.delete_outline)
+                        ]
+                      ],
+                      builder: (ctx, controller, _) => Focus(
+                          onFocusChange: (v) => setState(() => focused = v),
+                          child: IgnorePointer(
+                              ignoring: !visible,
+                              child: Opacity(
+                                  opacity: visible ? 1 : 0,
+                                  child: IconButton.filledTonal(
+                                      tooltip: '管理主题',
+                                      onPressed: () => controller.isOpen
+                                          ? controller.close()
+                                          : controller.open(),
+                                      icon: const Icon(Icons.more_horiz)))))))
+            ])));
+  }
+}
+
 /// Use the live templates with fixed examples, isolated from app state and scroll.
 class _LayoutPreview extends StatelessWidget {
   static final _dates = Future.value({
@@ -562,9 +636,11 @@ class _LayoutPreview extends StatelessWidget {
       'demo-$i': '2026-12-${i.toString().padLeft(2, '0')}'
   });
   const _LayoutPreview(
-      {this.size = const Size(940, 565),
+      {required this.manifest,
+      this.size = const Size(840, 510),
       this.scale = 1,
       this.fit = BoxFit.fitWidth});
+  final ThemeManifest manifest;
   final Size size;
   final double scale;
   final BoxFit fit;
@@ -574,12 +650,18 @@ class _LayoutPreview extends StatelessWidget {
     final theme = Theme.of(context);
     final data = TodayModules(
       dates: _dates,
+      openMemory: (_, __) {},
       desk: ThemeLayout.of(context).desk,
       date: SceneDate(date: DateTime.now(), subtitle: '晴 · 23°C'),
       stories: [
         for (final (title, excerpt) in [
-          ('在河边等一场日落', '走到桥边时，夕阳刚好落在水面上。沿着堤岸慢慢往回走，路灯一盏一盏亮了起来。'),
-          ('晚风里的桂花香', '拐进小巷，忽然闻到一阵桂花香。原来老院子里那棵树，又到了开花的时候。'),
+          (
+            '写在扉页',
+            manifest.id.startsWith('user-')
+                ? manifest.description
+                : manifest.discovery
+          ),
+          ('翻阅提示', manifest.description),
         ])
           TodayStory(id: title, title: title, excerpt: excerpt, open: (_) {})
       ],

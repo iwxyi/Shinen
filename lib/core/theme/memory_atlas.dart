@@ -2,6 +2,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'theme_engine.dart';
 import 'scene_paper.dart';
+import 'ambient.dart';
+import 'record_growth.dart';
 
 part 'archive_views.dart';
 
@@ -24,8 +26,9 @@ class MemoryAtlas extends StatefulWidget {
 }
 
 class _MemoryAtlasState extends State<MemoryAtlas> {
-  final _byMonth = <String, Map<String, List<String>>>{};
-  List<String> _months = [];
+  late RecordIndex _records;
+  Map<String, Map<String, List<String>>> get _byMonth => _records.byMonth;
+  List<String> get _months => _records.months;
   String? _month;
   bool? _list;
 
@@ -42,13 +45,7 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
   }
 
   void _index() {
-    _byMonth.clear();
-    for (final e in widget.dates.entries) {
-      if (e.value.length != 10 || DateTime.tryParse(e.value) == null) continue;
-      final month = e.value.substring(0, 7);
-      ((_byMonth[month] ??= {})[e.value] ??= []).add(e.key);
-    }
-    _months = _byMonth.keys.toList()..sort();
+    _records = RecordIndex(widget.dates);
     if (!_byMonth.containsKey(_month)) _month = _months.lastOrNull;
   }
 
@@ -187,7 +184,8 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                               theme.brightness == Brightness.dark,
                               years.length,
                               selectedYear,
-                              theme.colorScheme.primary);
+                              theme.colorScheme.primary,
+                              _records.stage);
                           return GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTapUp: (details) {
@@ -209,11 +207,20 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                                   child: Stack(fit: StackFit.expand, children: [
                                 if (kind == HistoryLayout.garden)
                                   const ArtPlate('garden'),
-                                CustomPaint(size: size, painter: art)
+                                RepaintBoundary(
+                                    child:
+                                        CustomPaint(size: size, painter: art)),
+                                AtlasAir(kind)
                               ])));
                         }))))),
         const SizedBox(height: 8),
       ],
+      if (kind == HistoryLayout.galaxy || kind == HistoryLayout.garden)
+        Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(_records.caption(kind == HistoryLayout.galaxy),
+                style: theme.textTheme.labelLarge
+                    ?.copyWith(color: theme.colorScheme.primary))),
       if (kind == HistoryLayout.rings && years.length > 1)
         SingleChildScrollView(
             scrollDirection: Axis.horizontal,
@@ -269,7 +276,8 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
 
 class _AtlasPainter extends CustomPainter {
   const _AtlasPainter(this.kind, this.days, this.month, this.t, this.dark,
-      this.yearCount, this.selectedYear, this.tint);
+      this.yearCount, this.selectedYear, this.tint, this.stage);
+  final int stage;
   final Color tint;
   final int yearCount, selectedYear;
   final HistoryLayout kind;
@@ -354,12 +362,13 @@ class _AtlasPainter extends CustomPainter {
                 Colors.transparent
               ]).createShader(Rect.fromCircle(center: p, radius: r)));
       }
-      for (int i = 0; i < 180; i++) {
+      for (int i = 0; i < 80; i++) {
         c.drawCircle(
             Offset(rand.nextDouble() * w, rand.nextDouble() * h),
             rand.nextDouble() * 1.15,
             fill(Colors.white.withValues(alpha: rand.nextDouble() * .55)));
       }
+      paintConstellations(c, s, stage, t);
       final path = Path();
       for (final (i, d) in days.indexed) {
         final p = point(s, d);
@@ -372,6 +381,7 @@ class _AtlasPainter extends CustomPainter {
       c.drawPath(path, line(Colors.white.withValues(alpha: .27 * t), 1));
     } else if (garden) {
       c.drawRect(rect, fill(Colors.black.withValues(alpha: dark ? 0.52 : .19)));
+      paintVines(c, s, stage, season, t);
     } else {
       final center = s.center(Offset.zero);
       final wood = dark ? const Color(0xffe3bd90) : const Color(0xff804a2f);
@@ -465,6 +475,7 @@ class _AtlasPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_AtlasPainter old) =>
+      stage != old.stage ||
       tint != old.tint ||
       yearCount != old.yearCount ||
       selectedYear != old.selectedYear ||

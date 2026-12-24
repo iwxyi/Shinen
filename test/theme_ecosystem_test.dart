@@ -139,19 +139,17 @@ void main() {
   });
 
   test(
-      'install, rate, update, rollback, uninstall and reload preserve a usable selection',
+      'install, update, rollback, uninstall and reload preserve a usable selection',
       () async {
     final c = themeController;
     await c.reload();
     final theme = ThemePack.decode(_sample());
     await c.install(theme);
     await c.select(c.installed.single);
-    await c.rate(theme.id, 5);
     await c
         .install(ThemePack.decode({..._sample(), 'version': 2, 'name': '新版'}));
     await c.reload();
     expect(c.current.name, '新版');
-    expect(c.rating(theme.id), 5);
     await expectLater(c.install(theme), throwsFormatException);
     await expectLater(
         c.install(
@@ -164,7 +162,6 @@ void main() {
     await c.saveDesk(c.desk.move(0, 1));
     await c.uninstall(theme.id);
     expect(c.deskFor(theme).order.first, DeskModule.entries);
-    expect(c.rating(theme.id), 0);
     await c.reload();
     expect(c.current, ThemeRegistry.baseline);
     expect(c.installed, isEmpty);

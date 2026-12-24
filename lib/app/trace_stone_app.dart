@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../core/theme/ambient.dart';
 
 import '../data/repositories/diary_change_bus.dart';
 import '../data/services/webdav_auto_sync.dart';
@@ -163,7 +164,9 @@ class _TraceStoneAppState extends State<TraceStoneApp>
               onUnlocked: () => unawaited(
                   ShinenMcpBridge.instance.restore(_navigatorKey.currentState)),
               child: AppErrorOverlay(
-                child: child ?? const SizedBox.shrink(),
+                child: AmbientScope(
+                    enabled: themeController.ambient,
+                    child: child ?? const SizedBox.shrink()),
               ),
             );
           },

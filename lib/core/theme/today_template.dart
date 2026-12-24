@@ -7,9 +7,12 @@ import 'app_theme.dart';
 import 'scene_paper.dart';
 import 'theme_engine.dart';
 import 'memory_atlas.dart';
+import 'ambient.dart';
+import 'record_growth.dart';
 
 part 'today_layouts.dart';
 part 'flagship.dart';
+part 'study_shelf.dart';
 part 'collection.dart';
 part 'illustrations.dart';
 
@@ -83,25 +86,28 @@ class TodayTemplate extends StatelessWidget {
             key: PageStorageKey('today-${layout.name}'),
             padding: EdgeInsets.fromLTRB(wide ? 28 : 14, 6, wide ? 28 : 14, 96),
             children: [
-              _Entrance(
-                  style,
-                  switch (layout) {
-                    TodayLayout.ink ||
-                    TodayLayout.glass ||
-                    TodayLayout.study =>
-                      _Studio(modules, wide),
-                    TodayLayout.book => _Book(modules, wide: wide),
-                    TodayLayout.newspaper => _Newspaper(modules, wide: wide),
-                    TodayLayout.dashboard => _Dashboard(modules, wide: wide),
-                    TodayLayout.retro => _Retro(modules, wide: wide),
-                    TodayLayout.galaxy ||
-                    TodayLayout.rings ||
-                    TodayLayout.garden =>
-                      _World(modules, wide: wide, layout: layout),
-                    TodayLayout.feed => _Feed(modules),
-                    _ =>
-                      _Collection(modules, layout, wide, key: ValueKey(layout)),
-                  }),
+              PageAccent(layout,
+                  child: _Entrance(
+                      style,
+                      switch (layout) {
+                        TodayLayout.ink ||
+                        TodayLayout.glass ||
+                        TodayLayout.study =>
+                          _Studio(modules, wide),
+                        TodayLayout.book => _Book(modules, wide: wide),
+                        TodayLayout.newspaper =>
+                          _Newspaper(modules, wide: wide),
+                        TodayLayout.dashboard =>
+                          _Dashboard(modules, wide: wide),
+                        TodayLayout.retro => _Retro(modules, wide: wide),
+                        TodayLayout.galaxy ||
+                        TodayLayout.rings ||
+                        TodayLayout.garden =>
+                          _World(modules, wide: wide, layout: layout),
+                        TodayLayout.feed => _Feed(modules),
+                        _ => _Collection(modules, layout, wide,
+                            key: ValueKey(layout)),
+                      })),
             ],
           );
         }))),
@@ -486,10 +492,18 @@ class _Feed extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    final theme = Theme.of(context);
+    final scene = ThemeLayout.of(context).backdrop ?? theme.shinenColors.scene;
+    final living = LivingPaper.supports(scene);
+    final page = Scaffold(
+      backgroundColor: living ? Colors.transparent : null,
       appBar: AppBar(
+        backgroundColor: living ? Colors.transparent : null,
+        scrolledUnderElevation: living ? 0 : null,
         toolbarHeight: SceneDate.toolbarHeight(context),
-        flexibleSpace: const ScenePaper(header: true, child: SizedBox.expand()),
+        flexibleSpace: living
+            ? null
+            : const ScenePaper(header: true, child: SizedBox.expand()),
         titleSpacing: Theme.of(context).shinenColors.scene.inset,
         actionsPadding: const EdgeInsets.only(right: 12),
         title: data.date,
@@ -545,6 +559,7 @@ class _Feed extends StatelessWidget {
         ],
       )),
     );
+    return living ? LivingPaper(scene: scene, child: page) : page;
   }
 }
 
@@ -605,7 +620,11 @@ class TodayCard extends StatelessWidget {
     final shinen = theme.shinenColors;
     return Card(
       elevation: theme.cardTheme.elevation ?? 0,
-      color: color ?? theme.cardTheme.color,
+      color: color ??
+          (LivingPaper.supports(shinen.scene)
+              ? (theme.cardTheme.color ?? theme.colorScheme.surface)
+                  .withValues(alpha: .91)
+              : theme.cardTheme.color),
       clipBehavior: Clip.antiAlias,
       shape: theme.cardTheme.shape ??
           RoundedRectangleBorder(

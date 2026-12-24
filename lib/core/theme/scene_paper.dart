@@ -2,6 +2,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'app_theme.dart';
 import 'theme_engine.dart';
+import 'ambient.dart';
+import 'daylight.dart';
 
 extension SceneNavigation on ThemeScene {
   List<IconData> get icons => switch (this) {
@@ -63,6 +65,65 @@ extension SceneNavigation on ThemeScene {
       };
 }
 
+/// One continuous canvas behind both the transparent toolbar and the feed.
+class LivingPaper extends StatelessWidget {
+  const LivingPaper({super.key, required this.scene, required this.child});
+  final ThemeScene scene;
+  final Widget child;
+  static bool supports(ThemeScene s) =>
+      s == ThemeScene.dawn || s == ThemeScene.garden || s == ThemeScene.frost;
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ink = theme.colorScheme.primary;
+    final accent = theme.shinenColors.accent;
+    final light = ThemeLayout.of(context).style.light;
+    final dark = theme.brightness == Brightness.dark;
+    final dawn = scene == ThemeScene.dawn;
+    return ColoredBox(
+        color: theme.scaffoldBackgroundColor,
+        child: Stack(fit: StackFit.expand, children: [
+          Positioned(
+              top: MediaQuery.paddingOf(context).top,
+              left: 0,
+              right: 0,
+              height: dawn ? 208 : 168,
+              child: dawn
+                  ? Stack(fit: StackFit.expand, children: [
+                      AmbientPaint(
+                          (c, s, _) => Daylight.at(DateTime.now(), light)
+                              .draw(c, s, ink, dark),
+                          interval: const Duration(minutes: 1)),
+                      AmbientPaint((c, s, t) {
+                        for (int i = 0; i < 3; i++) {
+                          final x = s.width * (.27 + .24 * i) +
+                              24 * math.sin(t * .12 + i);
+                          final y = 47.0 + i * 13 + 3 * math.sin(t * .31 + i);
+                          c.save();
+                          c.translate(x, y);
+                          c.scale(10, 1);
+                          const bounds = Rect.fromLTRB(-7, -7, 7, 7);
+                          c.drawOval(
+                              bounds,
+                              Paint()
+                                ..shader = const RadialGradient(colors: [
+                                  Color(0x42ffffff),
+                                  Color(0x00ffffff)
+                                ]).createShader(bounds));
+                          c.restore();
+                        }
+                      })
+                    ])
+                  : AmbientPaint((c, s, t) {
+                      _ScenePainter(scene, ink, accent,
+                              theme.scaffoldBackgroundColor, true, const [], t)
+                          .paint(c, s);
+                    })),
+          child
+        ]));
+  }
+}
+
 /// The header and the page share a motif, with quieter marks behind text.
 class ScenePaper extends StatelessWidget {
   const ScenePaper({super.key, this.header = false, required this.child});
@@ -76,6 +137,24 @@ class ScenePaper extends StatelessWidget {
     final backdrop = style.assets['wallpaper.webp'] ??
         style.assets['wallpaper.png'] ??
         style.assets['wallpaper.jpg'];
+    if (header) {
+      final scene =
+          ThemeLayout.of(context).backdrop ?? theme.shinenColors.scene;
+      final pattern = ThemeLayout.of(context).pattern;
+      return Stack(fit: StackFit.passthrough, children: [
+        Positioned.fill(
+            child: AmbientPaint((canvas, size, time) => _ScenePainter(
+                    scene,
+                    theme.colorScheme.primary,
+                    theme.shinenColors.accent,
+                    theme.scaffoldBackgroundColor,
+                    true,
+                    pattern,
+                    time)
+                .paint(canvas, size))),
+        child
+      ]);
+    }
     final inner = CustomPaint(
       painter: _ScenePainter(
           ThemeLayout.of(context).backdrop ?? theme.shinenColors.scene,
@@ -128,7 +207,9 @@ class ArtPlate extends StatelessWidget {
 
 class _ScenePainter extends CustomPainter {
   const _ScenePainter(
-      this.scene, this.ink, this.accent, this.paper, this.header, this.pattern);
+      this.scene, this.ink, this.accent, this.paper, this.header, this.pattern,
+      [this.time = 0]);
+  final double time;
   final List<int> pattern;
   final ThemeScene scene;
   final Color ink, accent, paper;
@@ -166,7 +247,8 @@ class _ScenePainter extends CustomPainter {
           line(18, h - 6, w - 18, h - 6, tint(ink, .5));
           line(18, h - 3, w - 18, h - 3, faint);
           canvas.drawRRect(
-              RRect.fromRectAndCorners(Rect.fromLTWH(x, 0, 18, h * .64),
+              RRect.fromRectAndCorners(
+                  Rect.fromLTWH(x, 0, 18, h * .64 + 2 * math.sin(time * 1.3)),
                   bottomLeft: const Radius.circular(9),
                   bottomRight: const Radius.circular(9)),
               tint(accent, .78));
@@ -190,7 +272,8 @@ class _ScenePainter extends CustomPainter {
                   ]).createShader(bounds));
         final base = header ? h : h + 1;
         if (header)
-          canvas.drawCircle(Offset(x, h * .47), 22, tint(accent, .85));
+          canvas.drawCircle(Offset(x, h * .47 + 2 * math.sin(time * .72)), 22,
+              tint(accent, .85));
         for (int i = 0; i < 3; i++) {
           final y = base - 20 + i * 7;
           canvas.drawPath(
@@ -206,7 +289,7 @@ class _ScenePainter extends CustomPainter {
       case ThemeScene.film:
         for (final left in [0.0, w - 16]) {
           canvas.drawRect(Rect.fromLTWH(left, 0, 16, h), tint(ink, .22));
-          for (double y = 5; y < h; y += 16) {
+          for (double y = header ? -11 + (time * 3) % 16 : 5; y < h; y += 16) {
             canvas.drawRRect(
                 RRect.fromRectAndRadius(Rect.fromLTWH(left + 4, y, 8, 6),
                     const Radius.circular(1.5)),
@@ -235,7 +318,9 @@ class _ScenePainter extends CustomPainter {
                 ..color = Color.alphaBlend(ink.withValues(alpha: .14), paper));
         }
         for (double u = 0; u < w + 10; u += 19) {
-          for (double y = (u * 7) % 49; y < h; y += 49) {
+          for (double y = (u * 7 + time * 24) % 49 - (header ? 15 : 0);
+              y < h;
+              y += 49) {
             line(u, y, u - 5, y + 13, faint);
           }
         }
@@ -249,6 +334,8 @@ class _ScenePainter extends CustomPainter {
         if (header) {
           final stroke = tint(ink, .65)..style = PaintingStyle.stroke;
           canvas.drawCircle(Offset(x, h / 2), 19, stroke);
+          canvas.drawLine(Offset(x, h / 2),
+              Offset(x, h / 2) + Offset.fromDirection(time * .62, 19), stroke);
           line(x - 27, h / 2, x + 27, h / 2, stroke);
           line(x, h / 2 - 27, x, h / 2 + 27, stroke);
           line(0, h - 1, w, h - 1, stroke);
@@ -262,7 +349,8 @@ class _ScenePainter extends CustomPainter {
             canvas.drawCircle(
                 Offset(34, h * .46), r, stroke..style = PaintingStyle.stroke);
           }
-          canvas.drawCircle(Offset(34, h * .46), 6, tint(accent, .68));
+          canvas.drawCircle(
+              Offset(34, h * .46), 6 + math.sin(time * 1.5), tint(accent, .68));
         } else {
           for (double y = 0; y < h; y += 20) {
             for (final left in [0.0, w - 6]) {
@@ -275,7 +363,13 @@ class _ScenePainter extends CustomPainter {
       case ThemeScene.garden:
       case ThemeScene.frost:
         final garden = scene == ThemeScene.garden;
-        canvas.translate(header ? w - 64 : w, header ? 0 : h);
+        canvas.translate(header ? w - 46 : w, header ? -4 : h);
+        if (header) {
+          final gust =
+              .055 * math.sin(time * 1.12) + .026 * math.sin(time * 1.83 + .7);
+          canvas.rotate(-.08 + gust);
+          canvas.scale(math.min(1.12, w / 370), 1.19);
+        }
         if (!header) canvas.scale(1, -1);
         canvas.scale(header ? 1 : 1.9);
         final stem = tint(ink, header ? 0.65 : .13)
@@ -290,7 +384,8 @@ class _ScenePainter extends CustomPainter {
           canvas.save();
           final t = (i + 1) / 7;
           canvas.translate(-72 * t - 44 * t * t, 92 * t - 37 * t * t);
-          canvas.rotate(i.isEven ? -.95 : .38);
+          canvas.rotate((i.isEven ? -.95 : .38) +
+              .15 * math.sin(time * 1.55) * math.cos(i * .6 + time * .38));
           final leaf = tint(garden ? ink : accent, header ? 0.5 : .1);
           if (garden) {
             canvas.drawPath(
@@ -315,12 +410,23 @@ class _ScenePainter extends CustomPainter {
           }
           canvas.restore();
         }
+        if (header && time % 14 < 4) {
+          final f = time % 14 / 4;
+          canvas.translate(
+              -42 - 45 * f + 12 * math.sin(f * 8), 28 + (h * .68) * f);
+          canvas.rotate(f * 6);
+          drawLeaf(
+              canvas,
+              (garden ? ink : accent)
+                  .withValues(alpha: .62 * math.sin(f * math.pi)));
+        }
     }
     canvas.restore();
   }
 
   @override
   bool shouldRepaint(_ScenePainter old) =>
+      time != old.time ||
       pattern != old.pattern ||
       scene != old.scene ||
       ink != old.ink ||
@@ -357,8 +463,11 @@ class SceneDate extends StatelessWidget {
         scene == ThemeScene.frost ||
         scene == ThemeScene.garden;
     final centered = scene == ThemeScene.letter;
-    final style =
+    final base =
         theme.appBarTheme.titleTextStyle ?? theme.textTheme.titleLarge!;
+    final style = scene == ThemeScene.dawn || scene == ThemeScene.frost
+        ? base.copyWith(fontFamily: 'Roboto')
+        : base;
     final detail = Text(subtitle ?? '',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,

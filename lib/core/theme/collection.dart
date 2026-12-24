@@ -108,9 +108,13 @@ class _CollectionState extends State<_Collection> {
         height: height,
         width: double.infinity,
         child: RepaintBoundary(
-            child: CustomPaint(
-                painter: _Illustration(kind, c.primary,
-                    theme.brightness == Brightness.dark, active))));
+            child: AmbientPaint((canvas, size, time) => _Illustration(
+                    kind,
+                    c.primary,
+                    theme.brightness == Brightness.dark,
+                    active,
+                    time)
+                .paint(canvas, size))));
     Widget split(Widget a, Widget b) => wide ||
             (MediaQuery.sizeOf(context).height <= 420 &&
                 MediaQuery.sizeOf(context).width >= 520 &&

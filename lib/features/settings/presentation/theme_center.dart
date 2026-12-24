@@ -51,7 +51,7 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                             child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Text('${source.familyName} · 配色',
+                                  Text(source.familyName,
                                       style:
                                           Theme.of(ctx).textTheme.titleLarge),
                                   const SizedBox(height: 12),
@@ -64,6 +64,12 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                                               builder: (_) =>
                                                   _SizeLab(initial: chosen)))),
                                   const SizedBox(height: 12),
+                                  if (!chosen.id.startsWith('user-')) ...[
+                                    Text(chosen.discovery,
+                                        style:
+                                            Theme.of(ctx).textTheme.bodyMedium),
+                                    const SizedBox(height: 8)
+                                  ],
                                   Wrap(spacing: 8, runSpacing: 4, children: [
                                     for (final m in options)
                                       ChoiceChip(
@@ -135,7 +141,7 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
     if (yes != true) return;
     await themeController.install(item);
     await themeController.select(themeController.installedById(item.id)!);
-    if (mounted) setState(() => _section = 2);
+    if (mounted) setState(() => _section = 1);
   }
 
   Future<void> _import() async {
@@ -208,7 +214,7 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
     if (item == null) return;
     await themeController.install(item);
     await themeController.select(themeController.installedById(item.id)!);
-    if (mounted) setState(() => _section = 2);
+    if (mounted) setState(() => _section = 1);
   }
 
   Future<void> _manage(ThemeManifest item, String action) async {
@@ -238,62 +244,25 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                           child: const Text('卸载'))
                     ]));
         if (ok == true) await themeController.uninstall(item.id);
-      default:
-        await themeController.rate(item.id, int.parse(action));
     }
   }
 
   Widget _tile(ThemeManifest item, ThemeManifest current) => Column(children: [
         ThemeSample(
+            key: ValueKey('sample-${item.id}'),
             manifest: item,
             grouped: _section == 0,
             selected: item.id == current.id && item.version == current.version,
+            onColors: _section == 1 ? null : () => _run(() => _colors(item)),
+            onAction: (action) => _run(() => _manage(item, action)),
             onTap: () => _run(() => item.classic && _section == 0
                 ? _colors(item)
                 : themeController.select(item))),
-        if (_section == 2 && themeController.mediaMissing(item))
+        if (_section == 1 && themeController.mediaMissing(item))
           TextButton.icon(
               icon: const Icon(Icons.warning_amber),
               label: const Text('缺少本机素材 · 重新导入原包'),
               onPressed: () => _run(_import)),
-        if (_section == 0 || _section == 1)
-          Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                  key: ValueKey('colors-${item.id}'),
-                  onPressed: () => _run(() => _colors(item)),
-                  icon: const Icon(Icons.palette_outlined),
-                  label: Text('配色 · ${item.toneName}'))),
-        Row(children: [
-          Expanded(
-              child: Text(
-                  themeController.rating(item.id) == 0
-                      ? item.author
-                      : '★' * themeController.rating(item.id),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis)),
-          IconButton(
-              tooltip: '导出主题',
-              onPressed: () => _run(() => _export(item)),
-              icon: const Icon(Icons.file_download_outlined)),
-          PopupMenuButton<String>(
-              tooltip: '管理主题',
-              onSelected: (action) => _run(() => _manage(item, action)),
-              itemBuilder: (_) => [
-                    const PopupMenuItem(value: 'copy', child: Text('混搭副本')),
-                    if (themeController.installedById(item.id) != null) ...[
-                      const PopupMenuItem(value: 'edit', child: Text('编辑并更新')),
-                      if (themeController.canRollback(item.id))
-                        const PopupMenuItem(
-                            value: 'rollback', child: Text('回退上一版')),
-                      const PopupMenuItem(value: 'remove', child: Text('卸载')),
-                    ],
-                    for (int i = 5; i >= 1; i--)
-                      PopupMenuItem(
-                          value: '$i', child: Text('我的评分  ${'★' * i}')),
-                    const PopupMenuItem(value: '0', child: Text('清除评分')),
-                  ]),
-        ]),
       ]);
 
   @override
@@ -302,17 +271,13 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
       builder: (context, _) {
         final current = themeController.current;
         final items = switch (_section) {
-          1 => ThemeRegistry.all.where((m) => !m.classic).toList(),
-          2 => themeController.installed.toList(),
-          3 => [...ThemeRegistry.all, ...themeController.installed]
-              .where((m) => themeController.rating(m.id) >= 4)
-              .toList(),
+          1 => themeController.installed.toList(),
           _ => [
               themeController.classic,
               ...ThemeRegistry.all.where((m) => !m.classic)
             ],
         };
-        const labels = ['内置', '布局主题', '我的主题', '高分收藏'];
+        const labels = ['内置', '我的主题'];
         return Scaffold(
             appBar: AppBar(title: const Text('主题中心'), actions: [
               PopupMenuButton<String>(
@@ -341,6 +306,9 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                         _run(() => _workshop(current));
                       case 'import':
                         _run(_import);
+                      case 'ambient':
+                        _run(() => themeController
+                            .setAmbient(!themeController.ambient));
                       case 'undo':
                         _run(themeController.undo);
                     }
@@ -350,6 +318,10 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                         const PopupMenuItem(value: 'mix', child: Text('混搭工坊')),
                         const PopupMenuItem(
                             value: 'import', child: Text('导入主题包')),
+                        CheckedPopupMenuItem(
+                            value: 'ambient',
+                            checked: themeController.ambient,
+                            child: const Text('环境动效')),
                         const PopupMenuDivider(),
                         PopupMenuItem(
                             value: 'undo',
@@ -382,7 +354,7 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                                               showCheckmark: false,
                                               selected: _section == i,
                                               onSelected: (_) => _run(() async {
-                                                    if (i >= 2)
+                                                    if (i == 1)
                                                       await themeController
                                                           .ensureLibrary();
                                                     if (mounted)
@@ -393,9 +365,7 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                               if (items.isEmpty)
                                 Padding(
                                     padding: const EdgeInsets.all(24),
-                                    child: Text(_section == 2
-                                        ? '从右上角「更多」打开混搭工坊，或导入主题包。'
-                                        : '在主题菜单中给出四星或五星，即可加入收藏。'))
+                                    child: Text('从右上角「更多」打开混搭工坊，或导入主题包。'))
                               else
                                 Expanded(child:
                                     LayoutBuilder(builder: (context, box) {
@@ -778,6 +748,7 @@ class _SizeLabState extends State<_SizeLab> {
                 child: Theme(
                     data: theme,
                     child: _LayoutPreview(
+                        manifest: manifest,
                         size: Size(width, height),
                         scale: scale,
                         fit: BoxFit.contain)))));

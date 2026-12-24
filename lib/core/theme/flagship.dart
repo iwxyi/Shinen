@@ -36,6 +36,10 @@ class _StudioState extends State<_Studio> {
     final page = index.clamp(0, math.max(0, count - 1)).toInt();
     final ink = layout.today == TodayLayout.ink;
     final glass = layout.today == TodayLayout.glass;
+    final shelf =
+        !ink && !glass && data.dates != null && data.openMemory != null
+            ? _StudyShelf(data.dates!, data.openMemory!)
+            : null;
     final hero = glass
         ? null
         : AspectRatio(
@@ -50,6 +54,37 @@ class _StudioState extends State<_Studio> {
                         color: theme.colorScheme.primary
                             .withValues(alpha: ink ? .19 : .13)),
                   if (ink && dark) const ColoredBox(color: Color(0x66000000)),
+                  AmbientPaint((canvas, size, time) {
+                    final paint = Paint();
+                    if (ink) {
+                      for (int i = 0; i < 3; i++) {
+                        final x = size.width * (.22 + i * .1) +
+                            18 * math.sin(time * .26 + i);
+                        final y = size.height * (.28 + i * .035) +
+                            4 * math.sin(time * .63 + i);
+                        final flap = 3 * math.sin(time * 2.6 + i * .7);
+                        paint
+                          ..color =
+                              theme.colorScheme.onSurface.withValues(alpha: .55)
+                          ..strokeWidth = 1.4;
+                        canvas.drawLine(
+                            Offset(x - 6, y - flap), Offset(x, y), paint);
+                        canvas.drawLine(
+                            Offset(x, y), Offset(x + 6, y - flap), paint);
+                      }
+                    } else {
+                      for (int i = 0; i < 22; i++) {
+                        final f = (i * .618 + time * (.03 + i % 3 * .009)) % 1;
+                        final p = Offset(
+                            size.width * (.48 + (i * .37) % .45) +
+                                6 * math.sin(time + i),
+                            size.height * (.78 - .59 * f));
+                        paint.color = const Color(0xffffe3a1).withValues(
+                            alpha: (on ? .8 : .4) * math.sin(math.pi * f));
+                        canvas.drawCircle(p, .8 + i % 3 * .36, paint);
+                      }
+                    }
+                  }),
                   if (ink) ...[
                     Positioned(
                         left: 14,
@@ -247,7 +282,13 @@ class _StudioState extends State<_Studio> {
         ])
       else if (wide)
         Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Expanded(flex: glass ? 3 : 5, child: hero ?? panel),
+          Expanded(
+              flex: glass ? 3 : 5,
+              child: shelf == null
+                  ? hero ?? panel
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [hero!, shelf])),
           const SizedBox(width: 28),
           Expanded(flex: glass ? 2 : 4, child: glass ? data.memories : panel)
         ])
@@ -264,6 +305,7 @@ class _StudioState extends State<_Studio> {
         ],
         panel
       ],
+      if (!wide && shelf != null) shelf,
       const SizedBox(height: 24),
       if (!glass) data.progress,
       if (!glass || !wide) data.memories,

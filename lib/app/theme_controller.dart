@@ -43,19 +43,17 @@ class ThemeController extends ChangeNotifier {
   bool get canUndo => _undoId != null;
   DeskLayout get desk => _desks[_current.id] ?? _current.layout.desk;
   DeskLayout deskFor(ThemeManifest item) => _desks[item.id] ?? item.layout.desk;
-  final Map<String, int> _stars = {};
-  int rating(String id) => _stars[id] ?? 0;
-  Future<void> rate(String id, int stars) async {
-    final prefs = await SharedPreferences.getInstance();
-    if (stars < 0 || stars > 5) return;
-    await prefs.setInt('theme.rating.$id', stars);
-    _stars[id] = stars;
-    notifyListeners();
-  }
-
   ThemeManifest _current = ThemeRegistry.baseline;
   ThemeMode _themeMode = ThemeMode.system;
   bool _loaded = false;
+  bool _ambient = true;
+  bool get ambient => _ambient;
+  Future<void> setAmbient(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('theme.ambient', value);
+    _ambient = value;
+    notifyListeners();
+  }
 
   ThemeManifest get current => _current;
   ThemePalette get palette => _current.effectivePalette;
@@ -203,11 +201,6 @@ class ThemeController extends ChangeNotifier {
         }
       }
     }
-    _stars.clear();
-    for (final theme in [...ThemeRegistry.all, ...installed]) {
-      final stars = prefs.get('theme.rating.${theme.id}');
-      if (stars is int && stars >= 1 && stars <= 5) _stars[theme.id] = stars;
-    }
     _tones.clear();
     for (final m in ThemeRegistry.all) {
       final saved = read('theme.tint.${m.id}');
@@ -230,6 +223,7 @@ class ThemeController extends ChangeNotifier {
       }
     }
     _themeMode = mode;
+    _ambient = prefs.get('theme.ambient') != false;
     _deferredMedia = deferred;
     _loaded = true;
     notifyListeners();
@@ -382,7 +376,6 @@ class ThemeController extends ChangeNotifier {
     if (_undoId == id) _undo = null;
     await _saveLibrary({..._installed}..remove(id), {..._previous}..remove(id));
     if (_desks.containsKey(id)) await _saveDesks({..._desks}..remove(id));
-    _stars.remove(id);
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('theme.rating.$id');
   }
