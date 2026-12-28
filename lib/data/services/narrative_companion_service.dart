@@ -85,14 +85,25 @@ class NarrativeCompanionService {
       r'(?:\s*(?<month>\d{1,2})\s*月(?:\s*(?<day>\d{1,2})\s*[日号])?'
       r'(?:\s*(?:至|到|—)\s*(?<throughMonth>\d{1,2})\s*月(?:\s*(?<throughDay>\d{1,2})\s*[日号])?)?)?|'
       r'(?<!\d)(?<isoYear>\d{4})-(?<isoMonth>\d{2})(?:-(?<isoDay>\d{2}))?(?!\d)|'
-      r'(?<relativeMonth>上个月|本月|这个月)');
+      r'(?<relativeMonth>上个月|本月|这个月)|'
+      r'(?<!\d)(?:(?<shortMonth>\d{1,2})\s*月\s*)?(?<shortDay>\d{1,2})\s*[日号]');
 
-  static Iterable<RegExpMatch> _dateMatches(String question) {
+  static Iterable<RegExpMatch> _dateMatches(String question) sync* {
     final quoted = RegExp(r'「[^」]*」|“[^”]*”|《[^》]*》|"[^"]*"')
         .allMatches(question)
         .toList();
-    return _dateMention.allMatches(question).where((date) => !quoted
-        .any((quote) => date.start >= quote.start && date.end <= quote.end));
+    RegExpMatch? prior;
+    for (final date in _dateMention.allMatches(question)) {
+      if (quoted.any((q) => date.start >= q.start && date.end <= q.end)) continue;
+      if (date.namedGroup('shortDay') != null) {
+        if (prior == null || (prior.namedGroup('day') ?? prior.namedGroup('isoDay') ??
+            prior.namedGroup('shortDay')) == null) continue;
+        final between = question.substring(prior.end, date.start);
+        if (!RegExp(r'(?:和|与|及|跟|还有|、|，|,|至|到|—)\s*$').hasMatch(between)) continue;
+      }
+      yield date;
+      prior = date;
+    }
   }
 
   static String withoutDateMentions(String question) {
@@ -106,14 +117,25 @@ class NarrativeCompanionService {
     return text.toString().replaceFirst(RegExp(r'^(?:在)?[\s，,：:]+'), '').trim();
   }
 
-  static NarrativeTimeRange? timeRange(String question, DateTime now) {
+  static NarrativeTimeRange? timeRange(String question, DateTime now) =>
+      dateScope(question, now).range;
+
+  /// An enumeration names individual pages. A span includes intervening days.
+  static ({NarrativeTimeRange? range, Set<DateTime> days}) dateScope(
+      String question, DateTime now) {
     DateTime? first, last;
+    DateTime? previous;
+    var previousEnd = 0;
+    var discrete = true;
+    final days = <DateTime>{};
     for (final match in _dateMatches(question)) {
+      final short = match.namedGroup('shortDay');
+      if (short != null && previous == null) continue;
       final monthOffset = match.namedGroup('relativeMonth');
       final relative = match.namedGroup('relative');
       final absoluteYear =
           match.namedGroup('year') ?? match.namedGroup('isoYear');
-      final year = absoluteYear == null
+      final year = short != null ? previous!.year : absoluteYear == null
           ? now.year -
               (relative == '去年'
                   ? 1
@@ -121,10 +143,11 @@ class NarrativeCompanionService {
                       ? 2
                       : 0)
           : int.parse(absoluteYear);
-      final month = int.tryParse(
-          match.namedGroup('month') ?? match.namedGroup('isoMonth') ?? '');
+      final month = short != null
+          ? int.tryParse(match.namedGroup('shortMonth') ?? '') ?? previous!.month
+          : int.tryParse(match.namedGroup('month') ?? match.namedGroup('isoMonth') ?? '');
       final day = int.tryParse(
-          match.namedGroup('day') ?? match.namedGroup('isoDay') ?? '');
+          short ?? match.namedGroup('day') ?? match.namedGroup('isoDay') ?? '');
       if (year == 0 || (month != null && (month < 1 || month > 12))) continue;
       final start = monthOffset != null
           ? DateTime(now.year, now.month - (monthOffset == '上个月' ? 1 : 0))
@@ -145,10 +168,17 @@ class NarrativeCompanionService {
                   : DateTime(year, 12, 31);
       if (end.isBefore(start) || (throughDay != null && end.day != throughDay))
         continue;
+      if (day == null || throughMonth != null ||
+          (previous != null && RegExp(r'(?:至|到|—|~|～|-)\s*$')
+              .hasMatch(question.substring(previousEnd, match.start)))) discrete = false;
+      days.add(start);
+      previous = start;
+      previousEnd = match.end;
       if (first == null || start.isBefore(first)) first = start;
       if (last == null || end.isAfter(last)) last = end;
     }
-    return first == null || last == null ? null : (start: first, end: last);
+    return (range: first == null || last == null ? null : (start: first, end: last),
+        days: discrete ? days : <DateTime>{});
   }
 
   static bool refersToPriorThread(String question) {

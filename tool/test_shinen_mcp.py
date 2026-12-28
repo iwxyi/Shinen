@@ -44,6 +44,21 @@ class ShinenMcpTest(unittest.TestCase):
         return self.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": method,
                                  "params": params or {}}, "agent-secret")
 
+    def test_runtime_tracks_paired_build_and_clears_on_legacy_poll(self):
+        data = {"appStartedAt": "2026-12-28T03:30:00.123456Z", "buildId": "abc123",
+                "builtAt": "2026-12-28T03:25:00.000Z"}
+        body = {"owner": "tab-a", "tools": [], "runtime": {**data, "extra": "discard"}}
+        def status():
+            return self.rpc("tools/call", {"name": "bridge_status"})[1]["result"]["structuredContent"]
+        self.assertIsNone(status()["appStartedAt"])
+        self.assertEqual(self.post("/bridge/poll", body, "browser-secret", self.server.origin)[0], 200)
+        result = status()
+        self.assertEqual({k: result[k] for k in data}, data)
+        self.assertNotIn("extra", result)
+        del body["runtime"]
+        self.assertEqual(self.post("/bridge/poll", body, "browser-secret", self.server.origin)[0], 200)
+        self.assertIsNone(status()["buildId"])
+
     def test_updates_catalog_without_repairing_and_ignores_a_stale_poll(self):
         reader = {"name": "diary_get"}
         writer = {"name": "diary_create"}

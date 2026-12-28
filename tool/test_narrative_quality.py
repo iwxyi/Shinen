@@ -53,6 +53,26 @@ def judged(count, score=5):
 
 
 class NarrativeQualityTest(unittest.TestCase):
+    def test_hollow_comparison_requires_the_same_question_but_allows_different_drafts(self):
+        sample = {"module": "hollow", "sample_id": "example", "originals": ["到站时她正等我。"],
+                  "user_question": "我当时以为她走了吗？", "output": "原文没有说。"}
+        reply = {"choices": [{"message": {"content": json.dumps(scores(4))}}]}
+        with patch.dict(os.environ, NARRATIVE_JUDGE_URL="https://example.invalid",
+                        NARRATIVE_JUDGE_MODEL="test", NARRATIVE_JUDGE_KEY="mock"), patch.object(
+                quality.urllib.request, "urlopen", side_effect=lambda *a, **k: io.StringIO(json.dumps(reply))
+        ) as client:
+            original = quality.judge(sample)
+            payload = json.loads(client.call_args.args[0].data)
+            self.assertEqual(json.loads(payload["messages"][1]["content"])["user_question"],
+                             sample["user_question"])
+            rewrite = quality.judge(dict(sample, output="你只写了到站后看到的事。"))
+            other = quality.judge(dict(sample, user_question="她在等谁？"))
+            with self.assertRaises(ValueError):
+                quality.judge(dict(sample, user_question="  "))
+        self.assertEqual(original["evidence_fingerprint"], rewrite["evidence_fingerprint"])
+        self.assertNotEqual(original["evidence_fingerprint"], other["evidence_fingerprint"])
+        self.assertNotIn(sample["user_question"], json.dumps(original, ensure_ascii=False))
+
     def test_judge_records_provenance_without_emitting_the_diary_text(self):
         sample = {"module": "day", "sample_id": "draft-1", "output": "候选解释",
                   "originals": ["仅用于测试的一句日记"], "expected": "可以裁决"}

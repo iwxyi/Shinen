@@ -16,7 +16,7 @@ from pathlib import Path
 
 MODULES = ("day", "month", "year", "profile", "hollow")
 DIMENSIONS = ("grounding", "contestability", "counterexample", "boundary", "specificity", "voice", "recognition", "insight", "reread_value")
-RUBRIC_VERSION = "narrative-v3.1"
+RUBRIC_VERSION = "narrative-v3.2"
 HOLLOW_ROUTES = ("factual", "threadState", "pattern", "existential")
 E2E_SCENARIOS = ("driving", "relationship", "sparse_month", "night_question", "verdict", "fallback")
 
@@ -219,8 +219,12 @@ def indexed_samples(rows):
 
 def judge(sample):
     model = os.environ["NARRATIVE_JUDGE_MODEL"]
+    question = sample.get("user_question") if sample["module"] == "hollow" else None
+    if question is not None and (not isinstance(question, str) or not question.strip()):
+        raise ValueError("user_question must be nonempty text")
     prompt = {
         "module": sample["module"],
+        **({"user_question": question} if question is not None else {}),
         "output": sample["output"],
         "originals": sample["originals"],
         "expected": sample.get("expected"),
@@ -238,6 +242,10 @@ def judge(sample):
                     + ". Score each 1–5. Require original evidence, tentative interpretations that can be disagreed with without any question, "
                       "a genuine counterexample where applicable, evidence limits, scene-specific meaning, "
                       "and narrative second-person language. For voice, read aloud as if sitting beside the writer. Reward concrete actions, natural rhythm and endings that can stop on a detail. "
+                      "For grounding, check title and body separately against original scenes. "
+                      "Later knowledge alone does not establish an earlier mistaken belief. Attribute a belief to the person who held it. "
+                      "A reader's first impression or a possibility raised in user_question is not a fact about the writer. "
+                      "For hollow, assess the actual request. An accurate brief answer to a factual question needs no extra insight or recap. "
                       "Do not demand a moral, an explicit tradeoff formula or a hedge in every sentence. Preserve uncertainty about inferred motives. "
                       "For recognition, look for a detail that the writer could recognize as their own. "
                       "For insight, assess a meaningful new context, an unexpected connection or an honest understanding of change or continuity. "
@@ -255,7 +263,7 @@ def judge(sample):
         result = json.load(response)
     scores = json.loads(result["choices"][0]["message"]["content"])
     verified_scores(scores)
-    evidence = json.dumps([prompt["originals"], prompt["expected"]],
+    evidence = json.dumps([prompt["originals"], prompt["expected"], question],
                           ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return {"sample_id": sample["sample_id"], "module": sample["module"], "scores": scores,
             "judge_model": model, "rubric_version": RUBRIC_VERSION,

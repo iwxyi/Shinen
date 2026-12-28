@@ -107,6 +107,7 @@ class Bridge:
         self.owner = None
         self.seen = 0
         self.page_state = None
+        self.runtime = {}
         self.disconnected_reason = "not_paired"
         self.last_gap = None
         self.tools = []
@@ -134,6 +135,8 @@ class Bridge:
                           "reloading" if self.reload_revision is not None and time.monotonic() < self.reload_until else
                           "poll_timeout"),
                 "lastPageState": self.page_state,
+                **{key: self.runtime.get(key) if connected else None
+                   for key in ("appStartedAt", "buildId", "builtAt")},
                 "lastRecoveredGapSeconds": self.last_gap,
                 "pendingCalls": len(self.calls),
                 "writable": connected and any(tool["name"] == "diary_create" for tool in self.tools),
@@ -146,7 +149,7 @@ class Bridge:
                 return None
         return self.history.page(page)
 
-    def poll(self, owner, tools, wait=False, revision=0, page_state=None):
+    def poll(self, owner, tools, wait=False, revision=0, page_state=None, runtime=None):
         with self.changed:
             if self.live() and self.owner != owner:
                 return None
@@ -164,6 +167,15 @@ class Bridge:
                 if revision <= self.reload_revision and time.monotonic() < self.reload_until:
                     return None
                 self.reload_revision = None
+            data = runtime if isinstance(runtime, dict) else {}
+            self.runtime = {}
+            for key in ("appStartedAt", "builtAt"):
+                stamp = data.get(key)
+                if isinstance(stamp, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", stamp):
+                    self.runtime[key] = stamp
+            build = data.get("buildId")
+            if isinstance(build, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", build):
+                self.runtime["buildId"] = build
             self.page_state = page_state if page_state in ("visible", "hidden", "native") else None
             self.owner, self.seen = owner, time.monotonic()
             self.set_tools(owner, tools, revision)
@@ -354,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200 if bridge.set_tools(owner, tools, revision) else 409, {}, cors=True)
                 return
             call = bridge.poll(owner, tools, wait=body.get("wait") is True, revision=revision,
-                               page_state=body.get("pageState"))
+                               page_state=body.get("pageState"), runtime=body.get("runtime"))
             self.reply(409 if call is None else 200, call, cors=True)
         elif self.path == "/bridge/finish":
             self.reply(200 if bridge.finish(owner, body["id"], body["result"]) else 409, {}, cors=True)

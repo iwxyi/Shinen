@@ -18,6 +18,8 @@ import '../repositories/ai_analysis_queue_bus.dart';
 import '../repositories/ai_analysis_queue_repository.dart';
 import '../repositories/ai_prompt_trace_repository.dart';
 import '../repositories/app_auth_repository.dart';
+import '../repositories/sync_preferences.dart';
+import 'ai_backend_preference.dart';
 import '../repositories/developer_settings_repository.dart';
 import '../repositories/diary_change_bus.dart';
 import '../repositories/diary_repository.dart';
@@ -32,6 +34,21 @@ import 'local_data_cleanup.dart';
 import 'narrative_sample_service.dart';
 import 'shinen_mcp_session_stub.dart'
     if (dart.library.js_interop) 'shinen_mcp_session_web.dart' as session_state;
+
+class AppRuntimeInfo {
+  static DateTime? _started;
+  static void markStarted() {
+    _started ??= DateTime.now().toUtc();
+  }
+
+  static Map<String, String?> get state => {
+    'appStartedAt': _started?.toIso8601String(),
+    'buildId': const bool.hasEnvironment('SHINEN_BUILD_ID')
+        ? const String.fromEnvironment('SHINEN_BUILD_ID') : null,
+    'builtAt': const bool.hasEnvironment('SHINEN_BUILT_AT')
+        ? const String.fromEnvironment('SHINEN_BUILT_AT') : null,
+  };
+}
 
 class ShinenMcpBridge extends ValueNotifier<String> {
   ShinenMcpBridge._() : super('未连接');
@@ -191,6 +208,7 @@ class ShinenMcpBridge extends ValueNotifier<String> {
           call = await session.post('poll', {
             ...session.toolCatalog,
             'pageState': session_state.pageState,
+            'runtime': AppRuntimeInfo.state,
             'wait': session.paired && failures == 0 && !probing,
           });
         } on Object catch (error) {
@@ -234,7 +252,15 @@ class ShinenMcpBridge extends ValueNotifier<String> {
         if (call['id'] case final String id) {
           final name = call['name'] as String;
           final arguments = Map<String, dynamic>.from(call['arguments'] as Map);
-          if (name == 'queue_wait') {
+          if (name == 'queue_status' && !session.readingQueue) {
+            // The snapshot may wait on storage. Keep polling so the bridge
+            // can still answer diagnostics. Never start a second snapshot.
+            session.readingQueue = true;
+            unawaited(_completeCall(session, id, name, arguments)
+                .whenComplete(() => session.readingQueue = false));
+          } else if (name == 'queue_status') {
+            await _completeCall(session, id, name, arguments, busy: true);
+          } else if (name == 'queue_wait') {
             unawaited(_completeCall(session, id, name, arguments));
           } else {
             await _completeCall(session, id, name, arguments);
@@ -352,28 +378,38 @@ class ShinenMcpBridge extends ValueNotifier<String> {
       });
 
   Future<void> _completeCall(_BridgeSession session, String id, String name,
-      Map<String, dynamic> args) async {
-    final developerEnabled = await _developer.isDeveloperModeEnabled();
-    if (!identical(session, _session)) return;
-    final writeAllowed =
-        !session.dispatcher.isWriteTool(name) || await _storedWritable(session);
-    if (!identical(session, _session)) return;
-    final result = !developerEnabled || canAccess?.call() != true
-        ? ShinenMcpTools.error('拾年已锁定或关闭开发者模式')
-        : !writeAllowed
-            ? ShinenMcpTools.error('MCP 当前为只读')
-            : await session.dispatcher.call(name, args);
-    if (!identical(session, _session)) return;
-    final allowed =
-        canAccess?.call() == true && await _developer.isDeveloperModeEnabled();
+      Map<String, dynamic> args, {bool busy = false}) async {
+    Map<String, Object> result;
+    try {
+      final developerEnabled = await _developer.isDeveloperModeEnabled();
+      if (!identical(session, _session)) return;
+      final writeAllowed =
+          !session.dispatcher.isWriteTool(name) || await _storedWritable(session);
+      if (!identical(session, _session)) return;
+      if (!developerEnabled || canAccess?.call() != true) {
+        result = ShinenMcpTools.error('拾年已锁定或关闭开发者模式');
+      } else if (busy) {
+        result = ShinenMcpTools.error('上一条队列状态查询尚未完成，请稍后再试');
+      } else if (!writeAllowed) {
+        result = ShinenMcpTools.error('MCP 当前为只读');
+      } else {
+        result = await session.dispatcher.call(name, args);
+      }
+      if (!identical(session, _session)) return;
+      if (canAccess?.call() != true || !await _developer.isDeveloperModeEnabled()) {
+        result = ShinenMcpTools.error('拾年已锁定或关闭开发者模式');
+      }
+    } on Object {
+      if (name != 'queue_status' && name != 'queue_wait') rethrow;
+      result = ShinenMcpTools.error('无法完成后台队列查询，请稍后再试');
+    }
     if (!identical(session, _session)) return;
     try {
       await session.post('finish', {
         'id': id,
-        'result': allowed ? result : ShinenMcpTools.error('拾年已锁定或关闭开发者模式'),
+        'result': result,
       });
-      if (allowed &&
-          name == 'app_reload' &&
+      if (name == 'app_reload' &&
           result['isError'] != true &&
           !draftChecks.values.any((check) => check())) {
         session_state.reloadMcpPage();
@@ -399,6 +435,7 @@ class _BridgeSession {
   final client = http.Client();
   bool remembered = false;
   bool paired = false;
+  bool readingQueue = false;
   int revision;
   void Function()? stopWatching;
   Timer? retryTimer;
@@ -508,6 +545,8 @@ class ShinenMcpTools {
   };
 
   List<Map<String, Object>> get specs => [
+        _spec('get_state',
+            'Check app startup UTC, build timestamp and build ID before testing.', {}),
         _spec(
             'diary_list',
             'Page diary titles and dates without returning bodies or analysis. Dates are YYYY-MM-DD, inclusive.',
@@ -549,6 +588,8 @@ class ShinenMcpTools {
             'Read one stored analysis and its status. Use diary ID for day, YYYY-MM for month, YYYY for year.',
             {'kind': _kind, 'target': _string},
             required: ['kind', 'target']),
+        _spec('ai_session_status',
+            'Read local AI backend and sign-in state only. No secrets, model calls or token refresh.', {}),
         _spec('profile_get',
             'Read the stored user profile and its queue state.', {}),
         _spec(
@@ -672,11 +713,12 @@ class ShinenMcpTools {
                   'type': 'object',
                   'properties': {
                     'corpus_revision': _string, 'text': _string,
+                    'comparison': {'type':'string','enum':['details','revision','referents','reader','provenance','question']},
                     'second': _string,
                     'first_count': {'type':'integer','minimum':1,'maximum':19},
                     'after': _string,
                     'checks': {'type':'array', 'minItems':1, 'maxItems':12,
-                      'items': {'type':'object', 'properties':{'claim':_string, 'issue':_string},
+                      'items': {'type':'object', 'properties':{'claim':_string, 'issue':_string, 'changed':_string},
                         'required':['claim','issue'], 'additionalProperties':false}},
                     'sources': {'type': 'array', 'items': _string, 'minItems': 1, 'maxItems': 20},
                   },
@@ -1001,6 +1043,19 @@ class ShinenMcpTools {
         return NarrativeSampleService.instance.startSavedYear(year);
       case 'queue_diagnostics':
         return _diagnostics(args);
+      case 'get_state':
+        return AppRuntimeInfo.state;
+      case 'ai_session_status':
+        final backend = AiBackendPreference.read(await SharedPreferences.getInstance());
+        if (backend == AiBackendPreference.custom) {
+          return {'backend': backend.name, 'session': 'not_required'};
+        }
+        final saved = await const AppAuthRepository().loadSession(allowExpired: true);
+        return {
+          'backend': backend.name,
+          'session': saved == null ? 'missing' : saved.isValid ? 'valid' : 'expired',
+          'can_refresh': saved?.refreshToken.isNotEmpty == true,
+        };
       case 'queue_status':
         return _queueStatus();
       case 'queue_get':

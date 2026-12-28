@@ -13,7 +13,7 @@ class PeriodSurvey {
   final PeriodEditor editor;
   final picks = <String, ({DiaryEntry entry, String text, String why})>{};
   final priorities = <String>{};
-  final _copiedFragments = <(String, String)>{};
+  final _fragments = <(String, String), bool>{};
   final _headings = <(String, String), String>{};
   static final _heading = RegExp(r'^#{1,6}[ \t]+\S');
   int unique = 0, batches = 0, failures = 0;
@@ -56,8 +56,8 @@ class PeriodSurvey {
           if (i == 0 && title != null && !repeated && title.length <= 180) {
             _headings[(e.id, fragment)] = title;
           }
-          if (repeated && chars.length > 3600) {
-            _copiedFragments.add((e.id, fragment));
+          if (chars.length > 3600) {
+            _fragments[(e.id, fragment)] = repeated;
           }
           rows.add((entry: e, text: fragment, repeated: repeated));
         }
@@ -160,12 +160,20 @@ class PeriodSurvey {
         '原文初筛 ${entries.length} 篇，去重后 $unique 段，$batches 批，失败 $failures 批，保留 ${picks.length} 个重点候选');
   }
 
+  Map<String, Object> sourceScene(DiaryEntry entry, String text, {bool repeatedPage = false}) {
+    if (_fragments[(entry.id, text)] case final bool copied) {
+      return {
+        'text': text, 'excerpt': true,
+        if (copied || repeatedPage) 'repeated_text': true else 'recorded': entry.dayKey,
+      };
+    }
+    return editor.scene(text, entry.dayKey, repeatedPage: repeatedPage);
+  }
+
   List<Map<String, Object>> get material => [
         for (final row in picks.entries)
           {
-            if (_copiedFragments.contains((row.value.entry.id, row.value.text))) ...{
-              'text': row.value.text, 'repeated_text': true,
-            } else ...editor.scene(row.value.text, row.value.entry.dayKey),
+            ...sourceScene(row.value.entry, row.value.text),
             'ref': row.key,
             if (row.value.why.isNotEmpty) 'why': row.value.why
           }

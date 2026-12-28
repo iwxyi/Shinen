@@ -115,11 +115,6 @@ class AiContextBuilder {
     final recentEntries = await _diaryRepository.recentEntries(
         limit: 5, excludingId: entry.id, beforeEntry: entry);
     final recentSummaries = await _recentSummaries(recentEntries);
-    final recentInsights = <DiaryInsight>[];
-    for (final earlier in recentEntries) {
-      final insight = await _insightRepository.getInsight(earlier.id);
-      if (insight != null) recentInsights.add(insight);
-    }
     final summary = await _summaryRepository.getSummary(entry.id);
     final segments = await _summaryRepository.listSegments(entry.id);
     var historicalEvidence = const <AiSearchMatch>[];
@@ -144,22 +139,8 @@ class AiContextBuilder {
             historicalEvidence.map((item) => item.entryId).where(earlierSource),
     );
     final calendarMatches = await _calendarMatches(entry);
-    final userCorrections = await _userCorrections({
-      ...recentEntries.map((item) => item.id),
-      ...relatedMemories
-          .expand((item) => item.memory.allSourceEntryIds)
-          .where(earlierSource),
-      ...historicalEvidence.map((item) => item.entryId),
-    }.take(24));
-    final projection = await _profileProjection(
-        includeInsight: (insight) => dates.containsKey(insight.entryId)
-            ? earlierSource(insight.entryId)
-            : insight.entryDate.isBefore(entry.date));
-    const profileFacts = <ProfileFact>[];
-    final relationshipProfiles = _relatedRelationshipProfiles(
-      projection.relationshipProfiles,
-      entry.content,
-    );
+    // DiaryAnalysisService gets the current correction and original thread
+    // quotes separately. Previous interpretations belong to companion chat.
     final stoneTasks = await _matchingStoneTasks(entry.content,
         onlyRelevant: true, before: entry.date);
     final package = AiContextPackage(
@@ -169,13 +150,9 @@ class AiContextBuilder {
       currentSegments: segments,
       recentEntries: recentEntries,
       recentSummaries: recentSummaries,
-      recentInsights: recentInsights,
-      userCorrections: userCorrections,
       searchMatches: historicalEvidence,
       calendarMatches: calendarMatches,
       relatedMemories: relatedMemories,
-      profileFacts: profileFacts,
-      relationshipProfiles: relationshipProfiles,
       stoneTasks: stoneTasks,
       budgetNotes: [
         _budgetNote('memories', relatedMemories.length, _todayMemoryLimit),
@@ -184,16 +161,8 @@ class AiContextBuilder {
               'diaryEvidence', historicalEvidence.length, _diaryEvidenceLimit)
         else
           'diaryEvidence=unavailable',
-        _budgetNote(
-          'profile',
-          profileFacts.length,
-          0,
-        ),
-        _budgetNote(
-          'relationships',
-          relationshipProfiles.length,
-          projection.relationshipProfiles.length,
-        ),
+        _budgetNote('profile', 0, 0),
+        _budgetNote('relationships', 0, 0),
       ],
     );
     final trace = _traceFromResults(
@@ -201,8 +170,6 @@ class AiContextBuilder {
       relatedMemories,
       calendarMatches: calendarMatches,
       searchMatches: historicalEvidence,
-      profileFacts: profileFacts,
-      relationshipProfiles: relationshipProfiles,
       stoneTasks: stoneTasks,
       scenario: package.scenario.name,
       contextSummary: package.debugSummary,
@@ -216,13 +183,9 @@ class AiContextBuilder {
       currentSegments: package.currentSegments,
       recentEntries: package.recentEntries,
       recentSummaries: package.recentSummaries,
-      recentInsights: package.recentInsights,
-      userCorrections: package.userCorrections,
       searchMatches: package.searchMatches,
       calendarMatches: package.calendarMatches,
       relatedMemories: package.relatedMemories,
-      profileFacts: package.profileFacts,
-      relationshipProfiles: package.relationshipProfiles,
       stoneTasks: package.stoneTasks,
       retrievalTrace: trace,
       budgetNotes: package.budgetNotes,

@@ -28,13 +28,16 @@ import 'narrative_evidence_service.dart';
 
 typedef ProfileEvidenceWindow = ({DateTime firstSeen, DateTime lastSeen,
     int entryCount, int silentMonths});
+typedef _ProfileHit = ({DiaryEntry entry, int offset, String scene});
 
 class AiUserProfileService {
   // Only replay the previous pairing hints in isolated comparisons.
   final bool replayPairHints;
+  final void Function(Map<String, Object>)? onEvidenceSelection;
 
   const AiUserProfileService({
     this.replayPairHints = false,
+    this.onEvidenceSelection,
     AiClientService? client,
     DiaryRepository? diaryRepository,
     EntrySummaryRepository? summaryRepository,
@@ -204,21 +207,26 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
         if (names.any(people.contains)) people.addAll(names);
       }
       final matches = _evidenceMatches(entries, terms, people);
-      final selected = _sampleAcross(matches, 3);
-      for (final match in selected) {
-        excerpts.putIfAbsent(match.entry.id,
-            () => _originalExcerpt(match.entry.content, term: match.term));
-      }
+      final selected = _sampleAcross(matches.scenes, 3);
       final examples = selected.map((match) => match.entry.id).toSet();
       final counter = _evidenceMatches(
         entries,
         _searchTerms(item['counterTerms']),
         people,
-      ).where((match) => !examples.contains(match.entry.id)).firstOrNull;
-      if (counter != null) {
-        excerpts.putIfAbsent(counter.entry.id,
-            () => _originalExcerpt(counter.entry.content, term: counter.term));
+      ).scenes.where((match) => !examples.contains(match.entry.id) &&
+          !selected.any((example) => example.scene == match.scene)).firstOrNull;
+      for (final match in [...selected, if (counter != null) counter]) {
+        final excerpt = _originalExcerpt(match.entry.content, offset: match.offset);
+        excerpts.update(match.entry.id,
+            (prior) => prior.contains(match.scene) || prior.contains(excerpt)
+                ? prior : '$prior\n$excerpt', ifAbsent: () => excerpt);
       }
+      onEvidenceSelection?.call({
+        'matched_paragraphs': matches.count,
+        'distinct_paragraphs': matches.scenes.length,
+        'selected': [for (final match in selected) match.entry.id],
+        if (counter != null) 'counter': counter.entry.id,
+      });
       if (examples.isNotEmpty || counter != null) {
         notes.add('$topic｜原文候选 ${examples.join('、')}'
             '${counter == null ? '' : '｜可能的反例 ${counter.entry.id}'}');
@@ -227,20 +235,28 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
     return (excerpts: excerpts, notes: notes);
   }
 
-  List<({DiaryEntry entry, String term})> _evidenceMatches(
+  ({int count, List<_ProfileHit> scenes}) _evidenceMatches(
       List<DiaryEntry> entries, Set<String> terms, Set<String> people) {
-    if (terms.isEmpty) return const [];
-    final distinctDays = <String>{};
-    final matches = <({DiaryEntry entry, String term})>[];
+    final matches = <_ProfileHit>[];
+    if (terms.isEmpty) return (count: 0, scenes: matches);
+    final paragraph = RegExp(r'[^\r\n]+');
+    final seen = <String>{};
+    var count = 0;
     for (final entry in entries) {
-      final text = entry.content.toLowerCase();
-      if (people.isNotEmpty && !people.any(text.contains)) continue;
-      final term = terms.where(text.contains).firstOrNull;
-      if (term != null && distinctDays.add(entry.dayKey)) {
-        matches.add((entry: entry, term: term));
+      if (people.isNotEmpty && !people.any(entry.content.toLowerCase().contains)) continue;
+      for (final line in paragraph.allMatches(entry.content)) {
+        final raw = line[0]!;
+        final lower = raw.toLowerCase();
+        final term = terms.where(lower.contains).firstOrNull;
+        if (term == null) continue;
+        count++;
+        final scene = raw.trim();
+        if (seen.add(scene)) {
+          matches.add((entry: entry, offset: line.start + lower.indexOf(term), scene: scene));
+        }
       }
     }
-    return matches;
+    return (count: count, scenes: matches);
   }
 
   Set<String> _searchTerms(Object? value) => _stringList(value)
@@ -277,10 +293,9 @@ ${_sampleAcross(entries, 20).map((entry) => '${_dateLabel(entry.date)}｜${entry
   String _clip(String value, int length) =>
       String.fromCharCodes(value.trim().runes.take(length));
 
-  String _originalExcerpt(String content, {String? term}) {
+  String _originalExcerpt(String content, {int offset = 0}) {
     const width = 640;
-    final match = term == null ? 0 : content.toLowerCase().indexOf(term);
-    final start = (match - 180).clamp(0, content.length);
+    final start = (offset - 180).clamp(0, content.length);
     return _clip(content.substring(start), width);
   }
 
@@ -632,15 +647,17 @@ ${jsonEncode({
     final rawEvidence = {
       for (final id in rawExcerpts.keys) id: entriesById[id]!
     };
-    final systemPrompt = '你是拾年的长期用户画像助手。$narrativeVoice 先找最值得理解的感受、处境或选择，不按时间线复述总结。总结与旧画像只能提示去哪里找原文。先对照独立场景里的处境和结果，分清跨期仍然成立的部分与只在某个阶段出现的部分。同样的动作可能各有缘由。别把不同日期重复抄写的同一件事当作多次印证。若写对照，反例要能改变读法成立的条件。重复的同一场景不能充当支持与反例。不要生成裁决问句或邀请用户回应。'
+    final systemPrompt = '你是拾年的长期用户画像助手。$narrativeVoice 先找最值得理解的感受、处境或选择，不按时间线复述总结。总结与旧画像只能提示去哪里找原文。先对照独立场景里的处境和结果，分清跨期仍然成立的部分与只在某个阶段出现的部分。同样的动作可能各有缘由。别把不同日期重复抄写的同一件事当作多次印证。不要生成裁决问句或邀请用户回应。'
         '透过各时期的原话和线索理解这个人在意什么、哪些处境会改变选择。解释可以比行为描述多走一步，但不能补造动机。材料有限时停在具体观察，不强求顿悟。结构字段只用于整理依据，text 独立成文，不逐项翻译，不写成建议、练习或行动计划。'
         '$sharedContextRule所有展示给用户的段落都直接写给本人，用第二人称“你”，上下文清楚时可以自然省略主语。'
         '描述他人和逐字引用日记时，保留原有的人称。'
         '你可以借鉴心理学、社会学和发展研究中的成熟观察维度，但必须由证据决定采用哪些维度，不能做诊断、贴标签、套模板或把用户简化成类型。'
         '若材料中出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，只能作为需要温柔支持和现实安全资源的信号处理，不能写成性格特征或成长素材。'
         '语气温暖、克制、具体、不施压。输出必须是 JSON。';
+    final allowContrast = originals.length > 1 && grounding.spansStagesAndDays;
     final userPrompt = grounding.threads.isEmpty
         ? _buildPrompt(
+            multipleDays: rawEvidence.values.map((e) => e.dayKey).toSet().length > 1,
             originalEvidence: [
               for (final entry in rawEvidence.values)
                 '${entry.id}｜${_dateLabel(entry.date)}｜${rawExcerpts[entry.id]}',
@@ -658,18 +675,18 @@ ${jsonEncode({
 先读到目录末尾，再选最能改变你对作者理解的细节。一条说透就可以，最多 $_portraitLimit 条。单篇只写当时的处境。只返回 JSON 对象，主字段 observations 为数组。
 所有写法的 text 都是本人直接读到的话。编号只填在出处字段，text 里用具体场景或原话指代，读者看不见目录。分清本人明确说在意的是谁、喜欢的是哪一点。把两个场景连起来之前，想想后一个细节让你重新听懂了前面哪句话。若只是题材相近，别替它们归一个原因。别把身份未明的人写成同一个人。
 通常用连贯肖像。每项用 {"form":"narrative","evidence_ids":["E编号"],"kind":"contextChoice","hypothesis_key":"英文短键","text":"写给本人的完整短文"}，不填 portrait。kind 可选 contextChoice、recentNeed、hypothesis。evidence_ids 列全这段使用的原文，别把另一段里的事借来说明。保留不确定性，不从孤例断言稳定人格。
-若确有相反选择能改变读法的适用条件，可用对照写法。对照项含 text、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。分别把场景和反例的 E 编号填在 portrait.quoteSourceId 和 portrait.counterSourceId，日期和阶段都要不同。不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。counterpoint 和 counterCondition 说清情境与做法的差别。只在有依据时自然地写出得失。没有真实例外就用 narrative。
+${allowContrast ? '若确有相反选择能改变读法的适用条件，可用对照写法。对照项含 text、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。分别把场景和反例的 E 编号填在 portrait.quoteSourceId 和 portrait.counterSourceId，日期和阶段都要不同。不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。counterpoint 和 counterCondition 说清情境与做法的差别。只在有依据时自然地写出得失。没有真实例外就用 narrative。' : ''}
 已有提案沿用 hypothesis_key。历史纠正只限定内容，不在正文转述反馈流程。
 目录里若有用户亲自写下、谈到自己能做什么或主动选择什么的一句原话，可另返回 user_affirmation（entry_id、quote）。
 线索索引只帮助定位，不给正文提供事实：${jsonEncode(threadIndex)}
 $reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOptions.values.map((v) => v['evidence_ids']).toList())}' : ''}
-先列 evidence_ids 或对照的两个出处，最后写 text。same_scene_refs 是完全相同原段的其他出处，只算一次，不能用各份的记录日期推断持续时间或变化。通常引用主编号。编号只指向这一段，同一篇里用到另一段也要另列出处。分清当初怎么想、后来发现什么，已推翻的猜测别当作事实。打算做的事别写成已经做了。一次选择不能推出长期习惯。
-读完整个 scene，分清作者亲历、听来的事和他自己对这件事的反应。先看作者在哪个细节上停了下来。另一段经历若能改变你对这个细节的理解，再把它带进来。仅仅同一个人、同一个词或同一条线索，不足以推断相同的用意。各次经历保留各自的前因后果。
+先列出处，最后写 text。same_scene_refs 是完全相同原段的其他出处，只算一次，不能用各份的记录日期推断持续时间或变化。通常引用主编号。编号只指向这一段，同一篇里用到另一段也要另列出处。分清当初怎么想、后来发现什么，已推翻的猜测别当作事实。打算做的事别写成已经做了。一次选择不能推出长期习惯。
+读完整个 scene，分清作者亲历、听来的事和他自己对这件事的反应。各次经历保留各自的前因后果。
 原文证据：${jsonEncode(originals)}
 ''';
     final schema =
         grounding.threads.isEmpty ? null : await NarrativeSchema.load();
-    final contract = schema?.promptContract('portrait', derivedFields: {
+    final contract = !allowContrast ? null : schema?.promptContract('portrait', derivedFields: {
       '': ['hypothesis_key', 'thread_ids', 'evidence_ids', 'source_option'],
       'properties.portrait': ['quote', 'counterQuote'],
     });
@@ -681,7 +698,9 @@ $reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOpt
     Future<Map<String, dynamic>> generate([String repair = '']) async {
       final jsonText = await _client.completeJson(
         systemPrompt:
-            '$systemPrompt${contract == null ? '' : '\nobservations 可自由选择两种 JSON Schema。写连贯短文用 ${schema!.promptContract("profile_reading")}。有真实例外且适合对照才用 $contract'}$repair',
+            '$systemPrompt'
+            '${schema == null ? '' : '\nobservations 连贯短文 JSON Schema：${schema.promptContract("profile_reading")}'}'
+            '${contract == null ? '' : '有真实例外且适合对照才用 $contract'}$repair',
         userPrompt: userPrompt,
         maxTokens: deepReview ? 8192 : 4096,
         retryTransientFailures: false,
@@ -877,14 +896,8 @@ $reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOpt
   }
 
   static String? _visibleParagraph(String body, String quote) {
-    if (quote.trim().isEmpty) return null;
-    final matches = body.split(RegExp(r'[\r\n]+'))
-        .where((line) => line.contains(quote))
-        .map((line) => line.trim())
-        .toSet();
-    if (matches.length != 1) return null;
-    final scene = matches.single;
-    if (scene.length > quote.length + 420) return null;
+    final scene = ParagraphContext.uniqueParagraph(body, quote);
+    if (scene == null || scene.length > quote.length + 420) return null;
     return scene;
   }
 
@@ -987,6 +1000,7 @@ $reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOpt
   }
 
   String _buildPrompt({
+    required bool multipleDays,
     required List<String> originalEvidence,
     required List<String> dayPreviews,
     required List<DiaryInsight> insights,
@@ -996,48 +1010,23 @@ $reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOpt
     required List<RelationshipProfile> relationships,
     required List<String> evidenceNotes,
   }) {
-    return '''请生成一份直接写给日记作者的长期画像。结合具体记录，和对方一起看见这些年来在意的事情、反复出现的处境、已经发生的变化，以及什么样的支持曾经有用。
-
-输出 JSON：
+    final contrast = !multipleDays ? '' : '''
+若不同日期有相反选择，可附 portrait，写出 scene、emotion、need、meaning、tension、counterpoint、possibleProtection、possibleCost、counterCondition。quote 和 counterQuote 分别逐字引用，quoteSourceId 和 counterSourceId 都列入 sourceIds。近期状态标 currentPhase=true。若 stage 为沉寂，quietEvidence 须逐字引用核对过的沉默线索，不推断原因。
+''';
+    return '''先读有编号的原文。哪一个细节让你更懂这个人了？只说有依据的部分，一条也够。概览和分段可以留空，不重复正文。
+overview、sections 和 observations.text 用“你”称呼日记作者，直引保留原话。只在来源字段填编号。用户明确纠正过的部分按纠正理解。人物只合并已确认的别名。
+${!multipleDays ? '原文不足两个日期。只写这次的感受或选择，不推断长期偏好或变化。' : '稳定偏好至少引用相隔两周的独立记录。区分当时和现在，留意相反的选择。'}
+${contrast}只输出 JSON：
 {
-  "overview": "直接写给日记作者的总体观察，用第二人称，150字以内",
-  "sections": [
-    "按最值得说的内容决定写法。可以覆盖经历脉络、当前处境、内在模式、关系模式、压力与恢复、力量之源、模式陷阱、突破时刻、价值偏好、回答注意等。每段都要具体、有依据、能指导后续回答。"
-  ],
-  "observations": [
-    {"text":"写给本人的一段完整短文，用第二人称写最值得重读的一处，按证据决定是否展开取舍与例外，不提问", "kind":"stablePreference|recentNeed|contextChoice|hypothesis", "sourceIds":["一到三条原文记录的 ID"], "possible_cost":"这个做法可能让你付出的具体代价", "portrait":{"emotion":"日记可见的感受", "need":"这件事在守护的需要或价值", "possibleProtection":"这个做法可能替你守住什么", "counterCondition":"在哪一种具体处境下这个解释不成立", "fear":"本人表达的担心，没有就留空", "scene":"有时间和动作的具体场景", "meaning":"把感受、需要和守护的东西自然写给你，保留未知", "tension":"这个处境里的两难", "counterpoint":"真实例外或转折，在哪个处境不一样", "quote":"一句逐字原话", "quoteSourceId":"原话日记 ID", "counterQuote":"反例原文中的逐字片段", "counterSourceId":"反例的另一篇日记 ID", "stage":"萌芽|活跃|转折|沉寂|回响，可留空", "currentPhase":false}}
-  ],
-  "user_affirmation": {"entry_id": "原文 ID", "quote": "用户亲自写过的一句关于自己力量或选择的原话，找不到则留空"},
-  "keywords": ["后续检索可用关键词"],
+  "observations": [{"text":"写给本人的完整短文","kind":"${multipleDays ? 'stablePreference|' : ''}recentNeed|contextChoice|hypothesis","sourceIds":["一到三篇原文 ID"],"quotes":["按 sourceIds 顺序每篇一条连续原话"]}],
+  "overview": "简短概览",
+  "sections": [],
+  "user_affirmation": {"entry_id": "原文 ID", "quote": "关于本人选择或力量的原话，找不到留空"},
+  "keywords": ["检索词"],
   "people": ["重要人物"],
-  "tone": "适合与用户交流的语气/注意点",
+  "tone": "后续交流注意点",
   "confidence": 0.72
 }
-
-要求：
-1. 这是“认识一个人”的画像，不是性格测试报告；不要输出 MBTI 式、模板式、空泛的性格判断；
-2. 可以包含具体资料，也可以包含内在模式、经历影响、关系处境、成长阶段、动机、矛盾和脆弱点；
-3. 每个判断都必须来自下方材料，不能编造；证据不足时要写成“不确定/目前看起来/只在少量记录中出现”；
-4. 只写作者能从具体场景辨认的理解，不提供行为建议；
-5. 区分稳定模式、近期状态和不确定观察，不要把短期状态写成固定人格；
-6. 可以记录“力量之源”“模式陷阱”“突破时刻”，但必须写清具体条件或证据，不要写成励志模板；
-7. overview、sections 和 observations.text 用“你”称呼日记作者，避免用“TA”或“用户”代指本人。例如“你几次写到，晚饭后散步让你更容易放松”。只在材料支持时写类似观察，说明它在哪些场景下成立；逐字引用时保留原有的人称；
-8. 观察维度要有方法论依据，可以参考但不限于：生命历程与重要转折、角色与社会处境、动机和价值、情绪调节、压力应对、关系模式与边界、行为习惯和反复模式、身份叙事与成长变化；
-9. 先判断材料里用户真实关注的目标、资源、限制、偏好、关系和当期负荷，再选择维度；不要固定套用某些栏目，也不要假设所有人都需要同一种成长；
-10. 输出前做适配检查：这段画像是否有证据、是否贴合用户处境、是否会增加压力、是否能帮助后续回答更温暖准确；
-11. 不要过度心理诊断，不要给用户贴病理化标签，不要使用未经专业评估的结论；
-12. 每条观察用 text 写完整、有具体来源的理解。可以只写一处感受或选择。没有依据时省略 possible_cost 和 portrait，不必凑取舍或例外；
-13. 如果材料出现轻生、自伤、极端绝望、被伤害或可能伤害他人的信号，不要把它写成固定人格或成长成绩；只能写成“后续回答需要优先关怀、降低压力、鼓励现实支持”的注意事项；
-14. 内部 ID 仅填写在 JSON 的证据和来源字段中，叙事正文不要显示 ID 或字段名。只返回 JSON 对象；
-15. 一条有依据的理解就可以独立成篇。sections 不重复 observations，portrait 中除原话外各字段用一个短句。把主要篇幅留给有证据的候选解释。
-16. 结合有日期的原话和生活记录。近期处境可解释当前状态，长期经历、关系、价值、偏好和持续变化可影响画像。用跨时间的证据区分当时与现在，记录改变及适用条件。
-17. 如果用户纠正与旧画像、记忆或洞察冲突，以其明确纠正的范围为准。不要延续被纠正的推测。
-18. 优先填写 observations。只有可从下方带编号的原文找到支持的判断才填写，注明稳定偏好、近期需要、情境选择或推测。稳定偏好至少引用两个不同日期；找不到相隔足够的材料时用较有限的类型。sourceIds 填编号字段的值；正文不露出编号。
-19. 稳定偏好要体现反复选择或明确在意的价值。跨期综合时至少用相隔两周的原文。重复出现的感受和担忧，若只是观察到的线索，可记为待验证的解释。近期需要要写清近期处境中需要什么帮助；单纯写得短、写得少或格式变化，不足以推断需要。描述近期变化时用有代表性的前后记录比对。
-20. 用月年总结和关系线索找到阶段，再用原文支撑观察。比较前后做法、当时在保护或争取什么、后来哪里改变、什么仍没有改变。一个小细节值得写进画像时，要解释它和用户自己表达的价值、愿望或经历有什么联系。动机未被本人说清时用假设表达，正视反例和资料缺口。
-21. 留意家庭与照料、工作与事业、亲密关系与友情、爱好与恢复、身份和价值的相互作用。只写有材料的方面。对人物只写用户记录的互动和感受，只有确认的别名可以合并。证据字段中的用户原话须逐字对应下方原文。
-22. 仅在确有不同处境下的相反选择时，可选填 portrait。选择对照写法时，写具体场景、守护的东西、代价或张力、例外和成立条件。原话、反例须分别指向不同日期的原文，且都包含在 sourceIds。缺少真实对照时保留完整的 observations.text 与 sourceIds。近期状态用 currentPhase=true；只有证据表明跨期延续才写长期线索。stage 由日期和前后场景支撑；仅有缺记不能推断关系冷淡、回避或动机。
-23. 如果 stage 写“沉寂”，在 portrait.quietEvidence 逐字带回下面月年总结中的一条本地核对线索。它只说明记录怎么变了，不推测没写的原因。
 
 月度和年度总结（用来定位时期及候选线索）：
 ${periods.isEmpty ? '无' : periods.map(_periodLine).join('\n')}
@@ -1125,6 +1114,9 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
       problems.add('observations 须提供有证据的候选叙事');
       return const [];
     }
+    final anchors = {for (final source in grounding?.evidence ?? const <ThreadEvidence>[])
+      source.id: source.quote};
+    final excerpts = {...anchors, ...scenes};
     final results = <ProfileObservation>[];
     final identities = <String>{};
     for (final raw in value) {
@@ -1164,6 +1156,13 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
           for (final id in refs) {
             final primary = primaryById[id] ?? id;
             if (id == primary || !selected.containsKey(primary)) selected[primary] = id;
+          }
+          // Only supplement an existing selection. Duplicate scenes are
+          // ambiguous and must keep the writer's explicitly chosen date.
+          for (final id in ParagraphContext.attachedRefs(text, excerpts, anchors: anchors)) {
+            if (!primaryById.containsKey(id) && !primaryById.containsValue(id)) {
+              selected.putIfAbsent(id, () => id);
+            }
           }
           final owners = <String>{
             for (final row in grounding.catalog)
@@ -1364,7 +1363,33 @@ ${originalEvidence.isEmpty ? '无' : originalEvidence.join('\n')}''';
         _ => null,
       };
       final portrait = portraitProblem == null ? candidate : null;
-      if (verifiedExcerpts != null && portrait == null) {
+      if (verifiedExcerpts != null && grounding == null && item['portrait'] == null) {
+        final quotes = _stringList(item['quotes']);
+        if (quotes.length != rawIds.length || rawIds.indexed.any((pair) {
+          final (i, id) = pair;
+          return quotes[i].trim().isEmpty ||
+              verifiedExcerpts[id]?.contains(quotes[i]) != true ||
+              !visibleEntries[id]!.content.contains(quotes[i]);
+        })) {
+          problems.add('每个来源都需要一条能在原文选段中核对的引文');
+          continue;
+        }
+        if (kind == ProfileObservationKind.stablePreference) {
+          final scenes = <String, DateTime>{};
+          for (final (i, id) in rawIds.indexed) {
+            final entry = visibleEntries[id]!;
+            final scene = _sceneKey(entry.content, quotes[i]);
+            if (scene != null && (scenes[scene]?.isBefore(entry.date) != true)) {
+              scenes[scene] = entry.date;
+            }
+          }
+          final dates = scenes.values.toList()..sort();
+          if (dates.length < 2 || dates.last.difference(dates.first).inDays < 14) {
+            problems.add('稳定偏好须有相隔至少两周的不同场景，重复段落只计首次');
+            continue;
+          }
+        }
+      } else if (verifiedExcerpts != null && portrait == null) {
         problems.add(portraitProblem!);
         continue;
       }

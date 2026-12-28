@@ -52,23 +52,28 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 | 无人值守 | `bridge_status`、`queue_list`、`queue_wait`、`queue_retry`、`queue_ignore_diary`、`queue_cancel`、`queue_set_paused` | 检查配对、查看依赖、等待结果、重试或忽略任务、暂停或继续队列 |
 | 诊断 | `diary_search`、`trash_list`、`analysis_verify`、`debug_trace_get`、`threads_list`、`thread_get` | 本地原文搜索、回收站查询、证据复核、模型诊断和查看线索档案 |
 | 叙事抽样 | `narrative_sample_start`、`narrative_sample_get` | 启动单个日、月、年、画像或树洞样本，用 `run_id` 查询状态和证据回执 |
+| AI 登录诊断 | `ai_session_status` | 只读本地状态，不请求模型、不刷新令牌。官方服务返回 missing、valid 或 expired，can_refresh 仅表示本地有刷新凭据，不能证明服务器可用。自定义服务返回 not_required，不代表已配好 API。 |
 | 调用记录 | `bridge_history` | 每页 20 条，最近 7 天且最多 1000 条应用工具调用 |
 
 单月重跑可通过 `analysis_refresh` 的可选 `correction` 传入用户补充。补充保存在目标月份，重跑前会与该月已有补充合并。同时传入 `first_passage_only: true` 时，如果该月日记及其他段落的证据未变，本次只重写首段。
 
-`diary_list` 用 `nextOffset` 继续分页。遍历大量 ID 时设 `include_metadata: false` 可只读日期索引；`diary_get` 可设 `include_analysis: false` 单独读正文。`queue_status` 适合持续轮询，`queue_list` 适合分页查看依赖，`queue_get` 适合查阶段日志。使用 `queue_set_paused` 开始或暂停整理。
+`diary_list` 用 `nextOffset` 继续分页。遍历大量 ID 时设 `include_metadata: false` 可只读日期索引。`diary_get` 可设 `include_analysis: false` 单独读正文。`queue_status` 适合持续轮询，`queue_list` 适合分页查看依赖，`queue_get` 适合查阶段日志。使用 `queue_set_paused` 开始或暂停整理。
+
+`queue_status` 在后台读取快照。每个页面连接同时只处理一次快照查询。上一条还没回执时，新查询会提示稍后再试，仍可通过 `get_state` 检查连接。这个提示不能用来判断整理任务失败。
 
 `queue_ignore_diary` 接收失败日记任务的 `id`，按日记版本保存忽略状态。`queue_wait` 对该任务返回 `ignored`，`queue_retry` 可取消忽略并重新排队。
 
 `queue_status` 与 `queue_list` 返回忽略数量，`queue_list` 可用 `state: "ignored"` 筛选。日记列表、详情和搜索返回 `analysisIgnored` 与 `analysisQueueState`。`diary_list` 可用 `analysis_ignored` 筛选，关闭元数据时也可用。`analysis_get` 的月、年结果包含 `ignoredDiaries`。批量刷新返回被跳过的已忽略日记，单篇主动刷新可恢复整理。
 
+画像隔离抽样开启 `include_model_response` 后，若规划实际发起回查，`receipt.profile_selection` 按有效检索组记录匹配段数 matched_paragraphs、去重后段数 distinct_paragraphs、入选段所在日记 ID 列表 selected 和可选的反例来源 counter。同一篇有多个入选段时 ID 会重复。这里只是回查候选，线索目录和最终正文的实际引用需另外核对。
+
 画像配对实验使用 `narrative_sample_start(kind=profile, target="compare-pairs", include_model_response=true)`。在同一次选材上随机排序两次写作，额外消耗一次写作调用。回执 `pair_trial` 提供原段目录、配对建议和两份未经修复的初稿。paired 保留建议，free 去掉整行建议。两组仍共享线索索引。没有可对照的组合时跳过第二次调用，没有线索目录时沿用普通抽样。回执含日记原文，仅在隔离调试时开启。
 
 画像选材范围对照使用 `narrative_sample_start(kind=profile, target="compare-scope", include_model_response=true)`。从隔离初稿中取引用编号最多的一组叙事及第一组单出处叙事。每组以随机顺序回放，最多增加六次写作调用。各次选择编号相同，full 能读全部原段，selected 只能读选中原段。direct 用与 selected 逐字相同的输入，换成从原文中寻找容易被误读的细节。若选中全部原段则跳过 full。各组都看不到初稿、线索标签和档案结论。`scope_trial` 含原文、组别及未经校验的输出，仅作对照，不写回画像。无有效组合时检查 skipped、groups 或 error。
 
-画像目录对照使用 `narrative_sample_start(kind=profile, target="compare-index", include_model_response=true)`。同一次选材随机次序生成两份初稿，额外调用一次写作。查看 `pair_trial` 中的 indexed 与 lean，二者的原段、顺序、日期和写作要求相同。lean 不展示线索名称与分组、版本号和记录时间戳。indexed_chars、lean_chars 是输入字符长度，不等于模型计费量。回执含原文，仅供隔离调试。
+画像目录对照使用 `narrative_sample_start(kind=profile, target="compare-index", include_model_response=true)`。同一次选材随机次序生成两份初稿，额外调用一次写作。查看 `pair_trial` 中的 indexed 与 lean，二者的原段、顺序、日期和写作要求相同。lean 不展示线索名称与分组、版本号和记录时间戳。保留 shared_before，same_scene_refs 中每个出处保留编号、日记 ID、日期与阶段。旧回执的重复出处仅有编号。indexed_chars、lean_chars 是输入字符长度，不等于模型计费量。回执含原文，仅供隔离调试。
 
-固定画像出处用 `kind=profile`、`target=fixed-scenes`、`include_model_response=true`。传入 `profile_sources`，包含上次隔离回执的 `corpus_revision` 和 `sources` 数组。每条只取上次提案证据的 `entry_id` 与 `quote`，一次一至八处。版本不符或任一引文不能在指定日记逐字定位时不发起写作。能确定所在原段时一并提供上下文，完全相同的原段只用一次。先比较 `receipt.experiment.inputHash`，再按 `order` 盲读两份 JSON 字符串。unindexed 直接写画像，close 让模型用两三句谈原话的分量。旧回执中的 perspective 在画像任务中区分读者的理解与当事人的感受，difference 改为回答具体差别。两组看到的日期与原段顺序相同，只交正文。旧回执的 plain 读带编号的原段并返回出处和正文。inputHash 始终按带编号的规范材料计算，比较的是选材。旧回执的 reread 从一句改变理解的原话写起，distinguish 先区分猜测、确认和未知。三次调用都不读旧稿、规划和目录，不写正式画像。回执有私人原文，勿提交。
+固定画像出处用 `kind=profile`、`target=fixed-scenes`、`include_model_response=true`。传入 `profile_sources`，包含上次隔离回执的 `corpus_revision` 和 `sources` 数组。每条只取上次提案证据的 `entry_id` 与 `quote`，一次一至八处。版本不符或任一引文不能在指定日记逐字定位时不发起写作。能确定所在原段时一并提供上下文，完全相同的原段只用一次。先比较 `receipt.experiment.inputHash`，再按 `order` 盲读两份 JSON 字符串。当前 unindexed 直接写画像，guided 额外看到独立读者根据同一组原段给出的阅读题、答案和引文（reading）。两位写作者的系统提示相同。旧回执中的 close 让模型用两三句谈原话的分量。旧回执中的 perspective 在画像任务中区分读者的理解与当事人的感受，difference 改为回答具体差别。两组看到的日期与原段顺序相同，只交正文。旧回执的 plain 读带编号的原段并返回出处和正文。inputHash 始终按带编号的规范材料计算，比较的是选材。旧回执的 reread 从一句改变理解的原话写起，distinguish 先区分猜测、确认和未知。三次调用都不读旧稿、规划和目录，不写正式画像。回执有私人原文，勿提交。
 
 同一入口可在 `profile_sources.draft` 传入单条画像原稿（最多 6000 个 UTF-16 单元），切换到逐条核对。只传该项的出处。模型看不到其他画像、日记其余段落或上一轮的解释。第一次只列疑点，非空才让写作者对照出处订正。回执 `experiment` 保留 sources、draft、issues、revised。编号按本次原段顺序重排，inputHash 只比较材料。核对意见也可能出错，须独立回读原段。两种模式均不回写。
 
@@ -81,7 +86,7 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 - 目标 `trial-models` 列出当前模型和同一官方平台、同一提供方的可选模型。自定义端点只用已配置模型。该查询不验证深度思考状态。
 - 目标 `tone:YYYY-MM-DD` 固定日记和选句，比对两种接话方式。传 `day_quotes`，包含 `entry_id`、`corpus_revision` 和来自该篇的逐字原话数组 `quotes`，可沿用 feed 的选句。不传旧初稿。共两次写作调用，模型、原文与选句相同，仅改变写前考虑的一个问题。`reply` 直接接话，`reread` 先考虑后文是否改变读者对前文的理解。旧回执 `current` 与 `beside` 是不同的口吻实验，不混合统计。按 `receipt.order` 顺序取 `receipt.readings`，遮住键名后评阅。用 `receipt.inputHash` 检查重复试验输入一致。该目标不执行正式精读、不写回。
 - 目标 `feed:YYYY-MM-DD` 复用下方 `edit:` 的 `day_draft` 和版本检查。一次完整实验共调用 4 次。先由独立请求从本篇逐字选材，再随机顺序用同一模型配置和写作提示生成 `receipt.readings.source`（原文）、`quotes`（原文加选句）、`draft`（原文加旧初稿正文，不含标题）。请求失败时报告阶段和已收到的 JSON 对象数，不代表计费次数。选句不能逐字定位时终止该实验，不影响正式分析。回执另含 `quotes`、`order`、`model`、`inputHash`（原文和初稿）、`promptHash`（选材及写作提示）。同一输入重复运行时，仍需核对实际选句。仅用于隔离对照，不写回日记。
-- 目标 `edit:YYYY-MM-DD` 比较两种精读。传入 `day_draft` 对象，包含前次隔离样本的 `corpus_revision`、本篇 `entry_id`、初稿 `title` 和 `analysis`。只用于仅依赖本篇原文的初稿。原文集合版本不符时中止。随机顺序调用两次，返回 `receipt.edits.current` 和 `receipt.edits.narrator`。前者用正式精读提示，后者只替换末尾关于回话对象的提示，区分作者、转述对象和引语说话人。旧回执的 `changes` 用模型交回的短句逐处替换，`applied` 只代表成功定位的数量。旧回执的 `direct` 直接交整稿。旧回执的 `previous` 使用 26247e71eed6 的复核提示。两者独立读取同一份输入。旧回执的 `listening` 代表先找影响理解的原话再校对的实验。旧回执中的 `grounded` 为撤回无依据前提、保留有效对照，`local` 为只改局部。两者都只读本篇与初稿，不执行后续引文订正和保存。keep 对应原初稿，`inputHash` 用于确认输入一致。不要提交含个人日记的样本回执。
+- 目标 `edit:YYYY-MM-DD` 比较两种精读。传入 `day_draft` 对象，包含前次隔离样本的 `corpus_revision`、本篇 `entry_id`、初稿 `title` 和 `analysis`。只用于仅依赖本篇原文的初稿。原文集合版本不符时中止。随机顺序调用两次，返回 `receipt.edits.current` 和 `receipt.edits.whole`。current 用正式精读提示逐句配对，whole 先辨认整篇是谁在说话，只列有问题的句子。两组共用同一份原文、初稿和人称说明。旧回执中的 narrator 额外提醒回话中引号外的“我”没有亲历这些事。旧版本只替换末尾关于回话对象的提示。旧回执的 `changes` 用模型交回的短句逐处替换，`applied` 只代表成功定位的数量。旧回执的 `direct` 直接交整稿。旧回执的 `previous` 使用 26247e71eed6 的复核提示。两者独立读取同一份输入。旧回执的 `listening` 代表先找影响理解的原话再校对的实验。旧回执中的 `grounded` 为撤回无依据前提、保留有效对照，`local` 为只改局部。两者都只读本篇与初稿，不执行后续引文订正和保存。keep 对应原初稿，`inputHash` 用于确认输入一致。不要提交含个人日记的样本回执。
 - 目标 `quot:YYYY-MM-DD` 复用 `day_draft`，analysis 传订正前的正文。仅供没有历史引文的单篇隔离对照。按原文逐字找未匹配引文，不模拟精读的概括标记或停顿豁免。没有疑点则跳过。否则按随机顺序各调用一次，`full` 沿用旧版整稿订正，`local` 只交回首末疑点所在句之间的连续原稿范围。两组均读完整日记。回执用 `inputHash` 确认原文与底稿一致，`unverified` 列出疑点。两份输出保留未核验结果，供检查新增错误，均不写入正式数据。
 - 目标 `fact:YYYY-MM-DD` 复用相同的 `day_draft`。只对照 `inputHash` 相同的 edit 回执。第一次调用只核对事实，返回 `errors`，校对者的正文即使存在也不采用。清单为空时返回 `decision=keep`。有问题时再由写作者读取完整原文、同一初稿和清单，返回 `decision=revise`、`reading` 和可选的 `title`。两次调用使用同一模型配置。单独检查漏报、误报、写作者有没有解决原问题、原有读法是否保留。仅供隔离实验，不写正式数据。
 - 目标 `links:YYYY-MM-DD` 用同一份材料随机顺序生成两份日分析初稿。`receipt.split.combined` 为正式初稿提示，`links.day.connection` 记录模型选择的场景关系。single 表示单一场景，explicit 需给出连接两处的原话，parallel 仅表示读法上的对照。该标记只供实验核对，不写进正式档案，不用于拦截正文。
@@ -113,21 +118,31 @@ MCP 设置页底部可翻页查看调用记录。桥接使用 `--credentials` �
 
 隔离样本运行时，`narrative_sample_get` 的 `stage` 依次标示范围检查 `scope`、副本准备 `snapshot`、日记读取 `diaries`、记忆读取 `memories`、档案整理 `threads` 和生成 `generation`。完成后移除，失败时保留最后阶段。阶段本身无法证明模型已开始响应。页面处于后台时用同一编号轮询，避免重复调用。
 
+月、年实跑若周期状态为 failed，外层也返回 failed，error 保留原始原因，receipt 仍可检查降级内容。旧客户端可能返回 completed，验收前同时核对周期 status 和 generator。主动指定 simulate_outage 的实验允许成功返回本地摘要，不能计入 AI 成稿。
+
+官方 AI 新建隔离副本时，若已有会话续期失败，可从运行顶层的 auth_refresh_failure 区分 network、http_状态码、rejected 和 invalid_response。该字段不含响应正文。网络或服务异常优先排查连通性，不能从“请先登录”直接推断凭据已失效。副本只拿短期访问令牌，登录恢复后应新建样本，避免继续使用过期副本。
+
+双段事实核对用 `batch:YYYY-MM` 或 `batch:YYYY`。period_draft 的 text 和 second 分别传未修改的两段初稿，sources 依次放两段各自引用的完整自然段，first_count 为第一段使用的原段数。合计最多 20 段，两边均须有来源。corpus_revision 沿用原回执。两组随机先后读取相同的来源与上下文，context 一次列出问题，paired 先逐段摘录再逐段报告。experiment 中的 *_error 表示该组未完成，不能当作零问题。实验不调用写作或修订，不改正式数据。
+
 月度分组对照使用 `kind=month`、`target=grouping:2025-01`。在常规隔离试读之后，用同一模型、写作提示和输出预算随机排序再写两稿。`current` 保留选材分组，`flat` 将全部原文放入一组，编号、标记、顺序和前情不变。两组输入相同就跳过，不额外调用模型。核对 `experiment.selection`、`order`、`selected_hash`、`flat_hash` 后比较两份初稿，不能拿复核后的正文代替对照稿。单次差异也可能来自模型采样波动。
+
+月度划线对照用 `marks:YYYY-MM`。在同一次抽样内，current 保留构思给原段加的 highlights，plain 只移除这些划线，保持原文、顺序、来源、分组、前情、模型和提示不变。没有划线时跳过额外写作。回执包含 selection、selected_hash、plain_hash 和随机调用顺序 order。initial_paragraphs 供估计同提示两次写作的波动。不同次抽样重新选材，不能把跨次差异归给划线。
 
 月度原篇对照使用 `kind=month`、`target=pages:YYYY-MM`。不传 period_draft 时使用隔离月总结实际选材，传入时沿用 fresh 的固定原段和版本校验。current 沿用原组与顺序，pages 按原篇分别成组，篇间按首次选中顺序，篇内按原文顺序。无法唯一定位的段落单独成组。原编号、引文提示、前情和写作提示均保留。两次写作顺序随机，输入相同则跳过。检查 experiment.pages_input 和原始 selection（固定原段时为 input），先盲读正文，再核对原段与引用编号。
 
 年度固定原段对照使用 `kind=year`、`target=pages:YYYY`，须传入与 `fresh` 相同的 `period_draft`。两组都看不到旧稿，使用相同的年度写作提示和原文。pages 组只调整原段阅读顺序，保留编号。若某段至少来自两篇日记，每个副本前后两个非空段内都有同一个候选段，且配对没有歧义，尝试把两段放在一起。采用更多原篇里的段序，平票时沿用输入顺序。不能据此推断事件先后或代词归属。顺序未变时不调用模型。对照 experiment.input 和 pages_input，检查两处是否都挂了原文、是否读对谁做了什么。只用于隔离试验，不写入总结。
 
-年度原页阅读对照使用 `kind=year`、`target=focus:YYYY`。按 `fresh` 提供 `period_draft`，其中 text 仅作兼容占位，不进入作者请求。两组使用同一份已逐段回查的 `experiment.input.pages` 和编号，随机请求顺序见 `experiment.order`。current 使用常规年度原页写作提示，focus 试写一处简短的理解。逐段核对原话、说话人和解释，再判断另一页是否改变了这句话的含义。对照只读固定选段，不选材、不复核、不写回。实验篇幅不约束正式年总结。
+年度原页阅读对照使用 `kind=year`、`target=focus:YYYY`。按 `fresh` 提供 `period_draft`，其中 text 仅作兼容占位，不进入作者请求。两组使用同一份已逐段回查的 `experiment.input.pages` 和编号，随机请求顺序见 `experiment.order`。current 使用常规年度原页写作提示。focus 在相同提示前说明选材顺序和跨片段接续的区别。inputHash、promptHash、focusPromptHash 分别对应输入和两种提示。试验提示摘要以 8f83bff71 开头的版本只改这一个变量，c97908286a 是直接谈生活的版本，无摘要的旧版要求试写约百字。逐段核对原话、说话人和解释，再判断另一页是否改变了这句话的含义。对照只读固定选段，不选材、不复核、不写回。
 
 用 `python tool/narrative_quality.py inspect-focus receipt.json report.json` 离线查看 focus 回执。每组按段列出缺少编号、未知编号数、可能露出编号、全部引号内容的位置和长度，以及能否在本段所挂原页定位。短词也列入，引用其他页不能冒充已挂。报告不输出正文，不评价作者理解，不设通过门槛。缺组或无正文要回查原始请求。
 
-月度阅读对照使用 `kind=month`、`target=reading:2025-01`。`current` 和 `personal` 用相同的选材、分组、出处、输出格式和预算。后者尝试从读到后文再回看前文的感受组织回顾。返回 `experiment.order` 和两稿，先隐藏组名评读，再回看 `selection`。两稿均为初稿，不参与保存或后续分析。
+月度阅读对照使用 `kind=month`、`target=reading:2025-01`。`current` 和 `personal` 用相同的选材、分组、出处、输出格式和预算。12 月 28 日取舍试验只更换开头的阅读任务，后者请作者写透读后仍惦记的事。两稿从人称与场景约束开始的提示完全一致。旧版 personal 使用更短的人称约束，跨版本比较先核对 `writer_hash`、`personal_hash`。按 `experiment.order` 先隐藏组名评读，再回看 `selection`，逐项核对舍弃的材料是否会改变理解。两稿均为初稿，不参与保存或后续分析。
 
 月年修订对照用 `kind=month` 配 `target=revision:2026-11` 或 `kind=year` 配 `target=revision:2026`。仅在隔离样本首次调用作者修订时增加一次调用。两稿共享原文、初稿、修订范围、标出的问题原句和生成参数。随机调用顺序见 `receipt.experiment.order`。先隐去组名读两稿，再看 `full`（含审稿理由、建议）与 `located`（去掉 issue 和 suggestion）。常规组继续走原有对读，实验组不参与选稿。未调用作者时返回 `skipped`，实验组调用失败记录 `trial_error`。返回材料含原文，按私人数据处理。
 
 固定原段重放用 `target=replay:2025-03` 或 `replay:2025`，另传 `period_draft`。从旧回执取 `corpus_revision`、同一个初稿段落的 `text` 和按该段 refs 顺序取出的原文字符串数组 `sources`（最多 20 个本期完整自然段）。原文集合版本变更、跨期、截句或转述都会在调用模型前拒绝。本次不再选材和起草。随机运行两组，`full` 沿用分组核对、整篇终审和按需修订，未修改就返回初稿，`direct` 一次直接读取相同原文与初稿，不接收审稿意见。比较两份正文、`issues` 与 `check`，两组都不发表，不回写。
+
+`experiment.directPromptHash` 标识本次 direct 组使用的提示。跨版本对照先确认 draft 与 originals 一致，单独读 direct，再看 direct_selected。只有 direct_error 时该组无有效结果。direct_keep 是模型自行摘出的初稿原字，未逐字保留时仍需人工对照意思。
 
 两组有改动时各增加一次独立成稿对读。先看 `full_selected`、`direct_selected`，再对照 `full`、`direct` 两份候选稿。对应的 `*_comparison` 保存选择依据，空数组可能表示未改稿或对读未完成，不能当作通过。这里只模拟单段的编辑选择，不含正式保存时的用户限定和版本检查。`direct_keep` 仅记录作者从初稿逐字摘出的读法，`direct_retained` 仅表示它是否原样出现在直接修订稿中。两项缺省表示没有可定位的摘句。不要把保留原句当成质量分数。
 
@@ -137,11 +152,31 @@ MCP 设置页底部可翻页查看调用记录。桥接使用 `--credentials` �
 
 `ordered:` 沿用同一份固定初稿和原段，不生成笔记。两次调用共用直接校对提示，`direct` 按选材顺序读，`ordered` 按篇号分组并还原同篇段序。观察 `by_diary` 中的分组与原文是否一致。无法唯一定位的段落各自独立。
 
-固定成稿的事实复核对照使用 `audit:YYYY-MM` 或 `audit:YYYY`。period_draft 提供一段未人工改动的机器稿、对应原段及 corpus_revision。只把这段交给两个独立的审稿请求，原段逐字回查。两组都复用整篇终审提示。current 输入原段，lines_review 将同一段按句呈现，保留引语、标点与换行。experiment.lines 拼回后与原段逐字相同。experiment.order 为随机顺序，两个结果分别为问题数组，请求失败记在相应的 *_error。旧稿作为核对对象发给两组，不触发写作或修改。该实验只比较诊断，未执行年总结额外的分批核对。
+固定成稿的事实复核对照使用 `audit:YYYY-MM` 或 `audit:YYYY`。period_draft 提供一段未人工改动的机器稿、对应原段及 corpus_revision。默认两组都复用整篇终审提示。current 输入原段，lines_review 将同一段按句呈现，保留引语、标点与换行。experiment.lines 拼回后与原段逐字相同。
+
+`"comparison":"question"` 用两次独立请求测旧稿对回答的影响。两位回答者使用相同提示、原段和固定的开放问题，随机顺序调用。仅 with_draft 多看一份初稿，without_draft 看不到。experiment 返回 question、两份回答、order、promptHash 和各自的 *_error。遮住组名评读，旧稿里的好句与错误都应对照检查。问题只用于实验，不是用户反馈，不写进树洞或总结。旧构建 cdd1fbd2192e 先用模型生成问题，多一次请求，比较时同时核对 question 和 promptHash。
+
+`"comparison":"reader"` 用两次请求检查成稿会给读者留下什么印象。第一位只看到 draft。第二位只看到 originals 和最多六条 impressions，逐条返回 checks。先检查印象本身是否忠实于成稿，再看原文能否支持该印象。unchecked 列出没有唯一有效状态的下标，空数组只表示核对项齐全。没有印象时返回 skipped，第二次调用失败时保留印象和 check_error。全程不改稿、不写入正式队列。
+
+若 period_draft 增加 `"comparison":"details"`，两组收到相同的连续正文，current 使用正式终审提示，details 独立核对跨场景的先后、人物和事件接续。experiment.links 是试验组读到的连接和对应日期，另看 details 中实际报告的疑点。旧构建 881a6085f8f6 的 details 只核对一般细节，不返回 links。experiment.order 为随机顺序，两个结果分别为问题数组，请求失败记在相应的 *_error。旧稿作为核对对象发给两组，不触发写作或修改。该实验只比较诊断，未执行年总结额外的分批核对。
+
+同一 audit 入口使用 `"comparison":"revision"` 可回放写作修订。checks 从先前复核意见取 1 至 12 条，每条含初稿连续原句 claim 和疑点 issue。可选 changed 必须在 claim 内。full 使用通用修订提示，paired 使用无用户限定的单段短回顾提示，收到同一份材料，区分当时发生的事和今天重读的感受。pairedPromptHash 用于核对实验版本。若疑点中既有独立的「」直引失配又有其他意见，literal 只传前者，复用 full 提示。同一段随机顺序独立调用两或三次，返回原始 edits 数组，空数组表示未改。实验不运行对读或保存，不把两份稿件拼在一起。
 
 固定初稿和修订稿的取舍对照使用 `judge:YYYY-MM` 或 `judge:YYYY`。在同一 period_draft 中用 text、after 分别传入同一段未经人工修改的两版文字，sources 传入本期原段，corpus_revision 沿用原回执。checks 为 1 至 12 条原诊断，每条含 claim 和 issue，claim 必须能在初稿中逐字定位。informed 组看到原诊断，reader 组先从读者角度检查改稿，不看原诊断。两组用同一对原稿和来源，运行顺序随机，不调用写作，不入正式队列。查看 experiment 下各组的 accepted 和 reasons，编号 0 代表测试段，缺失有效意见记录为对应的 *_error，不能当作拒绝修订。
 
-`fresh:YYYY-MM` 或 `fresh:YYYY` 沿用 period_draft 输入以定位同一批原段。旧稿不发给作者。两次请求共用 experiment.input，随机顺序。current 使用常规月度或短年记写作提示，close 直接从原话入手。各组独立返回结果或 error。只评这些原段的初稿，不运行整篇复核。
+audit 的 `"comparison":"referents"` 沿用 revision 的输入，仅比较 full 和 referents 两次修订。两次请求收到逐字相同的原文、初稿与意见。referents 要求回查代词及各段所指是否相同。回执含 referentsPromptHash。该提示只供实验。
+
+`fresh:YYYY-MM` 或 `fresh:YYYY` 沿用 period_draft 输入以定位同一批原段。旧稿不发给作者。两次请求共用 experiment.input，随机顺序。current 使用常规月度或短年记写作提示。close 在 ends 里分别摘出 quote 和它所说的对象 about，正文只聊一个值得说的差别。experiment.end_matches 与 ends 同序，每项列出能逐字找到该 quote 的所有原段下标，从 0 开始。空列表表示未找到可用原话，多项表示不能仅靠这句区分来源。它不验证 about 是否读对，也不会改动正文。先遮住组名读正文，再和原段核对。用 closePromptHash 区别旧实验，旧版 785b1d163b02 的 ends 是字符串数组。
+
+从构建 8c80c454cf68 起，close 先在 about 里用姓名或“作者”复述原句，再用 caution 记录容易多推断的一步。三者在一次响应中依序生成。先单看正文，再核对 about 是否读准，最后看正文是否犯了 caution 已经指出的错误。caution 只供实验，不用作判分、改稿或用户提示。
+
+inputHash、promptHash、closePromptHash 分别对应实际输入和两套提示的 SHA-256。交换 sources 顺序再测时，核对输入中的编号和日期是否跟随原段。各组独立返回结果或 error。只评这些原段的初稿，不运行整篇复核。
+
+在 `fresh:YYYY` 或 `fresh:YYYY-MM` 的 period_draft 中传 `"comparison":"provenance"` 和两个不同的完整原段。两组共用写作提示。provenance 组多看本期只含前段、只含后段、同时含两段的日记篇数。只按当前样本内的完整行匹配，同一篇里多次出现只计一次，同一天多篇分别计算。查看 provenance_input 和 provenanceInputHash 可复查材料。篇数无法证明事件次数，共现也无法证明两件事前后相接。该实验不修改正式写作输入。
+
+同一 `provenance` 对照传入 3 至 20 条完整原段时，试验组改为提供重复段所在日记的日期。编号从 1 起，按传入原段顺序排列，月和年都只统计本期。日期去重，不给重复段指定唯一事发日期。若日期表为空，两组不具备测量日期作用的条件。两条原段时仍是上面的共现篇数对照。
+
+双段核对的 *_checked 是回执覆盖段数。未完成时，*_partial 单列可定位的发现，不能与完整组混算。周期回执中 editorial_trace.revision 的 requested、returned 分别记录送修和获得有效不同稿的段号，failure 只记录请求或解析错误类别。是否采用另看 comparison。没有修订任务时省略 revision。
 
 在日期后加 `:模型ID` 时，第二组切换为 alternate。两组固定使用 current 的提示、输入和输出预算。仅允许同平台同提供方的另一款官方模型，按两次模型请求计费，不改默认配置。experiment.models、promptHash、inputHash 可用来核对实验条件。
 
@@ -168,6 +203,8 @@ MCP 设置页底部可翻页查看调用记录。桥接使用 `--credentials` �
 树洞复读对照使用 `kind=hollow`、`target="reread:问题"`、`include_model_response=true`。`receipt.hollow` 仍是正常聊天结果。若本轮成功抽读且未降级，另用同一批原段、问题与实际答复调用一次模型，`receipt.reread_trial.response` 是复读原始输出，未经过引用定位。无材料时检查 `skipped`，额外调用异常时检查 `error`。额外输出不替换答复，也不写进正式记录。
 
 树洞写作顺序对照用 `kind=hollow`、`target="citations:问题"`、`include_model_response=true`。抽读后随机顺序重放两次同一请求，见 `receipt.citation_trial`。same 沿用原请求，cite_first 要求先在 citations 摘原话再写 answer。先检查实际返回的 action 和两字段的先后，保留请求继续检索或未遵守顺序的结果并单独注明。两组都不执行后续工具调用，不参与正式回答。先核 ref 与 quote，再对照正文的主语、时间、判断是否有支撑。只抄对引文不能算答对。
+
+树洞普通搜索可查看 `receipt.hollow.trace` 里 route 为 search 的步骤。candidates 是本次检索返回的候选数，duplicate_pages 是摘录和修正均相同、移到后面的日记数，shown_ranks 是送给作者的候选在原排序中的位置，从 1 起。实际引用另看 sources。时间线和限定日期的检索沿用原排序。
 
 树洞日期对照用 `kind=hollow`、`target="dates:问题"`、`include_model_response=true`。有带日期的抽读页时，正常作答后最多增加两次独立重放，顺序见 `receipt.date_trial.order`。same 保留原请求，undated 去掉各页的 date 并同步改写对应的日期说明，保留问题中的时间范围、页序、原段、编号。先检查两组是否都返回 answer，其他动作不执行。对照只用于研究，结果不参与正式回答。
 
@@ -206,3 +243,11 @@ MCP 提供查询和操作接口。持续监控需要调用端轮询或安排定�
 ### 按类别清空分析
 
 先执行 `queue_set_paused(paused=true)`，确认正在执行的任务已结束。写入模式下调用 `analysis_clear`，例如 `{"kinds":["day","month","year","profile"],"confirm":true}`。只允许这四类，按所选类别清空全部结果和对应队列任务，保留忽略标记、日记原文、用户修正与设置。单条删除仍用 `analysis_delete`。清空后保持暂停，按需用 `analysis_refresh_batch` 分批指定目标，再恢复队列。仅需重算时可直接批量刷新。
+
+### 核对当前开发构建
+
+配对后先调用只读工具 `get_state`。新版桥接进程的 `bridge_status` 也会在连接有效时返回同一组字段。
+
+- `appStartedAt` 为应用进入 main 的 UTC 时间，重新加载会更新，断线重连保持不变。
+- `builtAt` 为 Web 编译开始的 UTC 时间，`buildId` 为本次构建的独立标识。使用 `tool/build_web.ps1` 构建时会输出这两个值，发布后请核对 ID。仅刷新旧版也会更新启动时间。
+- 未注入构建信息或桥接尚未连接时，对应字段为 null。更新 Python 脚本后需重启桥接进程才能在 bridge_status 看到新增字段。

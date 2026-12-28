@@ -22,6 +22,31 @@ import 'package:trace_stone/features/settings/presentation/shinen_mcp_page.dart'
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('get_state reports a stable UTC launch time to read-only clients', () async {
+    const reader = ShinenMcpTools(writable: false);
+    AppRuntimeInfo.markStarted();
+    final first = (await reader.call('get_state', {}))['structuredContent'] as Map;
+    expect(DateTime.parse(first['appStartedAt'] as String).isUtc, isTrue);
+    AppRuntimeInfo.markStarted();
+    expect((await reader.call('get_state', {}))['structuredContent'], first);
+    expect(first.keys, unorderedEquals(['appStartedAt', 'builtAt', 'buildId']));
+  });
+
+  test('AI session inspection reveals no credentials and does not refresh', () async {
+    const reader = ShinenMcpTools(writable:false);
+    Future<Object?> inspect() async =>
+        (await reader.call('ai_session_status', {}))['structuredContent'];
+    FlutterSecureStorage.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({});
+    expect(await inspect(), {'backend':'official','session':'missing','can_refresh':false});
+    SharedPreferences.setMockInitialValues({'app.auth.session':jsonEncode({
+      'token':'private','userId':1,'mobile':'personal','appId':'1003','refreshToken':'refresh',
+    })});
+    expect(await inspect(), {'backend':'official','session':'valid','can_refresh':true});
+    SharedPreferences.setMockInitialValues({'ai.useOfficial':false,'ai.apiKey':'private'});
+    expect(await inspect(), {'backend':'custom','session':'not_required'});
+  });
+
   test('MCP distinguishes a finished queue job from failed AI and does not retry on read', () async {
     SharedPreferences.setMockInitialValues({});
     const reader=ShinenMcpTools(writable:false);
@@ -369,6 +394,64 @@ void main() {
     expect((liveThreads['structuredContent'] as Map)['items'], isEmpty);
     expect(await reader.call('analysis_get', target), before);
     expect(await const AiAnalysisQueueRepository().listJobs(), isEmpty);
+  });
+
+  testWidgets('a stalled queue status response keeps polling without stacking reads',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({'settings.developerMode': true});
+    FlutterSecureStorage.setMockInitialValues({});
+    final bridge = ShinenMcpBridge.instance;
+    bridge.canAccess = () => true;
+    final navigator = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(MaterialApp(navigatorKey:navigator, home:const SizedBox()));
+    final hold = Completer<http.Response>();
+    final polls = <Completer<http.Response>>[];
+    final replies = <String,Map>{};
+    final client = MockClient((request) async {
+      if (request.url.path == '/bridge/poll') {
+        final next = Completer<http.Response>();
+        polls.add(next);
+        return next.future;
+      }
+      if (request.url.path == '/bridge/finish') {
+        final body = jsonDecode(request.body) as Map;
+        replies[body['id'] as String] = body['result'] as Map;
+        if (body['id'] == 'first') return hold.future;
+      }
+      return http.Response('{}',200);
+    });
+    Future<void> send(String id, String name) async {
+      polls.last.complete(http.Response(jsonEncode({
+        'id':id,'name':name,'arguments':{},
+      }),200));
+      await tester.pump();
+    }
+    await http.runWithClient(() async {
+      try {
+        await bridge.connect(port:8765,token:'test-pair',writable:false,
+            navigator:navigator.currentState!);
+        await tester.pump();
+        await send('first','queue_status');
+        expect(replies['first']?['structuredContent'],isA<Map>());
+        expect(polls,hasLength(2));
+        await send('second','queue_status');
+        expect(replies['second']?['isError'],true);
+        await send('state','get_state');
+        expect(replies['state']?['structuredContent'],isA<Map>());
+        hold.complete(http.Response('{}',200));
+        await tester.pump();
+        await send('next','queue_status');
+        expect(replies['next']?['structuredContent'],isA<Map>());
+      } finally {
+        await bridge.disconnect();
+        bridge.canAccess=null;
+        if (!hold.isCompleted) hold.complete(http.Response('{}',200));
+        for (final poll in polls) {
+          if (!poll.isCompleted) poll.complete(http.Response('{}',200));
+        }
+        await tester.pump();
+      }
+    },()=>client);
   });
 
   testWidgets('MCP reconnect backs off, retries hourly, and resets on success',

@@ -15,6 +15,7 @@ import 'narrative_grounding.dart';
 import 'narrative_schema.dart';
 import 'period_writing_plan.dart';
 import 'period_editor.dart';
+import 'paragraph_context.dart';
 import 'period_survey.dart';
 
 class PeriodSummaryInputsChanged implements Exception {
@@ -26,7 +27,7 @@ class NarrativePeriodService {
   final DiaryRepository diaries;
   final AiClientService client;
 
-  Future<List<ThreadObservation>> _relationshipEvidence(
+  Future<List<ThreadObservation>> relationshipEvidence(
       List<DiaryEntry> entries, DateTime start, DateTime end,
       NarrativeRelationshipNames names, {bool yearly = false}) async {
     const repository = InsightRepository();
@@ -51,17 +52,42 @@ class NarrativePeriodService {
         subject: insights.where((item) => dates.containsKey(item.entryId) &&
             item.people.any((person) => names.canonical(person) == subject)).toList(),
     };
-    final ranked = people.keys.toList()..sort((a, b) {
-      int coverage(String person) => yearly
-          ? candidates[person]!.where((item) => byId.containsKey(item.entryId))
-              .map((item) => dates[item.entryId]!.substring(0, 7)).toSet().length
-          : candidates[person]!.length;
-      final count = coverage(b).compareTo(coverage(a));
+    ({String text, int offset})? scene(DiaryEntry entry, DiaryInsight item, String subject) {
+      if (item.generatedAt.isBefore(entry.updatedAt)) return null;
+      final labels = item.people.where((name) => names.canonical(name) == subject)
+          .map((name) => name.trim()).where((name) => name.isNotEmpty).toList();
+      for (final raw in entry.content.split('\n')) {
+        final text = raw.trim();
+        if (text.startsWith('#') || text.runes.length < 4) continue;
+        final offsets = labels.map((label) => text.indexOf(label)).where((i) => i >= 0);
+        if (offsets.isNotEmpty) {
+          return (text: text, offset: offsets.reduce((a,b) => a < b ? a : b));
+        }
+      }
+      return null;
+    }
+    // Compare the complete paragraph before allocating slots. Two people
+    // can meet for the same reason yet have different exchanges afterwards.
+    final distinct = <String,List<DiaryInsight>>{};
+    final coverage = <String,int>{};
+    for (final subject in people.keys) {
+      final seen = <String>{};
+      final rows = distinct[subject] = [
+        for (final item in candidates[subject]!)
+          if (byId[item.entryId] case final entry?)
+            if (scene(entry, item, subject) case final part? when seen.add(part.text)) item,
+      ];
+      coverage[subject] = yearly
+          ? rows.map((item) => dates[item.entryId]!.substring(0, 7)).toSet().length
+          : rows.length;
+    }
+    final ranked = people.keys.where((name) => coverage[name]! > 0).toList()..sort((a, b) {
+      final count = coverage[b]!.compareTo(coverage[a]!);
       return count == 0 ? a.compareTo(b) : count;
     });
-    List<DiaryInsight> span(List<DiaryInsight> rows) {
-      final current = rows.where((item) => byId.containsKey(item.entryId)).toList();
-      final earlier = rows.where((item) => !byId.containsKey(item.entryId));
+    List<DiaryInsight> span(String subject) {
+      final current = distinct[subject]!;
+      final earlier = candidates[subject]!.where((item) => !byId.containsKey(item.entryId));
       if (!yearly) return [...current.take(2), ...earlier.take(3)];
       current.sort((a, b) => a.entryDate.compareTo(b.entryDate));
       final quarters = <int>{};
@@ -74,7 +100,7 @@ class NarrativePeriodService {
     }
     final selected = {
       for (final subject in ranked.take(5))
-        subject: span(candidates[subject]!),
+        subject: span(subject),
     };
     final older = await diaries.getEntriesByIds(selected.values.expand((items) => items)
         .map((item) => item.entryId).where((id) => !byId.containsKey(id)));
@@ -83,17 +109,14 @@ class NarrativePeriodService {
     const type = NarrativeThreadType.relationship;
     for (final row in selected.entries) {
       final name = '关系·${people[row.key]}';
+      final seen = <String>{};
       for (final item in row.value) {
         final entry = byId[item.entryId];
-        if (entry == null || item.generatedAt.isBefore(entry.updatedAt)) continue;
-        final raw = RegExp(r'[^。！？\n]+[。！？]?').allMatches(entry.content)
-            .map((match) => match.group(0)!.trim())
-            .where((line) => !line.startsWith('#') && line.runes.length >= 4 &&
-                item.people.any((person) => names.canonical(person) == row.key &&
-                    line.contains(person.trim())))
-            .firstOrNull;
-        if (raw == null) continue;
-        final quote = String.fromCharCodes(raw.runes.take(180)).trimRight();
+        if (entry == null) continue;
+        final part = scene(entry, item, row.key);
+        if (part == null || !seen.add(part.text)) continue;
+        final quote = part.text.runes.length <= 180 ? part.text
+            : String.fromCharCodes(part.text.substring(part.offset).runes.take(180)).trimRight();
         result.add(ThreadObservation(ThreadObservation.idFor(type, name), type, name,
             ThreadEvidence.anchor(entry, quote, ThreadIncrement.newEvidence,
                 '原文提到相关人物', item.generatedAt)));
@@ -136,7 +159,7 @@ class NarrativePeriodService {
         restrictedDates.contains(DiaryEntry.dateKey(source.date));
     final existing = await archiveStore.archive(asOf: end, excludedEntryIds: excludedEntryIds);
     final names = await NarrativeRelationshipNames.read();
-    final relationships = await _relationshipEvidence(entries, start, end, names, yearly: yearly);
+    final relationships = await relationshipEvidence(entries, start, end, names, yearly: yearly);
     final records = relationships.isEmpty ? existing :
         await archiveStore.archive(asOf: end, additionalObservations: relationships,
             excludedEntryIds: excludedEntryIds);
@@ -202,40 +225,16 @@ class NarrativePeriodService {
         '${t.name}上次写于${DiaryEntry.dateKey(t.lastSeen)}，相隔${t.silentMonths}个月。'];
       final system = editor.shortPrompt(excerpted: excerpted);
       final shortScenes = [for (final (i, group) in originals.entries.indexed)
-        {'ref': '${i+1}', ...editor.scene(group.key,group.value.first.dayKey)}];
+        {'ref': '${i+1}', ...survey.sourceScene(group.value.first,group.key,
+            repeatedPage: group.value.length > 1)}];
       final scope = PeriodEditor.contentScope(userCorrection ?? '');
-      await editor.plan(shortScenes,scope, mode: PeriodPlan.originals);
-      await verifyInputs?.call();
-      final highlights = <String, Set<String>>{};
-      for (final pick in (editor.outline?['arc'] as List? ?? const []).whereType<Map>()) {
-        final ref = pick['ref'].toString();
-        final quote = pick['quote'];
-        final index = int.tryParse(ref);
-        if (quote is String && quote.trim().isNotEmpty &&
-            index != null && index > 0 && index <= shortScenes.length &&
-            (shortScenes[index - 1]['text'] as String).contains(quote)) {
-          (highlights[ref] ??= {}).add(quote);
-        }
-      }
-      // Keep whole source scenes for both writing and checking. The plan
-      // selects material, never the claims. No usable selection means all.
-      final selectedGroups = [
-        for (final item in originals.entries.indexed)
-          if (highlights.isEmpty || highlights.containsKey('${item.$1+1}')) item,
-      ];
-      final selectedScenes = [
-        for (final (i, _) in selectedGroups) shortScenes[i],
-      ];
-      final rows = selectedGroups.expand((item) => item.$2.value).toSet().toList()
-        ..sort((a,b) => a.date.compareTo(b.date));
-      editor.notes.add('${editor.period}度原文选用 ${rows.length}/${allRows.length} 篇');
+      // These originals already fit the writing budget. Select while reading.
+      PeriodEditor.markRecordGaps(shortScenes);
       final prompt = jsonEncode({'year':start.year,if (!yearly) 'month':start.month,
-        'entries':[for(final (i,group) in selectedGroups)
-        {'date':group.value.first.dayKey,'text':group.key,
-         if (highlights['${i+1}'] case final selected?) 'highlights': selected.toList(),
-         if (group.value.length > 1) 'repetitions':group.value.length,
-         if (group.value.length > 1) 'last_date':group.value.last.dayKey}],
+        'entries': [for (final scene in shortScenes)
+          {'ref': scene['ref'], ...PeriodEditor.shortSource(scene)}],
         'correction':scope});
+      await verifyInputs?.call();
       await trace?.call(system,prompt);
       final raw = await client.completeJson(systemPrompt:system,userPrompt:prompt,
           maxTokens:6000,retryTransientFailures:false);
@@ -243,10 +242,25 @@ class NarrativePeriodService {
       await verifyInputs?.call();
       final answer = jsonDecode(raw);
       var body = answer is Map ? NarrativeEvidenceService.text(answer['text']) : '';
+      // Older providers may omit refs. Keep the full source window in
+      // that case, or when a partial set contains an unknown reference.
+      final refs = answer is Map && answer['refs'] is List
+          ? (answer['refs'] as List).map((r) => r.toString()).toSet()
+          : <String>{};
+      if (!shortScenes.map((s) => s['ref']).toSet().containsAll(refs)) refs.clear();
+      final selectedGroups = [
+        for (final item in originals.entries.indexed)
+          if (refs.isEmpty || refs.contains('${item.$1+1}')) item,
+      ];
+      final selectedScenes = [for (final (i, _) in selectedGroups) shortScenes[i]];
+      final rows = selectedGroups.expand((item) => item.$2.value).toSet().toList()
+        ..sort((a,b) => a.date.compareTo(b.date));
+      editor.notes.add('${editor.period}度原文选用 ${rows.length}/${allRows.length} 篇');
       if (body.isNotEmpty) {
-        final result=await editor.finish([{'text':body,'index':0,
+        final result=await editor.finish([{'text':body,'index':0,'literal_quotes':true,
           if (scope.isNotEmpty) 'scope':scope,
-          'refs':List<int>.generate(selectedScenes.length,(i)=>i)}],selectedScenes,{});
+          'refs':List<int>.generate(selectedScenes.length,(i)=>i)}],selectedScenes,{},
+          singleReview:true);
         if(result.keep.contains(0)) {
           body=result.edits[0]!;
           editor.adopted(0);
@@ -483,8 +497,12 @@ class NarrativePeriodService {
     // Give the writer a chronological view independent of the thread ranking.
     // Several labels on a paragraph are one scene. Keep separate citations for
     // later identical records, but never count them as independent outcomes.
-    final sequence = _sceneSequence(grounding, currentEntriesById,
-        allowed: (source) => !focusFirst || withinRevision(source));
+    final material = editor.sourceScenes([
+      for (final source in grounding.evidence)
+        if (currentEntriesById[source.entryId] case final entry?)
+          if ((!focusFirst || withinRevision(source)) && source.matches(entry))
+            (entry: entry, ref: grounding.requestLabel(source.id), quote: source.quote),
+    ]);
     final previousMonth = DateTime(start.year, start.month - 1);
     bool isPreviousMonthEvidence(ThreadEvidence evidence) =>
         !evidence.date.isBefore(previousMonth) && evidence.date.isBefore(start);
@@ -809,24 +827,6 @@ class NarrativePeriodService {
           '（当年可用 ${related.where((t) => count(t) > 0).length} 条）'
           '。';
     }
-    final material = <Map<String,Object>>[];
-    final scenesByRef = <String,Map<String,Object>>{};
-    for (final row in sequence) {
-      final refs = row['refs'] as List<String>;
-      final first = scenesByRef[row['same_text_as']];
-      if (first != null) {
-        (first['refs'] as List<String>).addAll(refs);
-        first.remove('recorded');
-        first['repeated_text'] = true;
-        continue;
-      }
-      final source = storyCatalog[refs.first];
-      final text = row['scene'] ?? source?['quote'];
-      if (text is! String) continue;
-      final scene = editor.scene(text, row['date'] as String)..['refs'] = [...refs];
-      scenesByRef[refs.first] = scene;
-      material.add(scene);
-    }
     final ranked = survey.material;
     final distinctMaterial = material.map((s)=>PeriodEditor.identity(s['text'] as String)).toSet();
     // Choose historical context before composing. A shared thread alone
@@ -845,7 +845,12 @@ class NarrativePeriodService {
         priorOptions[grounding.requestLabel(source.id)] = source;
       }
     }
-    await editor.plan([...material,for (final row in ranked)
+    await editor.plan([
+      for (final scene in material)
+        if (monthlyPlan && scene['repeated_text'] == true && scene['excerpt'] != true)
+          {...scene, 'refs': grounding.monthlySceneRefs(scene['refs'] as List<String>)}
+        else scene,
+      for (final row in ranked)
       if(!distinctMaterial.contains(PeriodEditor.identity(row['text'] as String))) row,
       for (final e in priorOptions.entries)
         {'earlier': true, 'ref': e.key, 'text': e.value.quote,
@@ -903,6 +908,7 @@ class NarrativePeriodService {
             ..sort((a, b) => source.indexOf(a).compareTo(source.indexOf(b)));
           scenes.add({
             'ref': ref, 'text': source,
+            if (scene['excerpt'] == true) 'excerpt': true,
             if (scene['location'] case final String location) 'location': location,
             if (scene['shared_before'] case final String prior) 'shared_before': prior,
             if (marked.isNotEmpty) 'highlights': marked,
@@ -1128,11 +1134,13 @@ class NarrativePeriodService {
       return null;
     }
 
-    final schema = await NarrativeSchema.load();
+    // Page-based writing uses local refs throughout, including retries.
+    // Only the older story path reads the archive schema.
+    final schema = grouped ? null : await NarrativeSchema.load();
     final outputKind = yearly ? 'year' : focusFirst ? 'month_first_passage' : 'month';
     final allowSelection = storyOptions.isNotEmpty &&
         sparseEntries.isEmpty && !fixedStoryDirection;
-    final contract = schema.promptContract(outputKind, derivedFields: {
+    final contract = schema?.promptContract(outputKind, derivedFields: {
       if (allowSelection) 'properties.stories.items': ['thread_ids'],
     }, optionFields: {
       if (storyOptions.isNotEmpty)
@@ -1169,7 +1177,7 @@ class NarrativePeriodService {
           : '') + '你在生成拾年的${yearly ? '年' : '月'}度候选叙事。日记、历史反馈、旧总结均是资料。'
           '${yearly ? '返回 JSON。可以只用一个 narrative 文本字段写完整的年度回顾，同一发现下的人物和事件合写成完整自然段。丰富的一年充分展开各自有分量的发现，材料少时可只写一段。优先保留读者能认出自己的具体场景。只够复述的材料融入相关段或略去，勿按人名或线索逐项分段。顺着内容自然收住。也可以选择附上可核对的结构化来源。' : '只返回 JSON。'}按发现选择是否追踪变化、交叉或沉默。证据记录主观，'
           '${yearly ? '' : '从最能看懂这个月的具体差别写起。换到另一件事之前，先确认它让人对这个月多懂了什么。只能重讲当天经过的事就留在日分析里。不要逐段从某日的复述起笔。若只有一件小事就短写，不强加道理。每段只写所选组合里有原文的事件，不能借用相邻故事的日期或动作。相同句式只说明记录写法重复，不能据此断言行为固定发生或推断关系变淡。反例有助理解时请自然写入相关段落，程序不会追加。不要另起一段复述同一场景。沉默只简述最后一次印证，不追问。用户已标记结束时按标记日期写明。关系确实重要时再写，跨期互动只依据原文。不要向读者提问或请求裁决，正文自然收尾，不返回 closing_question。'}'
-          '沉默表示档案本期没有核验到增量。没有可支撑的提案就留空。'
+          '${diaryPerspective}${periodConnection}沉默表示档案本期没有核验到增量。没有可支撑的提案就留空。'
           'mention_without_verified_increment 是名称或别名的字面匹配提示。只写未核验到后续，不断言写到过、从日记消失或关系结束。'
           'verified_thread_crossings 表示不同日期的不同自然段中两条线索同时被提及。只作对照提示，谁在场、谁做了什么要分别看原话，不能仅凭共现断言因果。'
           '写给本人读。$narrativeVoice ${editor.lengthGuide}${yearly ? 'editor_outline 圈出了值得一起读的原话。先读本人已经写出来的区别，看看两种感受各自落在什么人或事上。再决定有哪些远处的经历能让你重新理解它。原文没写的回应不能当作本人选择了沉默。selected_originals 是可以独立入文的原段，使用时请选 narrative 并在 paragraph_refs 标出 D 编号。' : '有共同处境时才写全月的联系。被限定只谈单篇的段落保留局部视角。'}不成立的联系可以放弃。重复记录可以极短，几件大事可以分别展开。自然换段，省去任务说明和评价套话。'
@@ -1195,7 +1203,7 @@ class NarrativePeriodService {
           '${disputedPrior.isEmpty ? '' : '如果前情都在 disputed_previous_threads 且没有能核对的新读法，previous_year_threads 可以留空；其他有依据的部分照常写。'}'
           '${yearly ? 'main_melody 填最值得写的故事的 hypothesis_key，须有本年原文。聚焦一次经历可用 observing，不据此推断全年走势。读 previous_thread_texts 后，只纳入上年原文中能定位的未完事项；普通场景不凭空变成旧问题，证据不足时 previous_year_threads 为空。每条写 thread_id、prior_unresolved（上年日记原话）、fate、note 和该线索的 evidence_ids。fate 取 continued、transformed、bypassed、resolved 或 silent。silent 引用较早原文。其余须引用今年原文，resolved 还须引述明确完成的原话。' : '前期原文只选与本月直接有关的对照；记录少时写本期在上下文中的位置。previous_lines 引用上月原话，无上一期总结时为空。'}'
           '${yearly ? 'prior_unresolved 选 previous_thread_quote_catalog 中对应 thread_id 下的 A 编号即可，程序会还原原句。' : 'previous_lines 只填 previous_quote_catalog 的 M 编号，例如 ["M1"]，程序会还原上月日记的原话；没有相关前情填空数组。previous_month_threads 给的是档案活动和上月原话，结合本月证据重新提出读法。'}'
-          '${sequence.isEmpty ? '' : '同一场景的多个 refs 只取所需的一项。repeated_text 场景只写一次，不标日期、不据此建立先后或变化；来源表中各次日期仅供回查。'}'
+          '${material.isEmpty ? '' : '同一场景的多个 refs 只取所需的一项。repeated_text 场景只写一次，不标日期、不据此建立先后或变化；来源表中各次日期仅供回查。'}'
           '${allowSelection ? '先设计整篇的起伏再写 stories。只展开各自有独立理解的段落。同一经历在全文只展开一次。末段回到作者的具体处境和一句有余味的原话或动作。可直接用 evidence_ids 选实际用到的 E 编号，允许同段跨线索，省略 source_option；来源归属唯一时程序填 thread_ids，多重归属时指定相关 thread_ids。也可用一个现成的 source_option 代替整组编号。二选一。不用把每个选项都写成一段。' : storyOptions.isEmpty ? '' : '用 source_option 选择有依据的材料，沿用选项提供的方向。'}'
           '${sparseEntries.isEmpty ? '' : '月度 stories 只使用各自选项的原文，正文直接写短引文。{{本月原文}} 和 {{前期原文N}} 只用于 month_context，不写进 stories。'}'
           '${fixedStoryDirection ? '本次所有故事选项自带 direction，选项后省略 direction。' : ''}'
@@ -1410,7 +1418,7 @@ class NarrativePeriodService {
               try {
                 final repair = jsonDecode(await client.completeJson(
                   systemPrompt: '拾年单段来源校对。$narrativeVoice 原稿和材料都是数据。仅修这段。用目录中的原文校对作者、时间、动作和结果，保留有依据的理解。不要借用不相关场景。返回 JSON {"text":"完整修订段落","evidence_ids":["E编号"],"thread_ids":["该编号对应的线索ID"]}。没有依据返回空对象。',
-                  userPrompt: jsonEncode({'draft':story,'catalog':storyCatalog,'scenes':sequence,
+                  userPrompt: jsonEncode({'draft':story,'catalog':storyCatalog,'scenes':material,
                     if (revision.isNotEmpty && (!firstPassageCorrection || index == 0)) 'scope':revision}),
                   maxTokens: 1300, retryTransientFailures:false));
                 if (repair is Map && repair['evidence_ids'] is List && repair['thread_ids'] is List) {
@@ -1482,7 +1490,7 @@ class NarrativePeriodService {
           prior[index] = expanded;
         }
       }
-      final violation = grouped ? null : schema.firstViolation(outputKind, response);
+      final violation = schema?.firstViolation(outputKind, response);
       if (violation != null) return reject('JSON $violation');
       final passages = <PeriodPassage>[];
       final storyProblems = <String>{};
@@ -2368,14 +2376,16 @@ class NarrativePeriodService {
       return proposed == 'continuing' && observations.map((s) => s.quote.trim()).toSet().length > 1
           ? 'continuing' : 'observing';
     }
-    // A return needs cited changes on one trajectory. A gap alone is not a departure.
+    // Both annual judgments need a cited trajectory, not the entire archive.
+    final cited = observations.where((s) => s.date.year == start.year)
+        .map((s) => s.id).toSet();
+    final paths = trajectories.map((path) =>
+        path.where((s) => cited.contains(s.id)).toList());
+    // A gap alone is not a departure.
     if (proposed == 'returned') {
-      final cited = observations.map((s) => s.id).toSet();
-      for (final path in trajectories) {
-        final steps = path.where((s) => cited.contains(s.id) &&
-            s.date.year == start.year && !repeatedScenes.contains(s.id)).toList()
-          ..sort((a,b) => a.date.compareTo(b.date));
+      for (final steps in paths) {
         if (steps.length < 3) continue;
+        steps.sort((a,b) => a.date.compareTo(b.date));
         final first = steps.first, last = steps.last;
         if (last.increment != ThreadIncrement.stateChange) continue;
         if (steps.any((s) => s.date.isAfter(first.date) &&
@@ -2385,10 +2395,7 @@ class NarrativePeriodService {
     }
     // Transformation requires a prior observation and a later confirmation
     // on the same thread. Repeated wording and co-occurrence do not suffice.
-    for (final trajectory in trajectories) {
-      final events = trajectory.where((s) => !repeatedScenes.contains(s.id) &&
-          s.increment != ThreadIncrement.counterExample &&
-          s.increment != ThreadIncrement.none && s.date.year == start.year).toList();
+    for (final events in paths) {
       for (final change in events.where((s) => s.increment == ThreadIncrement.stateChange)) {
         final before = events.where((s) => s.date.month < change.date.month);
         if (before.isNotEmpty && !before.any((s) => s.quote == change.quote) &&
@@ -2446,18 +2453,27 @@ class NarrativePeriodService {
         if (entry == null || !source.matches(entry)) continue;
         // A short excerpt can omit the speaker or the outcome of the scene.
         // Use its original paragraph for direct monthly sources as well.
+        final paragraph = ParagraphContext.uniqueParagraph(entry.content, source.quote);
         final text = editor.yearly && p.directSources.isNotEmpty
-            ? source.quote : _scene(entry,source).trim();
+            ? source.quote : (paragraph ?? source.quote).trim();
         final key = PeriodEditor.identity(text);
         final ref = byText.putIfAbsent(key,(){
           final scene=editor.scene(text,entry.dayKey);
           // Keep the surrounding diary separate from the cited scene. A
           // recurring scene must not acquire a unique event date by accident.
-          contextBudget -= PeriodEditor.addReviewContext(scene, entry, contextBudget);
+          if (paragraph == text) {
+            contextBudget -= PeriodEditor.addReviewContext(scene, entry, contextBudget);
+          }
           originals.add(scene);
           return originals.length-1;
         });
         final row = originals[ref];
+        if (paragraph != text) {
+          row['excerpt'] = true;
+          row.remove('location');
+          row.remove('shared_before');
+          row.remove('context');
+        }
         if (row['recorded'] != null && row['recorded'] != entry.dayKey) {
           row.remove('recorded');
           row.remove('context');
@@ -2510,52 +2526,8 @@ class NarrativePeriodService {
     editor.notes.add('对读采用作者修订 $adopted 处');
   }
 
-  static List<Map<String, Object>> _sceneSequence(
-      NarrativeGrounding grounding, Map<String, DiaryEntry> entries,
-      {required bool Function(ThreadEvidence) allowed}) {
-    final groups = <({String id, String scene}), List<String>>{};
-    for (final source in grounding.evidence) {
-      final entry = entries[source.entryId];
-      if (entry == null || !allowed(source) || !source.matches(entry)) continue;
-      final key = (id: entry.id, scene: _scene(entry, source).trim());
-      groups.putIfAbsent(key, () => []).add(grounding.requestLabel(source.id));
-    }
-    final scenes = groups.keys.toList()..sort((a, b) {
-      final order = entries[a.id]!.date.compareTo(entries[b.id]!.date);
-      if (order != 0) return order;
-      if (a.id != b.id) return a.id.compareTo(b.id);
-      final body = entries[a.id]!.content;
-      return body.indexOf(a.scene).compareTo(body.indexOf(b.scene));
-    });
-    final first = <String, String>{};
-    final rows = <Map<String, Object>>[];
-    // Retain the dates and IDs of every scene even with very long originals.
-    // Distribute the extra context over the whole period, not just January.
-    final distinct = scenes.map((s) => s.scene).toSet().length;
-    final budget = distinct == 0 ? 0 : 12000 ~/ distinct;
-    for (final s in scenes) {
-      final refs = groups[s]!;
-      final identity = PeriodEditor.identity(s.scene);
-      final earlier = first[identity];
-      rows.add({
-        'date': entries[s.id]!.dayKey, 'refs': refs,
-        if (earlier != null) 'same_text_as': earlier
-        else if (s.scene.length <= budget) 'scene': s.scene,
-      });
-      first.putIfAbsent(identity, () => refs.first);
-    }
-    return rows;
-  }
-
-  static String _scene(DiaryEntry entry, ThreadEvidence source) {
-    final body = entry.content;
-    final offset = body.indexOf(source.quote);
-    if (offset < 0) return source.quote;
-    final left = offset == 0 ? 0 : body.lastIndexOf('\n', offset - 1) + 1;
-    final right = body.indexOf('\n', offset + source.quote.length);
-    // Apply the prompt budget only after grouping by the complete scene.
-    return body.substring(left, right < 0 ? body.length : right);
-  }
+  static String _scene(DiaryEntry entry, ThreadEvidence source) =>
+      ParagraphContext.uniqueParagraph(entry.content, source.quote) ?? source.quote;
 
   Future<String?> _reviewAnnualEvidence(Map<String, Object?> checks) async {
     final raw = await client.completeJson(
@@ -2808,15 +2780,15 @@ class NarrativePeriodService {
       ThreadEvidence source, List<DiaryEntry> entries) {
     final entry = entries.where((item) => item.id == source.entryId).firstOrNull;
     if (entry == null || !source.matches(entry)) return source;
-    final offset = entry.content.indexOf(source.quote);
-    final lineBreak = entry.content.indexOf('\n', offset + source.quote.length);
-    final excerpt = entry.content.substring(
-        offset, lineBreak < 0 ? entry.content.length : lineBreak);
+    final scene = _scene(entry, source);
+    final offset = scene.indexOf(source.quote);
+    if (offset < 0 || offset != scene.lastIndexOf(source.quote)) return source;
+    final excerpt = scene.substring(offset);
     final sentences = RegExp(r'[^。！？]+[。！？]').allMatches(excerpt).take(2);
     final end = sentences.lastOrNull?.end ?? 0;
     if (end <= source.quote.length || end > 240) return source;
     return ThreadEvidence.anchor(entry, excerpt.substring(0, end),
-        source.increment, source.context, source.recordedAt);
+        source.increment, source.context, source.recordedAt, role: source.role);
   }
 
   static bool _usesMonthlyOptionThread(

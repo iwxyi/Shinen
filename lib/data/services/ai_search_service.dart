@@ -401,6 +401,11 @@ class AiSearchService {
     AiSearchMatch? nearby;
     final candidateBudget = _keywordCandidateBudget(limit);
     final sources = <_SearchSource>[];
+    // The tokenizer emits whole runs and bigrams. Check longer query
+    // phrases against the diary itself, including text omitted by a summary.
+    final phrases = onlyDiaryIds == null ? const <String>[] :
+        queryTokens.where((term) => term.length > 2).toList();
+    final literalHits = <String, List<String>>{};
     Future<void> flushSources() async {
       if (sources.isEmpty) return;
       final tokens =
@@ -409,10 +414,14 @@ class AiSearchService {
         final match = _matchSource(
             queryTokens: queryTokens,
             source: source,
-            precomputedTokens: tokens[index].toSet());
+            precomputedTokens: {
+              ...tokens[index],
+              if (source.sourceType != 'segment') ...?literalHits[source.entryId],
+            });
         if (match != null) matches.add(match);
       }
       sources.clear();
+      literalHits.clear();
     }
 
     await for (final page
@@ -420,6 +429,10 @@ class AiSearchService {
       diagnostics.keywordPages++;
       diagnostics.keywordEntriesScanned += page.length;
       for (final entry in page) {
+        if (phrases.isNotEmpty) {
+          final body = entry.content.toLowerCase();
+          literalHits[entry.id] = phrases.where(body.contains).toList();
+        }
         if (proximity != null) {
           final span = _nearbyExcerpt(entry.content, proximity);
           if (span != null && (nearby == null || span.length < nearby.summary.length)) {

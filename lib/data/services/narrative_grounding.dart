@@ -61,6 +61,20 @@ class NarrativeGrounding {
 
   String requestLabel(String evidenceId) => _labels[evidenceId] ?? evidenceId;
 
+  /// Called for one repeated paragraph at a time. Only the planner sees
+  /// fewer labels. Keep every dated certificate available for verification.
+  List<String> monthlySceneRefs(List<String> refs) {
+    final seen = <Record>{};
+    return refs.where((ref) {
+      final owners = _certificates[canonicalEvidenceId(ref)];
+      if (owners == null || owners.length != 1) return true;
+      final cert = owners.values.single;
+      final source = cert.evidence;
+      return seen.add((owners.keys.single, cert.stage, cert.validity,
+          source.increment, source.role, source.quote));
+    }).toList();
+  }
+
   Iterable<ThreadEvidence> evidenceForThread(String id) sync* {
     for (final references in _certificates.values) {
       if (references[id] case final member?) yield member.evidence;
@@ -168,6 +182,9 @@ class NarrativeGrounding {
     if (deep && !_hasDistinctStagesOnDifferentDays(references)) return null;
     return [for (final item in references) item.first.evidence];
   }
+
+  bool get spansStagesAndDays => _hasDistinctStagesOnDifferentDays(
+      [for (final row in _certificates.values) row.values.toList()]);
 
   static bool _hasDistinctStagesOnDifferentDays(
       List<List<EvidenceCertificate>> references) {

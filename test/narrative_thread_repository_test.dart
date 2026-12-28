@@ -16,6 +16,7 @@ import 'package:trace_stone/data/repositories/memory_repository.dart';
 import 'package:trace_stone/data/services/narrative_evidence_service.dart';
 import 'package:trace_stone/data/services/narrative_grounding.dart';
 import 'package:trace_stone/data/services/period_editor.dart';
+import 'package:trace_stone/data/services/paragraph_context.dart';
 import 'package:trace_stone/data/services/period_survey.dart';
 import 'package:trace_stone/data/services/narrative_companion_service.dart';
 import 'package:trace_stone/data/services/companion_answer_service.dart';
@@ -122,6 +123,26 @@ void main() {
     expect(await linked(), isTrue);
     entries.remove(left.last.entryId);
     expect(reusable(4, 5), isFalse);
+  });
+
+  test('monthly repeated scene keeps distinct evidence and all archived dates', () {
+    EvidenceCertificate source(int day, {ThreadIncrement change = ThreadIncrement.newEvidence,
+        ThreadStage stage = ThreadStage.active, String quote = '我去等她。'}) {
+      final e = entry('copy-$day', DateTime(2025, 1, day), text:'我去等她。她没来。');
+      return EvidenceCertificate(ThreadEvidence.anchor(e, quote, change, '', e.date),
+          stage, EvidenceValidity.valid);
+    }
+    final chain = [source(1), source(2), source(3, change:ThreadIncrement.counterExample),
+      source(4, stage:ThreadStage.turning), source(5, quote:'她没来。')];
+    final archive = NarrativeGrounding([
+      NarrativeThread(id:id, type:type, name:name, stage:ThreadStage.active,
+        stateSince:chain.first.evidence.date, chain:chain, silentMonths:0,
+        crossThreads:const {}, verdicts:const []),
+    ]);
+    final refs = chain.map((c) => archive.requestLabel(c.evidence.id)).toList();
+    expect(archive.monthlySceneRefs(refs), [refs.first, ...refs.skip(2)]);
+    expect(archive.monthlySceneRefs([refs[1]]), [refs[1]]);
+    expect(archive.evidence, hasLength(5));
   });
 
   test('portrait reserves space for an independent outcome before limiting sources', () {
@@ -1224,6 +1245,132 @@ void main() {
     expect(await compare(), isEmpty);
   });
 
+  test('a shared quote never inherits the outcome of the first match', () {
+    const quote = '她没来。';
+    const first = '上午她没来。后来赶到了。';
+    const second = '下午她没来。我们改了日期。';
+    for (final body in ['$first\n$second', '$second\r\n$first']) {
+      expect(ParagraphContext.uniqueParagraph(body, quote), isNull);
+      expect(ParagraphContext.uniqueParagraph(body, '上午她没来。'), first);
+    }
+    expect(ParagraphContext.uniqueParagraph('$first\n$first', quote), first);
+    expect(ParagraphContext.uniqueParagraph(first, '没写过'), isNull);
+    expect(ParagraphContext.uniqueParagraph(first, ''), isNull);
+  });
+
+  test('ambiguous citations cannot borrow a position or ending from a matching line', () {
+    const shared = '她没来。';
+    const longer = '早上她没来。后来提着早餐到了。';
+    for (final yearly in [false,true]) {
+      for (final body in ['$shared\n$longer', '$longer\n$shared']) {
+        final page = entry('one', DateTime(2025,1,2), text:body);
+        final editor = PeriodEditor(_SurveyClient(),yearly,[page]);
+        final result = editor.sourceScenes([
+          (entry:page,ref:'E1',quote:shared),
+          (entry:page,ref:'E2',quote:'早上她没来。'),
+          (entry:page,ref:'E3',quote:'后来提着早餐到了。'),
+        ]);
+        final partial = result.singleWhere((r)=>r['text']==shared);
+        expect(partial['excerpt'],true);
+        expect(partial['refs'],['E1']);
+        expect(partial, isNot(contains('location')));
+        final complete = result.singleWhere((r)=>r['text']==longer);
+        expect(complete['refs'],['E2','E3']);
+        expect(complete, isNot(contains('excerpt')));
+        expect(complete, contains('location'));
+        expect(editor.trace('')['scene_input'],containsPair('whole_paragraphs',1));
+      }
+    }
+  });
+
+  test('whole scenes borrow unused space without changing chronological order', () {
+    const long = '她没来。等了半小时，她赶到了。';
+    const short = '晴。';
+    final editor = PeriodEditor(_SurveyClient(), true, []);
+    final rows = [
+      (day:'2025-01-01', text:long, quotes:{'E1':'她没来。'}),
+      (day:'2025-12-01', text:short, quotes:{'E2':short}),
+    ];
+    final result = editor.writingScenes(rows, budget:long.length + short.length);
+    expect(result.map((s) => s['text']), [long,short]);
+    expect(result.first['refs'], ['E1']);
+  });
+
+  test('an excerpt identical to a standalone paragraph stays an excerpt in either order', () {
+    const line = '她没来。';
+    const longer = '${line}过了一会儿她提着早餐到了。';
+    final entries = [
+      for (final i in [1,2]) entry('a$i',DateTime(2025,1,i),text:'姐姐说要出门。\n$line'),
+      entry('b',DateTime(2025,1,3),text:'同事约了我。\n$longer'),
+    ];
+    final editor = PeriodEditor(_SurveyClient(),false,entries);
+    final rows = [
+      (day:entries.first.dayKey,text:line,quotes:{'E1':line}),
+      (day:entries.last.dayKey,text:longer,quotes:{'E2':line}),
+    ];
+    for (final order in [rows, rows.reversed.toList()]) {
+      final scene = editor.writingScenes(order,budget:line.length * 2).single;
+      expect(scene['refs'],unorderedEquals(['E1','E2']));
+      expect(scene['excerpt'],true);
+      expect(scene.containsKey('shared_before'),false);
+      expect(scene.containsKey('recorded'),false);
+    }
+  });
+
+  test('oversized copies retain late evidence under its own refs without dates', () {
+    const line = '她没来。等了半小时，她赶到了。';
+    final entries = [for (final i in [1,2]) entry('copy$i', DateTime(2025,i), text:line)];
+    final editor = PeriodEditor(_SurveyClient(), false, entries);
+    final scenes = editor.writingScenes([
+      (day:entries.first.dayKey,text:line,quotes:{'E2':'她赶到了。','E1':'她没来。'}),
+      (day:entries.last.dayKey,text:line,quotes:{'E3':'她赶到了。'}),
+    ], budget: 5);
+    expect(scenes.map((s) => s['text']), ['她没来。','她赶到了。']);
+    expect(scenes.first['refs'], ['E1']);
+    expect(scenes.last['refs'], ['E2','E3']);
+    expect(editor.trace('')['scene_input'], {
+      'unique_paragraphs':1, 'whole_paragraphs':0,
+      'excerpted_paragraphs':1, 'references':3,
+    });
+    for (final scene in scenes) {
+      expect(scene['excerpt'], true);
+      expect(scene['repeated_text'], true);
+      expect(scene.containsKey('recorded'), false);
+    }
+  });
+
+  test('pooled context retains a long ending at the real annual budget', () {
+    final line = '我还以为他走了。' + '沿着河走。' * 150 + '到桥边才看见他在等我。';
+    final editor = PeriodEditor(_SurveyClient(), true, []);
+    final rows = [
+      for (var i=1;i<=120;i++)
+        (day:'2025-01-01',text:'第$i篇。',quotes:{'E$i':'第$i篇。'}),
+      (day:'2025-12-31', text:line,quotes:{'E121':'我还以为他走了。'}),
+    ];
+    final result = editor.writingScenes(rows);
+    expect(result,hasLength(121));
+    expect(result.last['text'], line);
+    expect(result.last['recorded'], '2025-12-31');
+    expect(editor.trace('')['scene_input'],containsPair('whole_paragraphs',121));
+  });
+
+  test('short writer keeps common antecedents but never dates copied fragments', () async {
+    const line = '她记了三条。';
+    final long = '长' * 3900;
+    final entries = [for (final i in [1,2]) entry('copy$i', DateTime(2025,i),
+        text:'姐姐来接我。\n$line\n$long')];
+    final survey = PeriodSurvey(PeriodEditor(_SurveyClient(), true, entries));
+    await survey.collect(entries);
+    final sources = survey.picks.values.map((p) =>
+        PeriodEditor.shortSource(survey.sourceScene(p.entry,p.text))).toList();
+    expect(sources.singleWhere((s)=>s['text']==line)['shared_before'], '姐姐来接我。');
+    expect(sources.where((s)=>s['excerpt']==true), hasLength(2));
+    for (final s in sources) {
+      expect(s['repeated_text'], true);
+      expect(s.containsKey('date'), false);
+    }
+  });
+
   test('monthly additions only revisit material chosen for the outline', () async {
     final source = entry('solo', DateTime(2025, 1, 1), text: '我签下了第一份独立演出的合同。');
     final editor = PeriodEditor(_SurveyClient(), false, [source]);
@@ -1330,16 +1477,20 @@ void main() {
     expect(summary.outlook, isEmpty);
   });
 
-  test('month verifies historical citations when supplied', () async {
+  for (final ambiguous in [false, true]) {
+  test('month verifies historical citations and counter outcomes (ambiguous=$ambiguous)', () async {
     await record(entry('history-one', DateTime(2025, 4, 1), text: '找不着地上的停车线。'),
         ThreadIncrement.newEvidence);
     await record(
         entry('history-two', DateTime(2025, 4, 12), text: '林岚等我一起练习倒库。'),
         ThreadIncrement.newEvidence);
+    const counterQuote = '这次我没有先调后视镜。';
     final entries = [
       entry('dense-one', DateTime(2025, 5, 2), text: '出发之前先调了后视镜。林岚陪我去练车。'),
       entry('dense-two', DateTime(2025, 5, 3), text: '练习倒库。老林今天也来等我。'),
-      entry('dense-three', DateTime(2025, 5, 4), text: '这次我没有先调后视镜。'),
+      entry('dense-three', DateTime(2025, 5, 4),
+          text: ambiguous ? '${counterQuote}后来停了车。\n下午${counterQuote}教练先帮我调了。'
+              : '${counterQuote}后来停了车。'),
     ];
     const person = '关系·林岚';
     const alias = '关系·老林';
@@ -1361,7 +1512,7 @@ void main() {
                 ThreadIncrement.newEvidence, '相约练车', source.date)),
       ]);
     }
-    await record(entries.last, ThreadIncrement.counterExample);
+    await record(entries.last, ThreadIncrement.counterExample, quote: counterQuote);
     Future<PeriodSummary?> build({bool omitEarlierQuote = false}) =>
         NarrativePeriodService(diaries,
                 _PeriodNarrativeClient(
@@ -1396,7 +1547,7 @@ void main() {
     final counter = counterPassage.proposal!.sources.singleWhere((source) =>
         counterPassage.proposal!.counterEvidenceIds.contains(source.id));
     expect(counter.entryId, 'dense-three');
-    expect(counter.quote, entries.last.content);
+    expect(counter.quote, ambiguous ? counterQuote : entries.last.content);
     expect(counterPassage.text, isNot(contains('还有一处对照，你写的是')));
     final crossing = result.threadCrossings.single;
     expect(crossing.hasIndependentScenes({for (final e in entries) e.id: e}), isTrue);
@@ -1433,6 +1584,7 @@ void main() {
         asOf: correction.date);
     expect(crossing.replacedEntryIds(now), {entries[1].id});
   });
+  }
 
   test('annual arc uses two periods and distinguishes silence from resolution',
       () async {
@@ -1611,6 +1763,14 @@ void main() {
     expect(month.passages.single.entryIds, result.passages.single.entryIds);
     expect(month.representativeEntryIds, [work.id, current.id]);
     expect(month.brief, contains(current.content));
+    for (final refs in [null, ['1', '999']]) {
+      final fallback = await NarrativePeriodService(diaries,
+          _AnnualNarrativeClient(shortRefs: refs)).build(
+          id:'month:2025-11', type:PeriodSummaryType.month, start:DateTime(2025,11),
+          end:DateTime(2025,11,30), entries:[log,current,work],previous:null,months:const []);
+      expect(fallback!.brief, month.brief);
+      expect(fallback.passages.single.entryIds, [work.id, current.id, log.id]);
+    }
     final long = entry('long', DateTime(2025, 6), text: '练习。' * 6000);
     await diaries.saveEntry(long);
     final sampled = await NarrativePeriodService(diaries, _AnnualNarrativeClient()).build(
@@ -2424,7 +2584,7 @@ class _SurveyClient extends AiClientService {
       groups.add([for(final p in batch) p['index'] as int]);
       return '{"issues":[{"index":2,"claim":"五封信","changed":"五","issue":"数量不符"},{"index":0,"claim":"缺失原句","issue":"不应采纳"},{"index":0,"claim":"你写下了地址。","changed":"电话","issue":"误称成稿写了电话"}]}';
     }
-    if(probe && systemPrompt.startsWith('拾年作者修订')){
+    if(probe && PeriodEditor.isRevisionPrompt(systemPrompt)){
       expect(systemPrompt, isNot(contains('到了再回')));
       if (++authorCalls == 1 && copyFirst) {
         return '{"edits":[{"index":2,"text":"我寄了四封信。"}]}';
@@ -2459,7 +2619,7 @@ class _SurveyClient extends AiClientService {
     }
     if(systemPrompt.startsWith('拾年事实对照')) return '{"issues":[]}';
     if(systemPrompt.startsWith('拾年整篇终审')) return '{"issues":[{"index":0,"kind":"interpretation","issue":"原文没有明说","text":"我吃了饭。"}],"edits":[{"index":0,"text":"我吃了饭。"}]}';
-    if(systemPrompt.startsWith('拾年作者修订')) authorCalls++;
+    if(PeriodEditor.isRevisionPrompt(systemPrompt)) authorCalls++;
     if(systemPrompt.startsWith('拾年成稿对读')) return comparison;
     if(systemPrompt.startsWith('拾年分批选材')) {
       final rows=jsonDecode(userPrompt) as List;
@@ -2523,7 +2683,7 @@ class _PeriodNarrativeClient extends AiClientService {
       }
       return '{"issues":[]}';
     }
-    if (systemPrompt.startsWith('拾年作者修订')) {
+    if (PeriodEditor.isRevisionPrompt(systemPrompt)) {
         if (selectScenes != null) fail('A stylistic note cannot trigger a rewrite.');
         return jsonEncode({'edits':[
           {'index':0,'issue':'收尾没有照应','reading':'你给自己留了听清节奏的时间','text':'你给自己留了听清节奏的时间，「先摸了摸泥土」。'},
@@ -2651,7 +2811,9 @@ class _PeriodNarrativeClient extends AiClientService {
 }
 
 class _AnnualNarrativeClient extends AiClientService {
-  const _AnnualNarrativeClient({this.invalid, this.inspectPrompt});
+  const _AnnualNarrativeClient({this.invalid, this.inspectPrompt,
+      this.shortRefs = const [2,'1','2']});
+  final List<Object>? shortRefs;
   final String? invalid;
   final void Function(Map request)? inspectPrompt;
 
@@ -2669,28 +2831,23 @@ class _AnnualNarrativeClient extends AiClientService {
       expect(systemPrompt, contains('说话人和听话人'));
       expect(systemPrompt, contains('重复原话不能证明变化'));
       final sources = (jsonDecode(userPrompt) as List).first['sources'] as List;
-      if (sources.length == 2 && sources.first['text'] == '今天在上班，上完班午睡，午睡完下午上班，然后等晚上。') {
-        expect(sources.map((row) => row['recorded']), ['2025-11-26', '2025-11-27']);
-      }
+      expect(sources.first['text'], isNot('今天在上班，上完班午睡，午睡完下午上班，然后等晚上。'),
+          reason: 'A short review should not run both passes by default.');
       return '{"issues":[]}';
     }
     if (systemPrompt.startsWith('拾年分批选材')) return '{"picks":[]}';
     if (systemPrompt.startsWith('拾年整篇构思')) {
       final rows = (jsonDecode(userPrompt)['material'] as List).cast<Map>();
-      if (rows.length == 3 && rows[1]['ref'] == '2') {
-        expect(systemPrompt, contains('"arc":[{"ref":'));
-        expect(systemPrompt, isNot(contains('"refs":')));
-        return jsonEncode({'arc': [
-          {'ref': '1', 'quote': '等晚上'},
-          {'ref': 2, 'quote': '终于快要周末了！'},
-          {'ref': '2', 'quote': '终于快要周末了！'},
-          {'ref': '1', 'quote': '终于快要周末了！'},
-          {'ref': '3', 'quote': '改写的日志'},
-        ]});
-      }
+      expect(rows.first['ref'], isNot('1'), reason: '短记直接读原文');
       return '{"focus":"构思","arc":[]}';
     }
-    if (systemPrompt.startsWith('拾年整篇终审')) return '{"issues":[]}';
+    if (systemPrompt.startsWith('拾年整篇终审')) {
+      final sources = jsonDecode(userPrompt)['originals'] as List;
+      if (sources.length == 2 && sources.first['text'] == '今天在上班，上完班午睡，午睡完下午上班，然后等晚上。') {
+        expect(sources.map((row) => row['recorded']), ['2025-11-26', '2025-11-27']);
+      }
+      return '{"issues":[]}';
+    }
     if (systemPrompt.startsWith('拾年短年记') || systemPrompt.startsWith('拾年短月记')) {
       expect(systemPrompt, contains(PeriodEditor.writerVoice));
       expect(systemPrompt, isNot(contains(PeriodEditor.reading)));
@@ -2700,11 +2857,13 @@ class _AnnualNarrativeClient extends AiClientService {
         expect(rows.single['text'], '练习。' * 5333 + '练');
         return jsonEncode({'text':'你写下的这一页里，反复出现的是「练习」。'});
       }
-      expect(rows.map((e) => e['text']), ['今天在上班，上完班午睡，午睡完下午上班，然后等晚上。','终于快要周末了！']);
-      expect(rows.map((e) => e['highlights']), [['等晚上'], ['终于快要周末了！']]);
+      expect(rows.map((e) => e['text']), ['今天在上班，上完班午睡，午睡完下午上班，然后等晚上。','终于快要周末了！','TraceStone error report']);
+      expect(rows.map((e) => e['ref']), ['1','2','3']);
+      expect(userPrompt, isNot(contains('highlights')));
       expect(userPrompt, isNot(contains('改写的日志')));
       expect(userPrompt, isNot(contains('作品集第三页')));
-      return jsonEncode({'text':'十一月你写了「${rows[1]['text']}」，还记了上班和一次报错。','closing_question':'那时想记下什么？'});
+      return jsonEncode({'text':'十一月你写了「${rows[1]['text']}」，还记了上班。',
+        if (shortRefs != null) 'refs':shortRefs,'closing_question':'那时想记下什么？'});
     }
     if (systemPrompt.startsWith('拾年转述核对')) {
       return checkedDraft(userPrompt);

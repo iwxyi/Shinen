@@ -3,6 +3,47 @@ import '../models/diary_entry.dart';
 /// A copy can have a different intervening paragraph on each page. Keep only
 /// nearby, verbatim background shared by every occurrence, never the date.
 class ParagraphContext {
+  /// An entry and quote identify no particular occurrence. Only expand
+  /// the quote when every matching paragraph has the same wording.
+  static String? uniqueParagraph(String body, String quote) {
+    if (quote.trim().isEmpty) return null;
+    String? match;
+    for (final line in body.split(RegExp(r'[\r\n]+'))) {
+      if (!line.contains(quote)) continue;
+      final text = line.trim();
+      if (match != null && match != text) return null;
+      match = text;
+    }
+    return match;
+  }
+
+  // A missing citation can be recovered from an intact clause the writer
+  // actually used. Never infer a page from its date, title or shared prose.
+  static Set<String> attachedRefs(String answer, Map<String, String> excerpts,
+      {Map<String, String>? anchors}) {
+    final refs = <String>{};
+    final breaks = RegExp(r'[\n，。！？；：、“”「」,.!?;:"]+');
+    for (final page in excerpts.entries) {
+      final anchor = anchors == null ? page.value : anchors[page.key];
+      if (anchor == null) continue;
+      // Profile text can span many pages. Require a longer match within the
+      // actual archived quote, preserving punctuation between short clauses.
+      for (final raw in anchor.split(anchors == null ? breaks : RegExp(r'[\n。！？；：、“”「」.!?;:"]+'))) {
+        final clause = raw.trim();
+        if (clause.startsWith('#')) continue;
+        // The following pronoun can change when writing to the author.
+        final part = anchors == null ? clause : String.fromCharCodes(clause.runes.take(11));
+        if (part.runes.length >= (anchors == null ? 6 : 11) &&
+            answer.contains(part) &&
+            excerpts.values.where((s) => s.contains(part)).length == 1) {
+          refs.add(page.key);
+          break;
+        }
+      }
+    }
+    return refs;
+  }
+
   final _pages = <String, Set<String>>{};
   final _before = <String, Set<String>>{};
 
