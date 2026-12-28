@@ -14,7 +14,10 @@ extension _Blocks on TodayModules {
         IconButton(
             tooltip: '搜索', onPressed: search, icon: const Icon(Icons.search)),
         Builder(
-            builder: (context) => MediaQuery.sizeOf(context).height <= 420
+            builder: (context) => context
+                        .dependOnInheritedWidgetOfExactType<_InlineCompose>()
+                        ?.enabled ==
+                    true
                 ? IconButton.filled(
                     tooltip: '写日记',
                     onPressed: () => write(context),
@@ -87,6 +90,18 @@ class _DashboardState extends State<_Dashboard> {
           ]),
       const SizedBox(height: 14),
       if (_draft != null) ...[
+        if (LifeData.records(context).days >= 7)
+          TextButton.icon(
+              icon: const Icon(Icons.auto_awesome_outlined),
+              label: Text(LifeData.records(context).years.length > 1
+                  ? '将往日回忆置顶'
+                  : '将时光刻度置顶'),
+              onPressed: () => setState(() {
+                    final module = LifeData.records(context).years.length > 1
+                        ? DeskModule.memories
+                        : DeskModule.progress;
+                    _draft = layout.move(layout.order.indexOf(module), 0);
+                  })),
         const Text('拖动把手调整顺序。半宽模块在窄屏自动铺满。'),
         ReorderableListView.builder(
             shrinkWrap: true,
@@ -172,17 +187,25 @@ class _RetroState extends State<_Retro> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final data = widget.data;
-    const files = ['今日日记.txt', '时光刻度', '往日回忆', '整理中心'];
+    final hasArchive = LifeData.records(context).days > 0;
+    final files = ['今日日记.txt', '时光刻度', '往日回忆', '整理中心', if (hasArchive) '年度目录'];
     const icons = [
       Icons.description,
       Icons.access_time_filled,
       Icons.photo_library,
-      Icons.folder
+      Icons.folder,
+      Icons.folder_open
     ];
-    final shortcuts = Wrap(spacing: 8, runSpacing: 12, children: [
+    final compact =
+        !widget.wide && MediaQuery.textScalerOf(context).scale(14) <= 16;
+    final tile = compact
+        ? ((MediaQuery.sizeOf(context).width - 44) / 3).clamp(72.0, 96.0)
+        : 96.0;
+    final shortcuts =
+        Wrap(spacing: compact ? 6 : 8, runSpacing: compact ? 2 : 12, children: [
       for (int i = 0; i < files.length; i++)
         SizedBox(
-            width: 96,
+            width: tile,
             child: TextButton(
                 style: TextButton.styleFrom(
                     foregroundColor: Colors.white,
@@ -195,12 +218,14 @@ class _RetroState extends State<_Retro> {
                 child: Column(children: [
                   ThemeLayout.of(context)
                       .style
-                      .icon(context, i, icons[i], size: 32),
+                      .icon(context, i == 4 ? 1 : i, icons[i], size: 32),
                   const SizedBox(height: 5),
-                  Text(files[i], textAlign: TextAlign.center)
+                  Text(files[i],
+                      textAlign: TextAlign.center,
+                      style: compact ? const TextStyle(fontSize: 12) : null)
                 ]))),
       SizedBox(
-          width: 96,
+          width: tile,
           child: TextButton(
               onPressed: data.search,
               child: const Column(children: [
@@ -229,7 +254,8 @@ class _RetroState extends State<_Retro> {
                       padding: const EdgeInsets.only(left: 10),
                       child: Row(children: [
                         Expanded(
-                            child: Text(files[_file!],
+                            child: Text(
+                                files[_file!.clamp(0, files.length - 1)],
                                 style: const TextStyle(
                                     color: Colors.white,
                                     fontWeight: FontWeight.bold))),
@@ -239,7 +265,9 @@ class _RetroState extends State<_Retro> {
                             color: Colors.white,
                             icon: const Icon(Icons.close)),
                       ])),
-                  Padding(padding: const EdgeInsets.all(12), child: data.date),
+                  Padding(
+                      padding: EdgeInsets.all(compact ? 5 : 12),
+                      child: data.date),
                   const Divider(),
                   Padding(
                       padding: const EdgeInsets.all(12),
@@ -247,6 +275,7 @@ class _RetroState extends State<_Retro> {
                         0 => data.pages,
                         1 => data.progress,
                         2 => data.memories,
+                        4 when hasArchive => const LifeTimeline(),
                         _ => Column(children: [data.queue, data.summary]),
                       }),
                 ]));
@@ -258,7 +287,7 @@ class _RetroState extends State<_Retro> {
           ])
         : Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: [shortcuts, const SizedBox(height: 18), window]);
+            children: [shortcuts, SizedBox(height: compact ? 6 : 18), window]);
   }
 }
 

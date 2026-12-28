@@ -22,7 +22,8 @@ class _StudioState extends State<_Studio> {
     final dark = theme.brightness == Brightness.dark;
     final duration =
         style.duration(context, 420, still: layout.motion == MotionStyle.still);
-    final hour = DateTime.now().hour;
+    final environment = LifeEnvironment.of(context);
+    final hour = environment.now.hour;
     final light = style.light == SceneLight.clock
         ? (hour < 6 || hour >= 19
             ? SceneLight.night
@@ -48,6 +49,27 @@ class _StudioState extends State<_Studio> {
                 borderRadius: BorderRadius.circular(style.corner),
                 child: Stack(fit: StackFit.expand, children: [
                   ArtPlate(ink ? 'ink' : 'study'),
+                  if (!ink && data.stories.firstOrNull?.photo != null)
+                    Align(
+                        alignment: const Alignment(.52, .82),
+                        child: FractionallySizedBox(
+                            widthFactor: .19,
+                            heightFactor: .17,
+                            child: Transform.rotate(
+                                angle: .12,
+                                child: DecoratedBox(
+                                    decoration: const BoxDecoration(
+                                        color: Colors.white,
+                                        boxShadow: [
+                                          BoxShadow(
+                                              blurRadius: 3,
+                                              color: Colors.black38,
+                                              offset: Offset(1, 2))
+                                        ]),
+                                    child: Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                            2, 2, 2, 5),
+                                        child: data.stories.first.photo))))),
                   if (theme.shinenColors.scene !=
                       (ink ? ThemeScene.journal : ThemeScene.film))
                     ColoredBox(
@@ -57,22 +79,73 @@ class _StudioState extends State<_Studio> {
                   AmbientPaint((canvas, size, time) {
                     final paint = Paint();
                     if (ink) {
+                      final phase = environment.event(time);
+                      if (phase < 1) {
+                        canvas.save();
+                        canvas.translate((size.width + 52) * phase - 26,
+                            size.height * .76 + math.sin(time * 2) * 1.5);
+                        paint.color = const Color(0xff493734);
+                        canvas.drawPath(
+                            Path()
+                              ..moveTo(-17, -3)
+                              ..lineTo(16, -3)
+                              ..lineTo(10, 1)
+                              ..lineTo(-10, 1)
+                              ..close(),
+                            paint);
+                        canvas.drawPath(
+                            Path()
+                              ..moveTo(0, -4)
+                              ..lineTo(0, -22)
+                              ..quadraticBezierTo(12, -15, 11, -5)
+                              ..close(),
+                            paint..color = const Color(0xffaf5942));
+                        canvas.drawLine(
+                            const Offset(-17, 3),
+                            const Offset(12, 3),
+                            paint
+                              ..color = Colors.black26
+                              ..strokeWidth = 1);
+                        canvas.restore();
+                      }
                       for (int i = 0; i < 3; i++) {
-                        final x = size.width * (.22 + i * .1) +
-                            18 * math.sin(time * .26 + i);
-                        final y = size.height * (.28 + i * .035) +
-                            4 * math.sin(time * .63 + i);
-                        final flap = 3 * math.sin(time * 2.6 + i * .7);
+                        final x = (size.width + 100) * ((time / 29 + .34) % 1) -
+                            32 -
+                            i * 17;
+                        final y = size.height * (.23 + i * .045) +
+                            6 * math.sin(time * .63 + i * .5);
+                        final flap = 4 * math.sin(time * 3 + i * .7);
                         paint
-                          ..color =
-                              theme.colorScheme.onSurface.withValues(alpha: .55)
-                          ..strokeWidth = 1.4;
-                        canvas.drawLine(
-                            Offset(x - 6, y - flap), Offset(x, y), paint);
-                        canvas.drawLine(
-                            Offset(x, y), Offset(x + 6, y - flap), paint);
+                          ..color = (dark ? Colors.white : Colors.black)
+                              .withValues(alpha: .63)
+                          ..strokeWidth = 1.5
+                          ..style = PaintingStyle.stroke
+                          ..strokeCap = StrokeCap.round;
+                        canvas.drawPath(
+                            Path()
+                              ..moveTo(x - 7, y - flap)
+                              ..quadraticBezierTo(x - 3, y - 3, x, y)
+                              ..quadraticBezierTo(
+                                  x + 3, y - 3, x + 7, y - flap),
+                            paint);
                       }
                     } else {
+                      for (int i = 0; i < 3; i++) {
+                        final f = (time * .31 + i / 3) % 1;
+                        final x = size.width * .61 + 5 * math.sin(f * 6 + i),
+                            y = size.height * (.35 - .15 * f);
+                        canvas.drawPath(
+                            Path()
+                              ..moveTo(x, y)
+                              ..cubicTo(
+                                  x - 9, y - 6, x + 11, y - 10, x + 2, y - 17),
+                            Paint()
+                              ..color = Colors.white.withValues(
+                                  alpha: .51 * math.sin(f * math.pi))
+                              ..style = PaintingStyle.stroke
+                              ..strokeCap = StrokeCap.round
+                              ..strokeWidth = 1 + 2 * f);
+                      }
                       for (int i = 0; i < 22; i++) {
                         final f = (i * .618 + time * (.03 + i % 3 * .009)) % 1;
                         final p = Offset(
@@ -85,6 +158,15 @@ class _StudioState extends State<_Studio> {
                       }
                     }
                   }),
+                  if (ink)
+                    const WeatherLayer()
+                  else
+                    const Align(
+                        alignment: Alignment.topLeft,
+                        child: FractionallySizedBox(
+                            widthFactor: .56,
+                            heightFactor: .32,
+                            child: WeatherLayer())),
                   if (ink) ...[
                     Positioned(
                         left: 14,
@@ -235,7 +317,7 @@ class _StudioState extends State<_Studio> {
         ? ClipRRect(
             borderRadius: BorderRadius.circular(style.corner),
             child: BackdropFilter(
-                filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                filter: ui.ImageFilter.blur(sigmaX: 7, sigmaY: 7),
                 enabled: duration != Duration.zero,
                 child: Container(
                     padding: const EdgeInsets.all(20),
@@ -246,7 +328,7 @@ class _StudioState extends State<_Studio> {
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
                             colors: [
-                              for (final a in [.93, .72])
+                              for (final a in [.81, .59])
                                 theme.colorScheme.surface.withValues(alpha: a)
                             ])),
                     child: Column(
@@ -323,6 +405,7 @@ class _Backdrop extends StatelessWidget {
     final l = ThemeLayout.of(context);
     final style = l.style;
     final glass = l.today == TodayLayout.glass;
+    final env = LifeEnvironment.of(context);
     final photo = style.assets['wallpaper.webp'] ??
         style.assets['wallpaper.png'] ??
         style.assets['wallpaper.jpg'];
@@ -336,14 +419,21 @@ class _Backdrop extends StatelessWidget {
           ThemeScene.film => const Color(0xff715134),
           _ => const Color(0xff147572)
         }),
+      if (l.today == TodayLayout.retro && photo == null)
+        Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: 142,
+            child: AmbientPaint(
+                (canvas, size, t) =>
+                    _pixelCoast(canvas, size, t, dark || env.night, env),
+                interval: const Duration(milliseconds: 180))),
       if (glass)
-        TweenAnimationBuilder<double>(
-            tween: Tween(begin: 0, end: 1),
-            duration: style.duration(context, 950,
-                still: l.motion == MotionStyle.still),
-            builder: (_, t, __) => CustomPaint(
-                painter:
-                    _Prism(t, dark, Theme.of(context).colorScheme.primary))),
+        LiquidSky(
+            dark: dark,
+            tint: Color.lerp(Theme.of(context).colorScheme.primary,
+                env.seasonColor, (env.records.seed % 13) / 42)!),
       if (photo != null)
         Image.memory(photo,
             fit: BoxFit.cover,
@@ -352,59 +442,6 @@ class _Backdrop extends StatelessWidget {
       child
     ]);
   }
-}
-
-class _Prism extends CustomPainter {
-  const _Prism(this.t, this.dark, this.tint);
-  final Color tint;
-  final double t;
-  final bool dark;
-  @override
-  void paint(Canvas c, Size s) {
-    final bg = Offset.zero & s;
-    c.drawRect(
-        bg,
-        Paint()
-          ..shader = LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: dark
-                      ? const [Color(0xff121a3c), Color(0xff204161)]
-                      : const [Color(0xffe6f8ff), Color(0xffb8cef9)])
-              .createShader(bg));
-    for (final (i, color)
-        in [tint, const Color(0xff19cdbd), const Color(0xffff95ae)].indexed) {
-      final center = Offset(s.width * [.82, .18, .72][i],
-          s.height * ([.24, .56, .83][i] + .12 * (1 - t)));
-      final r = s.shortestSide * (.28 + i * .04);
-      final rect = Rect.fromCircle(center: center, radius: r);
-      c.drawCircle(
-          center,
-          r,
-          Paint()
-            ..shader = RadialGradient(
-                center: const Alignment(-.38, -.52),
-                radius: .83,
-                colors: [
-                  Colors.white70,
-                  color.withValues(alpha: .44),
-                  color.withValues(alpha: .14),
-                  Colors.white60,
-                  color.withValues(alpha: .65)
-                ],
-                stops: const [
-                  0,
-                  .43,
-                  .74,
-                  .88,
-                  1
-                ]).createShader(rect));
-    }
-  }
-
-  @override
-  bool shouldRepaint(_Prism old) =>
-      old.t != t || old.dark != dark || old.tint != tint;
 }
 
 class _Entrance extends StatelessWidget {
@@ -447,4 +484,99 @@ class _Reveal extends CustomClipper<Rect> {
       Rect.fromLTWH(size.width * (1 - t), 0, size.width * t, size.height);
   @override
   bool shouldReclip(_Reveal old) => t != old.t;
+}
+
+// Keep the landscape below the desktop icons. Only the water and stars change.
+void _pixelCoast(
+    Canvas canvas, Size size, double t, bool dark, LifeEnvironment env) {
+  final w = size.width;
+  final p = Paint()..isAntiAlias = false;
+  final sun = 4 * (w * .74 / 4).roundToDouble();
+  const sky = Rect.fromLTWH(0, 0, 1, 96);
+  canvas.drawRect(
+      Rect.fromLTWH(0, 0, w, 96),
+      Paint()
+        ..shader = LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: dark
+                    ? const [
+                        Color(0x00212652),
+                        Color(0xff212652),
+                        Color(0xff96638a)
+                      ]
+                    : const [
+                        Color(0x00765685),
+                        Color(0xff986c97),
+                        Color(0xffffac75)
+                      ])
+            .createShader(sky));
+  for (int i = 0; i < 17; i++) {
+    final x = 4 * (i * 37 % ((w / 4).ceil().clamp(1, 10000))).toDouble(),
+        y = 8.0 + i * i % 13 * 4;
+    canvas.drawRect(
+        Rect.fromLTWH(x, y, 3, 3),
+        p
+          ..color =
+              Colors.white.withValues(alpha: .5 + .4 * math.sin(t * 1.8 + i)));
+  }
+  final light = dark ? const Color(0xffe7eaff) : const Color(0xffffe29b);
+  for (int i = -7; i <= 7; i++) {
+    final r = 4 * math.sqrt(56 - i * i).roundToDouble();
+    canvas.drawRect(Rect.fromLTWH(sun - r, 64 + 4.0 * i, r * 2, i > 2 ? 2 : 4),
+        p..color = light);
+  }
+  for (int layer = 0; layer < 2; layer++) {
+    final path = Path()..moveTo(0, 96);
+    for (double x = 0; x < w; x += 8) {
+      final y = 88 -
+          4 *
+              ((5 + 3 * math.sin(x * .037 + layer * 4) + math.sin(x * .17)) *
+                      math.min(1, (x - sun).abs() / 80))
+                  .roundToDouble() +
+          layer * 6;
+      path
+        ..lineTo(x, y)
+        ..lineTo(x + 8, y);
+    }
+    canvas.drawPath(
+        path
+          ..lineTo(w + 8, 96)
+          ..close(),
+        p
+          ..color =
+              layer == 0 ? const Color(0xff644d78) : const Color(0xff303659));
+  }
+  canvas.drawRect(
+      Rect.fromLTWH(0, 96, w, 46), p..color = const Color(0xff254161));
+  for (int i = 0; i < 11; i++) {
+    final r = 31.0 - i * 2;
+    canvas.drawRect(
+        Rect.fromLTWH(
+            sun - r + 3 * (3 * math.sin(t * 2 + i * 1.7)).roundToDouble(),
+            96 + i * 4.0,
+            r * 2,
+            2),
+        p..color = light.withValues(alpha: .87 - .065 * i));
+  }
+  final phase = env.event(t);
+  if (phase < 1) {
+    final x = ((w + 64) * phase / 3).floor() * 3.0 - 32;
+    final y = 108 + 3.0 * ((t * 5).floor() % 2);
+    const cat = [
+      '       b  b',
+      'b      bbbb',
+      ' b     byby',
+      ' bbbbbbbbbb',
+      '  bbbbbbbb ',
+      '  b b  b b '
+    ];
+    for (final (j, row) in cat.indexed) {
+      for (int i = 0; i < row.length; i++) {
+        if (row[i] == ' ') continue;
+        canvas.drawRect(Rect.fromLTWH(x + 3 * i, y + 3 * j, 3, 3),
+            p..color = row[i] == 'y' ? light : const Color(0xff131827));
+      }
+    }
+  }
 }

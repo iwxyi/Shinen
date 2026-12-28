@@ -1,3 +1,4 @@
+import '../../../core/theme/life_scene.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -381,9 +382,8 @@ class _ProfileContent extends StatelessWidget {
     return LayoutBuilder(builder:(context,box){
       final wide=layout!=ProfileLayout.cards && box.maxWidth>=700;
       final controls=Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
-        if(layout==ProfileLayout.controlPanel) Padding(padding:const EdgeInsets.only(bottom:14),
-          child:Text('控制面板',style:Theme.of(context).textTheme.headlineSmall)),
-        header,const SizedBox(height:16),tools,
+        const LifeProfileHeading(),
+        SurfaceFinish(child:header),const SizedBox(height:16),tools,
       ]);
       return ListView(key:const PageStorageKey('profile-content'),
         physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.all(20),children:[

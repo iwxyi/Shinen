@@ -3,21 +3,68 @@ import 'package:flutter/material.dart';
 
 /// Dates and opaque IDs only. Shared by the study shelf and the memory atlas.
 class RecordIndex {
+  // Repository snapshots are immutable and replaced on refresh. Share only
+  // by identity so removals, restores and edits cannot reuse a stale index.
+  static final _cache = Expando<RecordIndex>();
+  static RecordIndex snapshot(Map<String, String> dates) =>
+      _cache[dates] ??= RecordIndex(dates);
+
   RecordIndex(Map<String, String> dates) {
     for (final e in dates.entries) {
       final day = e.value;
       if (day.length != 10 || day[4] != '-' || day[7] != '-') continue;
-      final parsed = DateTime.tryParse(day);
-      if (parsed == null || parsed.toIso8601String().substring(0, 10) != day)
-        continue;
-      final month = byMonth[day.substring(0, 7)] ??= {};
-      if (!month.containsKey(day)) dayCount++;
-      (month[day] ??= []).add(e.key);
+      final year = _digits(day, 0, 4),
+          month = _digits(day, 5, 7),
+          d = _digits(day, 8, 10);
+      if (year < 0 ||
+          month < 1 ||
+          month > 12 ||
+          d < 1 ||
+          d > DateUtils.getDaysInMonth(year, month)) continue;
+      final ids = (byMonth[day.substring(0, 7)] ??= {})[day] ??= [];
+      if (ids.isEmpty) {
+        dayCount++;
+        seed = (seed + (year * 373 + month * 31 + d) * d) % 65521;
+      }
+      ids.add(e.key);
+      entryCount++;
     }
     months = byMonth.keys.toList()..sort();
+    for (final key in months) {
+      final year = key.substring(0, 4), days = byMonth[key]!;
+      years[year] = (years[year] ?? 0) + days.length;
+      final y = _digits(key, 0, 4), m = _digits(key, 5, 7);
+      final start = DateTime.utc(y, m).weekday - 1;
+      int earliest = 32;
+      for (final day in days.keys) {
+        final d = _digits(day, 8, 10);
+        weekdays[(start + d - 1) % 7]++;
+        if (d < earliest) earliest = d;
+      }
+      first ??= DateTime.utc(y, m, earliest);
+    }
   }
+  static int _digits(String value, int start, int end) {
+    int n = 0;
+    for (int i = start; i < end; i++) {
+      final d = value.codeUnitAt(i) - 48;
+      if (d < 0 || d > 9) return -1;
+      n = n * 10 + d;
+    }
+    return n;
+  }
+
+  int entryCount = 0, seed = 0;
+  final years = <String, int>{};
+  final weekdays = List.filled(7, 0);
   final byMonth = <String, Map<String, List<String>>>{};
   late final List<String> months;
+  DateTime? first;
+  bool anniversary(DateTime now) =>
+      first != null &&
+      now.year > first!.year &&
+      now.month == first!.month &&
+      now.day == first!.day;
   int dayCount = 0;
   // Frequent early changes, then milestones up to ten years of writing.
   static const thresholds = [
@@ -137,12 +184,18 @@ void paintVines(Canvas c, Size size, int stage, int season, double opacity) {
       final x = (i ~/ 2 + .5) * step, y = 34 + math.sin(i * 1.8) * 7;
       c.save();
       c.translate(x, y);
-      c.rotate(.65 * math.cos(i));
+      c.rotate(.8 * math.cos(i));
+      c.scale(.82 + .19 * math.sin(i * 2.2), .83 + .17 * math.cos(i * 2.6));
       c.drawOval(
           Rect.fromCenter(center: const Offset(7, 4), width: 14, height: 6),
           leaf);
-      for (int j = 0; j < 5; j++) {
-        c.drawCircle(Offset.fromDirection(j * math.pi * .4, 4), 3.6, bloom);
+      final count = 4 + (i * 7 + season) % 3;
+      bloom.color =
+          Color.lerp(petal, const Color(0xfffff7db), .2 + .2 * math.sin(i))!
+              .withValues(alpha: .96 * opacity);
+      for (int j = 0; j < count; j++) {
+        c.drawCircle(
+            Offset.fromDirection(j * math.pi * 2 / count, 4), 3.5, bloom);
       }
       c.drawCircle(Offset.zero, 2.5, center);
       c.restore();

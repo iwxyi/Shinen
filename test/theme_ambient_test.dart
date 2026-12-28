@@ -95,6 +95,57 @@ void main() {
     expect(elapsed, greaterThan(before));
     await t.pumpWidget(const SizedBox());
   });
+  testWidgets(
+      'liquid glass keeps moving across the viewport after entrance and freezes on request',
+      (t) async {
+    final key = GlobalKey();
+    Future<void> show(bool enabled) async {
+      await t.pumpWidget(MaterialApp(
+          home: Center(
+              child: SizedBox(
+                  width: 320,
+                  height: 560,
+                  child: AmbientScope(
+                      enabled: enabled,
+                      child: RepaintBoundary(
+                          key: key,
+                          child: const LiquidSky(
+                              dark: false, tint: Colors.blue)))))));
+      await t.pumpAndSettle();
+    }
+
+    Future<List<int>> frame() async {
+      final box =
+          key.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      return (await t.runAsync(() async {
+        final img = await box.toImage();
+        final bytes = await img.toByteData();
+        img.dispose();
+        return bytes!.buffer.asUint8List();
+      }))!;
+    }
+
+    await show(true);
+    await t.pump(const Duration(seconds: 2));
+    final a = await frame();
+    await t.pump(const Duration(seconds: 3));
+    final b = await frame();
+    for (final start in [0, 180, 360]) {
+      var changed = 0;
+      for (int i = start * 320 * 4; i < (start + 180) * 320 * 4; i += 4) {
+        if ((a[i] - b[i]).abs() +
+                (a[i + 1] - b[i + 1]).abs() +
+                (a[i + 2] - b[i + 2]).abs() >
+            20) changed++;
+      }
+      expect(changed, greaterThan(2000), reason: 'motion in band $start');
+    }
+    await show(false);
+    final still = await frame();
+    await t.pump(const Duration(seconds: 3));
+    expect(await frame(), orderedEquals(still));
+    await t.pumpWidget(const SizedBox());
+  });
   testWidgets('sky and foliage move without blocking taps or shifting layout',
       (t) async {
     for (final kind in [
@@ -135,6 +186,38 @@ void main() {
           greaterThan(100),
           reason: kind.name);
       await t.tapAt(t.getCenter(find.byKey(key)));
+      expect(taps, 1);
+    }
+    await t.pumpWidget(const SizedBox());
+  });
+  testWidgets('header accents keep the toolbar still and interactive',
+      (t) async {
+    for (final kind in [
+      TodayLayout.soft,
+      TodayLayout.book,
+      TodayLayout.month,
+      TodayLayout.dashboard,
+      TodayLayout.newspaper,
+      TodayLayout.metrics
+    ]) {
+      int builds = 0, taps = 0;
+      final key = GlobalKey();
+      await t.pumpWidget(MaterialApp(
+          home: Center(
+              child: PageAccent(kind, child: Builder(builder: (_) {
+        builds++;
+        return GestureDetector(
+            key: key,
+            behavior: HitTestBehavior.opaque,
+            onTap: () => taps++,
+            child: const SizedBox(width: 280, height: 60));
+      })))));
+      final bounds = t.getRect(find.byKey(key));
+      final initial = builds;
+      await t.pump(const Duration(seconds: 3));
+      expect(builds, initial, reason: kind.name);
+      expect(t.getRect(find.byKey(key)), bounds);
+      await t.tapAt(bounds.topRight + const Offset(-74, 18));
       expect(taps, 1);
     }
     await t.pumpWidget(const SizedBox());

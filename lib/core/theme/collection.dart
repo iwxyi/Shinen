@@ -14,7 +14,11 @@ class _CollectionState extends State<_Collection> {
   String? focus, volume;
 
   final offsets = <String, Offset>{};
-  void change(int i) => setState(() => panel = i);
+  void change(int i) {
+    if (panel != i) ThemeLayout.of(context).style.feedback();
+    setState(() => panel = i);
+  }
+
   TodayModules get m => widget.data;
   Map<String, String>? _source;
   String? _indexedDay;
@@ -33,11 +37,10 @@ class _CollectionState extends State<_Collection> {
     _volumes.clear();
     _entries = 0;
     if (source != null) {
-      for (final e in source.entries) {
-        if (e.value.length != 10 || DateTime.tryParse(e.value) == null)
-          continue;
-        (_dates[e.value] ??= []).add(e.key);
-        _entries++;
+      final index = RecordIndex.snapshot(source);
+      _entries = index.entryCount;
+      for (final month in index.byMonth.values) {
+        _dates.addAll(month);
       }
     }
     if (widget.kind == TodayLayout.reel || widget.kind == TodayLayout.shelf) {
@@ -70,7 +73,8 @@ class _CollectionState extends State<_Collection> {
     final c = theme.colorScheme, t = theme.textTheme;
     final duration =
         l.style.duration(context, 320, still: l.motion == MotionStyle.still);
-    final now = DateTime.now();
+    final env = LifeEnvironment.of(context);
+    final now = env.now;
     String day(DateTime d) => d.toIso8601String().substring(0, 10);
     final today = day(now);
     String delta(int offset) =>
@@ -113,7 +117,8 @@ class _CollectionState extends State<_Collection> {
                     c.primary,
                     theme.brightness == Brightness.dark,
                     active,
-                    time)
+                    time,
+                    env)
                 .paint(canvas, size))));
     Widget split(Widget a, Widget b) => wide ||
             (MediaQuery.sizeOf(context).height <= 420 &&
@@ -147,6 +152,29 @@ class _CollectionState extends State<_Collection> {
       ]);
     }
 
+    BoxDecoration hardware(double radius, {bool vertical = false}) =>
+        BoxDecoration(
+            borderRadius: BorderRadius.circular(radius),
+            border: Border.all(color: Colors.black26),
+            gradient: LinearGradient(
+                begin: vertical ? Alignment.centerLeft : Alignment.topCenter,
+                end: vertical ? Alignment.centerRight : Alignment.bottomCenter,
+                colors: [
+                  c.outline,
+                  Color.lerp(c.surface, Colors.white, .8)!,
+                  Color.lerp(c.outline, c.tertiary, .34)!,
+                  Color.lerp(c.outline, Colors.black, .48)!
+                ],
+                stops: const [
+                  0,
+                  .3,
+                  .64,
+                  1
+                ]),
+            boxShadow: const [
+              BoxShadow(
+                  color: Colors.black26, offset: Offset(1, 2), blurRadius: 2)
+            ]);
     Widget flip(String d) {
       final at = DateTime.parse(d);
       void turn(int n) =>
@@ -167,9 +195,8 @@ class _CollectionState extends State<_Collection> {
                         Container(
                             width: 10,
                             height: 25,
-                            decoration: BoxDecoration(
-                                color: c.outline,
-                                borderRadius: BorderRadius.circular(6)))
+                            decoration: hardware(6, vertical: true),
+                            child: _Glint(index: i, vertical: true))
                     ]),
                 const Divider(thickness: 3),
                 Row(children: [
@@ -206,6 +233,12 @@ class _CollectionState extends State<_Collection> {
                 Center(
                     child: label(
                         '星期${"一二三四五六日"[at.weekday - 1]}   ·   ${dates[d]?.length ?? 0} 篇')),
+                if (env.records.anniversary(at))
+                  Center(
+                      child: Chip(
+                          avatar: const Icon(Icons.auto_awesome, size: 16),
+                          label: Text(
+                              '记录 ${at.year - env.records.first!.year} 周年'))),
                 if (d != today)
                   TextButton(
                       onPressed: () => setState(() => focus = null),
@@ -213,7 +246,9 @@ class _CollectionState extends State<_Collection> {
               ]),
               radius: 5,
               shadows: [
-                BoxShadow(offset: const Offset(0, 6), color: c.outlineVariant),
+                BoxShadow(
+                    offset: Offset(0, 5 + env.records.stage * .19),
+                    color: c.outlineVariant),
                 BoxShadow(
                     offset: const Offset(0, 10),
                     color: c.outline.withValues(alpha: .4))
@@ -235,22 +270,77 @@ class _CollectionState extends State<_Collection> {
                       angle: i.isEven ? -.027 : .029,
                       child: box(
                           col([
-                            Center(
-                                child: GestureDetector(
-                                    onPanUpdate: l.style.swipe
-                                        ? (e) => setState(() {
-                                              final p =
-                                                  (offsets[id] ?? Offset.zero) +
-                                                      e.delta;
-                                              offsets[id] = Offset(
-                                                  p.dx.clamp(-12, 12),
-                                                  p.dy.clamp(-14, 14));
-                                            })
-                                        : null,
-                                    child: Tooltip(
-                                        message: '拖动图钉',
-                                        child: Icon(Icons.push_pin,
-                                            color: c.primary, size: 30)))),
+                            Stack(alignment: Alignment.center, children: [
+                              Transform.rotate(
+                                  angle: i.isEven ? -.06 : .075,
+                                  child: Container(
+                                      width: 86,
+                                      height: 22,
+                                      decoration: BoxDecoration(
+                                          color: (i.isEven
+                                                  ? c.tertiary
+                                                  : c.primary)
+                                              .withValues(alpha: .19),
+                                          border: Border.symmetric(
+                                              vertical: BorderSide(
+                                                  color: c.outlineVariant,
+                                                  width: 2))))),
+                              Center(
+                                  child: GestureDetector(
+                                      onPanUpdate: l.style.swipe
+                                          ? (e) => setState(() {
+                                                final p = (offsets[id] ??
+                                                        Offset.zero) +
+                                                    e.delta;
+                                                offsets[id] = Offset(
+                                                    p.dx.clamp(-12, 12),
+                                                    p.dy.clamp(-14, 14));
+                                              })
+                                          : null,
+                                      child: Tooltip(
+                                          message: '拖动图钉',
+                                          child: SizedBox(
+                                              width: 58,
+                                              height: 32,
+                                              child: Center(
+                                                  child: Container(
+                                                      width: 19,
+                                                      height: 19,
+                                                      child: i == 0
+                                                          ? const _Glint(
+                                                              pin: true)
+                                                          : null,
+                                                      decoration: BoxDecoration(
+                                                          shape:
+                                                              BoxShape.circle,
+                                                          gradient:
+                                                              RadialGradient(
+                                                                  center:
+                                                                      const Alignment(
+                                                                          -.38,
+                                                                          -.45),
+                                                                  radius: .87,
+                                                                  colors: [
+                                                                Colors.white,
+                                                                i.isEven
+                                                                    ? c.primary
+                                                                    : c.tertiary,
+                                                                Colors.black87
+                                                              ],
+                                                                  stops: const [
+                                                                0,
+                                                                .39,
+                                                                1
+                                                              ]),
+                                                          boxShadow: const [
+                                                            BoxShadow(
+                                                                color: Colors
+                                                                    .black26,
+                                                                offset: Offset(
+                                                                    3, 4),
+                                                                blurRadius: 3)
+                                                          ])))))))
+                            ]),
                             child
                           ]),
                           radius: 2,
@@ -292,6 +382,14 @@ class _CollectionState extends State<_Collection> {
             padding: const EdgeInsets.all(6),
             child: col([
               for (final (i, v) in DeskModule.values.indexed) ...[
+                if (panel == i)
+                  Container(
+                      height: 4,
+                      decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [Colors.black26, c.outlineVariant]))),
                 Material(
                     color: panel == i ? c.primaryContainer : c.surface,
                     child: InkWell(
@@ -311,9 +409,10 @@ class _CollectionState extends State<_Collection> {
                                   margin: const EdgeInsets.only(top: 12),
                                   width: 78,
                                   height: 8,
-                                  decoration: BoxDecoration(
-                                      color: c.outline,
-                                      borderRadius: BorderRadius.circular(5))))
+                                  decoration: hardware(5),
+                                  child: panel == i || panel < 0 && i == 0
+                                      ? const _Glint()
+                                      : null))
                         ])))),
                 if (duration == Duration.zero)
                   (panel == i
@@ -330,49 +429,73 @@ class _CollectionState extends State<_Collection> {
               ]
             ]));
       case TodayLayout.reel:
-        Widget holes() => LayoutBuilder(
-            builder: (_, b) => Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
-                    children: [
-                      for (int i = 0; i < b.maxWidth ~/ 18; i++)
-                        Container(width: 10, height: 8, color: c.surface)
-                    ]));
+        Widget holes() => SizedBox(
+            height: 8,
+            width: double.infinity,
+            child: CustomPaint(
+                painter:
+                    _Sprockets(Color.lerp(c.surface, Colors.white, .55)!)));
         main = col([
           Container(
               color: const Color(0xff211f1b),
               padding: const EdgeInsets.symmetric(vertical: 10),
-              child: col([
-                holes(),
-                SizedBox(
-                    height: 144,
-                    child: ListView.builder(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: days.length,
-                        itemBuilder: (_, i) {
-                          final d = days[i];
-                          return InkWell(
-                              onTap: () => setState(() => focus = d),
-                              child: Container(
-                                  width: 152,
-                                  margin: const EdgeInsets.all(6),
-                                  decoration: BoxDecoration(
-                                      color: current == d
-                                          ? c.primaryContainer
-                                          : c.surfaceContainerHighest,
-                                      border: Border.all(
-                                          color: current == d
-                                              ? const Color(0xffefa44b)
-                                              : Colors.transparent,
-                                          width: 3)),
-                                  child: Center(
-                                      child: FittedBox(
-                                          child: Column(children: [
-                                    label('▶  ${d.substring(0, 7)}'),
-                                    big(d.substring(8), 46),
-                                    Text('${dates[d]?.length ?? 0} EXP')
-                                  ])))));
-                        })),
-                holes()
+              child: Stack(children: [
+                col([
+                  holes(),
+                  SizedBox(
+                      height: 144,
+                      child: ListView.builder(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: days.length,
+                          itemBuilder: (_, i) {
+                            final d = days[i];
+                            return InkWell(
+                                onTap: () => setState(() => focus = d),
+                                child: Container(
+                                    width: 152,
+                                    margin: const EdgeInsets.all(6),
+                                    decoration: BoxDecoration(
+                                        color: current == d
+                                            ? c.primaryContainer
+                                            : c.surfaceContainerHighest,
+                                        border: Border.all(
+                                            color: current == d
+                                                ? const Color(0xffefa44b)
+                                                : Colors.transparent,
+                                            width: 3)),
+                                    child: Center(
+                                        child: FittedBox(
+                                            child: Column(children: [
+                                      label('▶  ${d.substring(0, 7)}'),
+                                      big(d.substring(8), 46),
+                                      Text('${dates[d]?.length ?? 0} EXP')
+                                    ])))));
+                          })),
+                  holes()
+                ]),
+                Positioned.fill(
+                    child: AmbientPaint((canvas, size, t) {
+                  final x = (size.width + 260) * ((t * .095 + .22) % 1) - 130;
+                  final beam = Rect.fromLTWH(x - 126, 0, 252, size.height);
+                  canvas.drawRect(
+                      beam,
+                      Paint()
+                        ..shader = const LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [
+                              Colors.transparent,
+                              Color(0x32ff8723),
+                              Color(0x45fff3bd),
+                              Colors.transparent
+                            ],
+                            stops: [
+                              .2,
+                              .48,
+                              .53,
+                              .78
+                            ]).createShader(beam));
+                }, interval: const Duration(milliseconds: 66)))
               ])),
           const SizedBox(height: 18),
           label('FRAME   /   $current'),
@@ -389,6 +512,15 @@ class _CollectionState extends State<_Collection> {
                   itemCount: months.length,
                   itemBuilder: (_, i) {
                     final mo = months[i];
+                    final number = int.parse(mo.substring(5)) +
+                        int.parse(mo.substring(0, 4)) * 7;
+                    final cloth = selected == mo
+                        ? c.primary
+                        : [
+                            c.secondaryContainer,
+                            c.tertiaryContainer,
+                            c.primaryContainer
+                          ][number % 3];
                     final count = _volumes[mo]!.length -
                         ((mo == today.substring(0, 7) &&
                                 !dates.containsKey(today))
@@ -403,25 +535,58 @@ class _CollectionState extends State<_Collection> {
                             duration: duration,
                             width: 68 + math.min(28, count).toDouble(),
                             margin: EdgeInsets.fromLTRB(
-                                2, selected == mo ? 2 : 25, 2, 0),
+                                1,
+                                selected == mo ? 2 : 14.0 + (number * 11) % 23,
+                                1,
+                                0),
                             decoration: BoxDecoration(
-                                color: selected == mo
-                                    ? c.primary
-                                    : c.secondaryContainer,
+                                border: Border.symmetric(
+                                    horizontal: BorderSide(
+                                        width: 2,
+                                        color: Color.lerp(cloth,
+                                            const Color(0xffdca857), .54)!)),
+                                gradient: LinearGradient(colors: [
+                                  Color.lerp(cloth, Colors.black, .33)!,
+                                  Color.lerp(cloth, Colors.white, .26)!,
+                                  cloth,
+                                  cloth,
+                                  Color.lerp(cloth, Colors.black, .29)!
+                                ], stops: const [
+                                  0,
+                                  .1,
+                                  .23,
+                                  .84,
+                                  1
+                                ]),
                                 borderRadius: const BorderRadius.vertical(
                                     top: Radius.circular(7))),
-                            child: Center(
-                                child: FittedBox(
-                                    child: Text(
-                                        '━━\n${mo.substring(0, 4)}\n\n${mo.substring(5)} 月\n$count 天\n━━',
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                            fontWeight: FontWeight.bold,
-                                            color: selected == mo
-                                                ? c.onPrimary
-                                                : c.onSecondaryContainer))))));
+                            child: SurfaceFinish(
+                                strength: .08,
+                                grain: const [
+                                  SurfaceGrain.linen,
+                                  SurfaceGrain.paper,
+                                  SurfaceGrain.wash
+                                ][number % 3],
+                                child: Center(
+                                    child: FittedBox(
+                                        child: Text(
+                                            '${const [
+                                              "✦",
+                                              "━━",
+                                              "◆"
+                                            ][number % 3]}\n${mo.substring(0, 4)}\n\n${mo.substring(5)} 月\n$count 天\n━━',
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                color: selected == mo
+                                                    ? c.onPrimary
+                                                    : [
+                                                        c.onSecondaryContainer,
+                                                        c.onTertiaryContainer,
+                                                        c.onPrimaryContainer
+                                                      ][number % 3])))))));
                   })),
-          Container(height: 12, color: c.outline),
+          Container(height: 12, decoration: hardware(2), child: const _Glint()),
           const SizedBox(height: 16),
           SingleChildScrollView(
               key: ValueKey(selected),
@@ -481,6 +646,13 @@ class _CollectionState extends State<_Collection> {
                                       child: Container(
                                           height: 48,
                                           decoration: BoxDecoration(
+                                              border: dates.containsKey(d) &&
+                                                      current != d
+                                                  ? Border.all(
+                                                      color: c.tertiary
+                                                          .withValues(
+                                                              alpha: .36))
+                                                  : null,
                                               color: current == d
                                                   ? c.primary
                                                   : null,
@@ -648,10 +820,15 @@ class _CollectionState extends State<_Collection> {
         main = col([
           label(
               'ISSUE   ${now.month.toString().padLeft(2, "0")}     /     ${now.year}'),
-          big('日常誌', wide ? 52 : 36),
+          big(now.month == 12 && now.day == 31 ? '年度特刊' : '日常誌',
+              wide ? 52 : 36),
           const Divider(thickness: 3),
           split(
-              art(wide ? 218 : 132),
+              Stack(children: [
+                art(wide ? 218 : 132),
+                if (m.stories.firstOrNull?.photo != null)
+                  Positioned.fill(child: m.stories.first.photo!)
+              ]),
               col([
                 label('FEATURE   /   今日专题'),
                 if (m.stories.isEmpty)
@@ -818,4 +995,62 @@ class _CollectionState extends State<_Collection> {
       ...tail
     ]);
   }
+}
+
+class _Sprockets extends CustomPainter {
+  const _Sprockets(this.color);
+  final Color color;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = math.max(1, size.width ~/ 18);
+    final p = Paint()..color = color;
+    for (int i = 0; i < n; i++) {
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(
+              Rect.fromLTWH(size.width * (i + .5) / n - 5, 0, 10, 8),
+              const Radius.circular(1.5)),
+          p);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_Sprockets old) => old.color != color;
+}
+
+/// The light travels across the hardware only, never the content.
+class _Glint extends StatelessWidget {
+  const _Glint({this.pin = false, this.vertical = false, this.index = 0});
+  final bool pin, vertical;
+  final int index;
+  @override
+  Widget build(BuildContext context) => AmbientPaint((canvas, size, t) {
+        final phase = t * .91 - index * .47;
+        if (pin) {
+          final p = Offset(8 + 4 * math.sin(phase), 6 + 2 * math.cos(phase));
+          final light = Paint()
+            ..color =
+                Colors.white.withValues(alpha: .62 + .31 * math.sin(phase));
+          canvas.drawCircle(p, 1.7, light);
+          canvas.drawCircle(p, 3.3, light..color = Colors.white24);
+          return;
+        }
+        final w = vertical ? size.height : size.width;
+        final r = math.min(w * .32, 46.0);
+        final v = .5 + .49 * math.sin(phase);
+        final glimmer = vertical
+            ? Rect.fromLTWH(0, v * w - r, size.width, 2 * r)
+            : Rect.fromLTWH(v * w - r, 0, 2 * r, size.height);
+        canvas.drawRect(
+            glimmer,
+            Paint()
+              ..shader = LinearGradient(
+                  begin: vertical ? Alignment.topCenter : Alignment.centerLeft,
+                  end:
+                      vertical ? Alignment.bottomCenter : Alignment.centerRight,
+                  colors: const [
+                    Colors.transparent,
+                    Color(0x99fff5d6),
+                    Colors.transparent
+                  ]).createShader(glimmer));
+      }, interval: const Duration(milliseconds: 80));
 }

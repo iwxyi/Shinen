@@ -1,3 +1,4 @@
+import '../../../core/theme/life_scene.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -793,6 +794,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
     }
     if (!mounted) return;
     if (_isExistingEntry && entry != null) {
+      LifePulse.show(context,LifeAction.saved);
       _returnToReading();
       if (refreshInsight) _loadOrAnalyzeInsight(entry);
       widget.onEntryEdited?.call();
@@ -928,6 +930,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _cancelPendingAutoSave();
       await _repository.moveToTrash(entryId);
       if (mounted) {
+        LifePulse.show(context,LifeAction.removed);
         Navigator.of(context).pop(true);
       }
       messenger?.clearSnackBars();
@@ -936,7 +939,9 @@ class _DiaryEditPageState extends State<DiaryEditPage>
         action: SnackBarAction(
           label: '撤销',
           onPressed: () {
-            unawaited(_repository.restoreFromTrash(entryId));
+            unawaited(_repository.restoreFromTrash(entryId).then((_){
+              if(messenger.mounted)LifePulse.show(messenger.context,LifeAction.restored);
+            }));
           },
         ),
       ));

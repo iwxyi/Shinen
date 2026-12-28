@@ -8,6 +8,7 @@ import 'scene_paper.dart';
 import 'theme_engine.dart';
 import 'memory_atlas.dart';
 import 'ambient.dart';
+import 'life_scene.dart';
 import 'record_growth.dart';
 
 part 'today_layouts.dart';
@@ -23,10 +24,12 @@ class TodayStory {
       this.title,
       required this.excerpt,
       this.color,
+      this.photo,
       required this.open});
   final String id;
   final String? title;
   final String excerpt;
+  final Widget? photo;
   final Color? color;
   final ValueChanged<BuildContext> open;
 }
@@ -43,10 +46,12 @@ class TodayModules {
       required this.summary,
       required this.memories,
       this.dates,
+      this.weather,
       this.openMemory,
       this.desk = const DeskLayout(),
       this.saveDesk});
   final Future<Map<String, String>>? dates;
+  final Future<String>? weather;
   final OpenMemory? openMemory;
   final DeskLayout desk;
   final ValueChanged<DeskLayout>? saveDesk;
@@ -63,6 +68,14 @@ class TodayTemplate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    return LifeHost(
+        dates: modules.dates,
+        open: modules.openMemory,
+        weather: modules.weather,
+        child: Builder(builder: _page));
+  }
+
+  Widget _page(BuildContext context) {
     final layout = ThemeLayout.of(context).today;
     if (layout == TodayLayout.feed) return _Feed(modules);
     final book = layout == TodayLayout.book;
@@ -70,7 +83,7 @@ class TodayTemplate extends StatelessWidget {
     return LayoutBuilder(builder: (context, constraints) {
       final narrow = constraints.maxWidth < 600;
       final short = MediaQuery.sizeOf(context).height <= 420;
-      final inline = short &&
+      final inline = (short || !narrow) &&
           !const {TodayLayout.book, TodayLayout.newspaper, TodayLayout.retro}
               .contains(layout);
       final compose = Builder(
@@ -82,34 +95,41 @@ class TodayTemplate extends StatelessWidget {
         body: _Backdrop(SafeArea(child: LayoutBuilder(builder: (context, box) {
           final wide = box.maxWidth >= 760 &&
               MediaQuery.textScalerOf(context).scale(16) <= 21;
-          return ListView(
-            key: PageStorageKey('today-${layout.name}'),
-            padding: EdgeInsets.fromLTRB(wide ? 28 : 14, 6, wide ? 28 : 14, 96),
-            children: [
-              PageAccent(layout,
-                  child: _Entrance(
-                      style,
-                      switch (layout) {
-                        TodayLayout.ink ||
-                        TodayLayout.glass ||
-                        TodayLayout.study =>
-                          _Studio(modules, wide),
-                        TodayLayout.book => _Book(modules, wide: wide),
-                        TodayLayout.newspaper =>
-                          _Newspaper(modules, wide: wide),
-                        TodayLayout.dashboard =>
-                          _Dashboard(modules, wide: wide),
-                        TodayLayout.retro => _Retro(modules, wide: wide),
-                        TodayLayout.galaxy ||
-                        TodayLayout.rings ||
-                        TodayLayout.garden =>
-                          _World(modules, wide: wide, layout: layout),
-                        TodayLayout.feed => _Feed(modules),
-                        _ => _Collection(modules, layout, wide,
-                            key: ValueKey(layout)),
-                      })),
-            ],
-          );
+          return _InlineCompose(
+              enabled: inline,
+              child: SurfaceFinish(
+                  strength: .025,
+                  child: ListView(
+                    key: PageStorageKey('today-${layout.name}'),
+                    padding: EdgeInsets.fromLTRB(
+                        wide ? 28 : 14, 6, wide ? 28 : 14, inline ? 20 : 96),
+                    children: [
+                      PageAccent(layout,
+                          child: _Entrance(
+                              style,
+                              switch (layout) {
+                                TodayLayout.ink ||
+                                TodayLayout.glass ||
+                                TodayLayout.study =>
+                                  _Studio(modules, wide),
+                                TodayLayout.book => _Book(modules, wide: wide),
+                                TodayLayout.newspaper =>
+                                  _Newspaper(modules, wide: wide),
+                                TodayLayout.dashboard =>
+                                  _Dashboard(modules, wide: wide),
+                                TodayLayout.retro =>
+                                  _Retro(modules, wide: wide),
+                                TodayLayout.galaxy ||
+                                TodayLayout.rings ||
+                                TodayLayout.garden =>
+                                  _World(modules, wide: wide, layout: layout),
+                                TodayLayout.feed => _Feed(modules),
+                                _ => _Collection(modules, layout, wide,
+                                    key: ValueKey(layout)),
+                              })),
+                      if (layout != TodayLayout.retro) const LifeTimeline(),
+                    ],
+                  )));
         }))),
         bottomNavigationBar: narrow && MediaQuery.sizeOf(context).height >= 640
             ? SafeArea(
@@ -204,7 +224,12 @@ class _Newspaper extends StatelessWidget {
       Wrap(alignment: WrapAlignment.spaceBetween, children: [
         Text('本日刊  ·  ${data.stories.length} 篇',
             style: theme.textTheme.labelMedium),
-        Text('LIFE   /   DAILY',
+        Text(
+            LifeData.records(context).anniversary(DateTime.now())
+                ? '周年特刊'
+                : LifeData.records(context).days > 0
+                    ? 'NO.  ${LifeData.records(context).days.toString().padLeft(4, "0")}'
+                    : 'LIFE   /   DAILY',
             style: theme.textTheme.labelSmall?.copyWith(letterSpacing: 2))
       ]),
       Divider(color: ink),
@@ -229,6 +254,13 @@ class _Newspaper extends StatelessWidget {
   }
 }
 
+class _InlineCompose extends InheritedWidget {
+  const _InlineCompose({required this.enabled, required super.child});
+  final bool enabled;
+  @override
+  bool updateShouldNotify(_InlineCompose old) => enabled != old.enabled;
+}
+
 class _BlankPage extends StatelessWidget {
   const _BlankPage(this.data);
   final TodayModules data;
@@ -240,8 +272,16 @@ class _BlankPage extends StatelessWidget {
         onTap: () => data.write(context),
         child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 36),
-            child: Text('写下今天的第一篇',
-                style: Theme.of(context).textTheme.titleLarge)));
+            child: Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Icon(ThemeLayout.of(context).today.identity.$3,
+                      color: Theme.of(context).colorScheme.primary, size: 28),
+                  Text('写下今天的第一篇',
+                      style: Theme.of(context).textTheme.titleLarge)
+                ])));
   }
 }
 
@@ -252,6 +292,8 @@ class _Story extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final compact = ThemeLayout.of(context).today == TodayLayout.retro &&
+        MediaQuery.sizeOf(context).width < 360;
     final hasTitle = story.title?.trim().isNotEmpty == true;
     final headline = theme.textTheme.titleLarge?.copyWith(
         fontSize: lead ? 30 : 22, height: 1.35, fontWeight: FontWeight.w700);
@@ -264,6 +306,9 @@ class _Story extends StatelessWidget {
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (story.photo != null &&
+                        ThemeLayout.of(context).today == TodayLayout.board)
+                      story.photo!,
                     if (hasTitle) ...[
                       Text(story.title!,
                           maxLines: 3,
@@ -275,11 +320,13 @@ class _Story extends StatelessWidget {
                         story.excerpt.trim().isEmpty && !hasTitle
                             ? '查看日记'
                             : story.excerpt,
-                        maxLines: book
-                            ? 12
-                            : lead
-                                ? 9
-                                : 4,
+                        maxLines: compact
+                            ? 2
+                            : book
+                                ? 12
+                                : lead
+                                    ? 9
+                                    : 4,
                         overflow: TextOverflow.ellipsis,
                         style: lead && !hasTitle
                             ? headline
@@ -422,7 +469,10 @@ class _BookState extends State<_Book> {
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: theme.colorScheme.outline),
         boxShadow: [
-          BoxShadow(color: ink, offset: const Offset(0, 8), spreadRadius: 2),
+          BoxShadow(
+              color: ink,
+              offset: Offset(0, 6 + LifeData.records(context).stage * .4),
+              spreadRadius: 2),
           BoxShadow(
               color: theme.colorScheme.outline, offset: const Offset(0, 6)),
           BoxShadow(
@@ -556,6 +606,8 @@ class _Feed extends StatelessWidget {
           data.progress,
           data.summary,
           data.memories,
+          const LifeTimeline(),
+          const SizedBox(height: 64),
         ],
       )),
     );

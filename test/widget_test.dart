@@ -2458,7 +2458,12 @@ void main() {
     ));
     await _settle(tester);
     await tester.tap(find.byType(FloatingActionButton));
-    await _settle(tester);
+    // A focused editor can keep scheduling frames after the route is ready.
+    for (var i = 0; i < 10 && find.byType(DiaryEditPage).evaluate().isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    }
+    await tester.pump();
     final editor = find.byType(DiaryEditPage);
     expect(editor, findsOneWidget);
     final route = ModalRoute.of(tester.element(editor))!;

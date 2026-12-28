@@ -1,3 +1,4 @@
+import '../core/theme/life_options.dart';
 import 'dart:convert';
 import '../core/theme/theme_pack.dart';
 import '../core/theme/theme_bundle.dart';
@@ -46,6 +47,40 @@ class ThemeController extends ChangeNotifier {
   ThemeManifest _current = ThemeRegistry.baseline;
   ThemeMode _themeMode = ThemeMode.system;
   bool _loaded = false;
+  final _life = <String, LifeOptions>{};
+  LifeOptions get globalLife => _life['*'] ?? const LifeOptions();
+  String _family(ThemeManifest m) => m.classic ? 'classic' : m.id;
+  LifeOptions lifeFor(ThemeManifest m) => _life[_family(m)] ?? globalLife;
+  Future<void> saveLife(ThemeManifest? item, LifeOptions? options) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = item == null ? '*' : _family(item);
+    if (options == null) {
+      _life.remove(key);
+    } else {
+      _life[key] = options;
+    }
+    await prefs.setString('theme.life', jsonEncode(_life));
+    notifyListeners();
+  }
+
+  String? _lastArrival;
+  bool startDay(DateTime now) {
+    final day = now.toIso8601String().substring(0, 10);
+    if (_lastArrival == day || !_loaded) return false;
+    _lastArrival = day;
+    _rememberDay(day);
+    return true;
+  }
+
+  Future<void> _rememberDay(String day) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('theme.life.day', day);
+    } catch (_) {
+      // A cosmetic preference must never block opening a journal.
+    }
+  }
+
   bool _ambient = true;
   bool get ambient => _ambient;
   Future<void> setAmbient(bool value) async {
@@ -224,6 +259,19 @@ class ThemeController extends ChangeNotifier {
     }
     _themeMode = mode;
     _ambient = prefs.get('theme.ambient') != false;
+    _lastArrival = read('theme.life.day');
+    _life.clear();
+    final rawLife = prefs.get('theme.life');
+    if (rawLife is String) {
+      try {
+        final stored = jsonDecode(rawLife);
+        if (stored is Map<String, dynamic>) {
+          for (final e in stored.entries) {
+            if (e.value is Map) _life[e.key] = LifeOptions.from(e.value as Map);
+          }
+        }
+      } on FormatException {/* Preserve other preferences on a bad value. */}
+    }
     _deferredMedia = deferred;
     _loaded = true;
     notifyListeners();

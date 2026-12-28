@@ -1,0 +1,61 @@
+{
+  "release": "29ae6864284d",
+  "themes": 25,
+  "screens": 384,
+  "samples": 384,
+  "distinct_frames": {
+    "daily": 12,
+    "book": 12,
+    "study": 12,
+    "ink": 12,
+    "glass": 12,
+    "desk": 12,
+    "retro98": 12,
+    "galaxy": 12,
+    "rings": 12,
+    "courtyard": 12,
+    "board": 12,
+    "cabinet": 12,
+    "reel": 12,
+    "shelf": 12,
+    "tear": 12,
+    "metrics": 12,
+    "month": 3,
+    "soft": 12,
+    "neon": 12,
+    "issue": 12,
+    "quest": 12,
+    "mini": 12,
+    "sketch": 12,
+    "loft": 12,
+    "journal": 12,
+    "dawn": 12,
+    "film": 12,
+    "rain": 12,
+    "blueprint": 12,
+    "garden": 12,
+    "letter": 12,
+    "frost": 12
+  },
+  "details": 155,
+  "release_before": "07b154dc20ea",
+  "main_js": [
+    6510940,
+    6568811
+  ],
+  "gzip6": [
+    1955052,
+    1973528
+  ],
+  "material_icons": [
+    29624,
+    32276
+  ],
+  "debug_index_us": [
+    1808,
+    1563,
+    2297
+  ],
+  "android_apk": null,
+  "device_fps": null
+}

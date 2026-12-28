@@ -1,3 +1,8 @@
+import 'dart:async';
+import '../../../core/theme/life_options.dart';
+import '../../../core/theme/life_scene.dart';
+import '../../../core/theme/memory_atlas.dart';
+import '../../../core/theme/conversation_views.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 import '../../../core/theme/theme_bundle.dart';
@@ -23,6 +28,7 @@ import '../../../data/services/shinen_mcp_bridge.dart';
 import 'settings_tool_tiles.dart';
 
 part 'theme_center.dart';
+part 'life_preview.dart';
 
 class _CleanupPage extends StatefulWidget {
   const _CleanupPage();
@@ -579,7 +585,14 @@ class _PreviewMenu extends StatefulWidget {
 
 class _PreviewMenuState extends State<_PreviewMenu> {
   final menu = MenuController();
-  bool hovered = false, focused = false;
+  bool hovered = false, focused = false, playing = false;
+  Timer? hoverDelay;
+  @override
+  void dispose() {
+    hoverDelay?.cancel();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
@@ -590,13 +603,29 @@ class _PreviewMenuState extends State<_PreviewMenu> {
         onPressed: () => widget.onAction(key),
         child: Text(label));
     return MouseRegion(
-        onEnter: (_) => setState(() => hovered = true),
-        onExit: (_) => setState(() => hovered = false),
+        onEnter: (_) {
+          setState(() => hovered = true);
+          hoverDelay?.cancel();
+          hoverDelay = Timer(const Duration(seconds: 1), () {
+            if (mounted && hovered) setState(() => playing = true);
+          });
+        },
+        onExit: (_) {
+          hoverDelay?.cancel();
+          setState(() {
+            hovered = false;
+            playing = false;
+          });
+        },
         child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onLongPress: () => menu.open(),
             child: Stack(children: [
-              widget.child,
+              playing
+                  ? LifeScope(
+                      options: themeController.lifeFor(item),
+                      child: _LayoutPreview(manifest: item, live: true))
+                  : widget.child,
               Positioned(
                   top: 6,
                   right: 6,
@@ -639,7 +668,20 @@ class _LayoutPreview extends StatelessWidget {
       {required this.manifest,
       this.size = const Size(840, 510),
       this.scale = 1,
-      this.fit = BoxFit.fitWidth});
+      this.fit = BoxFit.fitWidth,
+      this.weather = "晴",
+      this.live = false,
+      this.demo,
+      this.select,
+      this.page = 0,
+      this.notice,
+      this.interactive = false});
+  final bool live, interactive;
+  final String weather;
+  final Map<String, String>? demo;
+  final ValueChanged<int>? select;
+  final ValueChanged<String>? notice;
+  final int page;
   final ThemeManifest manifest;
   final Size size;
   final double scale;
@@ -648,11 +690,22 @@ class _LayoutPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final layout = ThemeLayout.of(context);
+    final sample = demo;
+    void read(String id, BuildContext _) =>
+        notice?.call('示例日记 · ${sample?[id] ?? "写在扉页"}');
     final data = TodayModules(
-      dates: _dates,
-      openMemory: (_, __) {},
+      dates: sample == null ? _dates : Future.value(sample),
+      openMemory: read,
+      weather: Future.value(weather),
       desk: ThemeLayout.of(context).desk,
-      date: SceneDate(date: DateTime.now(), subtitle: '晴 · 23°C'),
+      date: SceneDate(
+          date: DateTime.now(),
+          subtitle: weather == '晴'
+              ? '晴 · 23°C'
+              : weather == '雨'
+                  ? '雨 · 16°C'
+                  : '雪 · -2°C'),
       stories: [
         for (final (title, excerpt) in [
           (
@@ -663,11 +716,15 @@ class _LayoutPreview extends StatelessWidget {
           ),
           ('翻阅提示', manifest.description),
         ])
-          TodayStory(id: title, title: title, excerpt: excerpt, open: (_) {})
+          TodayStory(
+              id: title,
+              title: title,
+              excerpt: excerpt,
+              open: (ctx) => read(title, ctx))
       ],
       loading: false,
-      write: (_) {},
-      search: () {},
+      write: (_) => notice?.call('预览中不会写入日记'),
+      search: () => notice?.call('这里仅展示示例数据'),
       progress: Card(
           child: Padding(
               padding: const EdgeInsets.all(20),
@@ -683,15 +740,48 @@ class _LayoutPreview extends StatelessWidget {
       queue: const SizedBox.shrink(),
       summary: const SizedBox.shrink(),
     );
+    final body = switch (page) {
+      1 => ListView(padding: const EdgeInsets.all(16), children: [
+          MemoryAtlas(
+              kind: layout.history == HistoryLayout.classic
+                  ? HistoryLayout.archive
+                  : layout.history,
+              dates: sample ?? const {},
+              open: read),
+          if (sample != null)
+            LifeData(
+                history: LifeHistory(sample),
+                weather: '',
+                child: const LifeTimeline())
+        ]),
+      2 => ListView(padding: const EdgeInsets.all(16), children: [
+          ConversationCover(starters: const [
+            (Icons.wb_sunny_outlined, '今天的心情', '聊聊今天发生的事', '今天的心情'),
+            (Icons.menu_book, '回看往事', '翻开一段旧日记', '回看往事')
+          ], onChoose: (v) => notice?.call('模拟对话 · $v'))
+        ]),
+      3 => ListView(padding: const EdgeInsets.all(16), children: [
+          const LifeProfileHeading(),
+          if (sample != null)
+            LifeData(
+                history: LifeHistory(sample),
+                weather: '',
+                child: const LifeTimeline())
+        ]),
+      _ => TodayTemplate(data)
+    };
     final viewport = MediaQuery(
       data: MediaQueryData(
           size: size,
           textScaler: TextScaler.linear(scale),
-          disableAnimations: true),
+          disableAnimations: !live ||
+              MediaQuery.disableAnimationsOf(context) ||
+              !themeController.ambient),
       child: PrimaryScrollController.none(
           child: ThemeShell(
-              selectedIndex: 0, onSelect: (_) {}, child: TodayTemplate(data))),
+              selectedIndex: page, onSelect: select ?? (_) {}, child: body)),
     );
+    if (interactive) return HeroMode(enabled: false, child: viewport);
     return ExcludeSemantics(
         child: ExcludeFocus(
             child: IgnorePointer(

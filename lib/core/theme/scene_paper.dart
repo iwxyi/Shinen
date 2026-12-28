@@ -4,6 +4,8 @@ import 'app_theme.dart';
 import 'theme_engine.dart';
 import 'ambient.dart';
 import 'daylight.dart';
+import 'life_options.dart';
+import 'life_scene.dart';
 
 extension SceneNavigation on ThemeScene {
   List<IconData> get icons => switch (this) {
@@ -78,6 +80,8 @@ class LivingPaper extends StatelessWidget {
     final ink = theme.colorScheme.primary;
     final accent = theme.shinenColors.accent;
     final light = ThemeLayout.of(context).style.light;
+    final prefs = LifeScope.of(context);
+    final years = LifeData.records(context).years.length;
     final dark = theme.brightness == Brightness.dark;
     final dawn = scene == ThemeScene.dawn;
     return ColoredBox(
@@ -91,9 +95,11 @@ class LivingPaper extends StatelessWidget {
               child: dawn
                   ? Stack(fit: StackFit.expand, children: [
                       AmbientPaint(
-                          (c, s, _) => Daylight.at(DateTime.now(), light)
-                              .draw(c, s, ink, dark),
+                          (c, s, _) =>
+                              Daylight.at(prefs.clock(DateTime.now()), light)
+                                  .draw(c, s, ink, dark, years: years),
                           interval: const Duration(minutes: 1)),
+                      const WeatherLayer(),
                       AmbientPaint((c, s, t) {
                         for (int i = 0; i < 3; i++) {
                           final x = s.width * (.27 + .24 * i) +
@@ -252,6 +258,10 @@ class _ScenePainter extends CustomPainter {
                   bottomLeft: const Radius.circular(9),
                   bottomRight: const Radius.circular(9)),
               tint(accent, .78));
+          final gem = Offset(x + 9, h * .64 - 10 + 2 * math.sin(time * 1.3));
+          canvas.drawCircle(
+              gem, 5, tint(paper, .82)..style = PaintingStyle.stroke);
+          canvas.drawCircle(gem, 2, tint(paper, .9));
         } else {
           for (double y = 28; y < h; y += 28) {
             line(0, y, w, y, faint);
@@ -310,6 +320,15 @@ class _ScenePainter extends CustomPainter {
                     Colors.transparent
                   ]).createShader(Offset.zero & size));
         if (header) {
+          for (int i = 0; i < 5; i++) {
+            final f = (time * .55 + i * .381) % 1;
+            canvas.drawOval(
+                Rect.fromCenter(
+                    center: Offset(w * (i + .45) / 5, h - 6 - i % 2 * 6),
+                    width: 4 + 36 * f,
+                    height: 2 + 6 * f),
+                tint(accent, .45 * (1 - f))..style = PaintingStyle.stroke);
+          }
           canvas.drawCircle(Offset(x, h * .5), 21, tint(accent, .95));
           canvas.drawCircle(
               Offset(x + 8, h * .5 - 6),
@@ -333,6 +352,17 @@ class _ScenePainter extends CustomPainter {
         }
         if (header) {
           final stroke = tint(ink, .65)..style = PaintingStyle.stroke;
+          final radar = Offset(x, h / 2);
+          canvas.drawArc(Rect.fromCircle(center: radar, radius: 19),
+              time * .62 - 1, 1, true, tint(ink, .16));
+          canvas.drawCircle(radar, 10, stroke);
+          for (int i = 0; i < 3; i++) {
+            final phase = (time * .62 - 2.1 * i) % (2 * math.pi);
+            canvas.drawCircle(
+                radar + Offset.fromDirection(i * 2.1, 7.0 + 4 * i),
+                1.8,
+                tint(accent, .9 * math.exp(-phase)));
+          }
           canvas.drawCircle(Offset(x, h / 2), 19, stroke);
           canvas.drawLine(Offset(x, h / 2),
               Offset(x, h / 2) + Offset.fromDirection(time * .62, 19), stroke);
@@ -349,8 +379,16 @@ class _ScenePainter extends CustomPainter {
             canvas.drawCircle(
                 Offset(34, h * .46), r, stroke..style = PaintingStyle.stroke);
           }
-          canvas.drawCircle(
-              Offset(34, h * .46), 6 + math.sin(time * 1.5), tint(accent, .68));
+          final center = Offset(34, h * .46);
+          for (int i = 0; i < 6; i++) {
+            canvas.drawCircle(
+                center +
+                    Offset.fromDirection(
+                        i * math.pi / 3, 6 + .6 * math.sin(time * 1.5)),
+                3.8,
+                tint(accent, .82));
+          }
+          canvas.drawCircle(center, 2, tint(ink, .75));
         } else {
           for (double y = 0; y < h; y += 20) {
             for (final left in [0.0, w - 6]) {

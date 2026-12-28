@@ -13,13 +13,14 @@ class _StudyShelfState extends State<_StudyShelf> {
   @override
   void initState() {
     super.initState();
-    books = widget.dates.then(RecordIndex.new);
+    books = widget.dates.then(RecordIndex.snapshot);
   }
 
   @override
   void didUpdateWidget(_StudyShelf old) {
     super.didUpdateWidget(old);
-    if (old.dates != widget.dates) books = widget.dates.then(RecordIndex.new);
+    if (old.dates != widget.dates)
+      books = widget.dates.then(RecordIndex.snapshot);
   }
 
   Future<void> browse(String month, Map<String, List<String>> entries,

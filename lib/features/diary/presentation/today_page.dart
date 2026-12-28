@@ -1,3 +1,6 @@
+import '../../../data/repositories/diary_media_repository.dart';
+import '../../../data/models/diary_attachment.dart';
+import '../../../core/theme/life_scene.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart'
@@ -67,6 +70,7 @@ class _PanelData<T> {
 }
 
 class _TodayPageState extends State<TodayPage> {
+  DateTime? _arrival;
   bool _routeCurrent = true;
   bool _entriesDirty = false;
   bool _queueDirty = false;
@@ -79,6 +83,8 @@ class _TodayPageState extends State<TodayPage> {
     super.didChangeDependencies();
     _routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
     _flushRefresh();
+    final now=DateTime.now();
+    if(_visible&&themeController.startDay(now))_arrival=now;
   }
 
   void _flushRefresh() {
@@ -106,6 +112,7 @@ class _TodayPageState extends State<TodayPage> {
       _loadPendingSummaryData();
   late _PanelData<_TodayProgressData> _progress = _PanelData(_loadTodayProgressData());
   late _PanelData<List<_TodayEchoItem>> _echoes = _PanelData(_loadTodayEchoes());
+  late final _sceneWeather=_locationWeatherFuture.then((v)=>v.weather,onError:(_)=>'');
   late final Future<LocationWeather> _locationWeatherFuture =
       locationWeatherService.getCachedCurrent();
   late Future<bool> _developerModeFuture = _loadDeveloperMode();
@@ -162,8 +169,14 @@ class _TodayPageState extends State<TodayPage> {
   Future<List<DiaryEntry>> _loadTodayEntries() =>
       repository.getEntriesForDate(DateTime.now());
 
+  Object? _lastCompletion;
   void _refreshQueue() {
     final change = AiAnalysisQueueBus.change.value;
+    if(mounted&&_visible&&change?.jobType=='diary'&&change?.state=='completed'&&
+        !identical(change,_lastCompletion)&&ModalRoute.of(context)?.isCurrent==true){
+      _lastCompletion=change;
+      LifePulse.show(context,LifeAction.analysis);
+    }
     _refreshAnalysisForQueue = _refreshAnalysisForQueue ||
         change == null ||
         change.generic ||
@@ -262,6 +275,7 @@ class _TodayPageState extends State<TodayPage> {
     );
     if (!mounted) return;
     if (result is DiaryEntry) {
+      LifePulse.show(context,LifeAction.saved);
       widget.onDiarySaved?.call(result);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) unawaited(_runQueuedAnalysis());
@@ -780,9 +794,14 @@ class _TodayPageState extends State<TodayPage> {
               ? AppConstants.diaryPageMaxWidth
               : 1120,
         ),
-        child: _buildToday(),
+        child: LifeArrival(day:_arrival,child:_buildToday()),
       ),
     );
+  }
+
+  Widget? _cover(DiaryEntry entry){
+    final file=entry.attachments.where((a)=>a.type==DiaryAttachmentType.image).firstOrNull;
+    return file==null?null:_LocalCover(key:ValueKey((entry.id,file.id,file.relativePath)),file:file);
   }
 
   Widget _buildToday() {
@@ -815,7 +834,7 @@ class _TodayPageState extends State<TodayPage> {
 
         final data = TodayModules(
           desk:ThemeLayout.of(context).desk,saveDesk:themeController.saveDesk,
-          dates:_allDatesFuture,
+          dates:_allDatesFuture,weather:_sceneWeather,
           openMemory:(id,origin) async {
             final dates=await _allDatesFuture;
             if(!dates.containsKey(id))return;
@@ -835,6 +854,7 @@ class _TodayPageState extends State<TodayPage> {
                 id: entry.id,
                 title: entry.title,
                 excerpt: entry.bodyPreview,
+                photo:entry==latestEntry?_cover(entry):null,
                 color: diaryBackground(context, entry.backgroundColor),
                 open: (card) => _openEditor(card, entry.id),
               )
@@ -1938,4 +1958,22 @@ class _UpdateDebugGroup extends StatelessWidget {
 
   String _confidence(double? value) =>
       value == null ? '' : value.toStringAsFixed(2);
+}
+
+/// Only mounted for the current lead photo in board / magazine layouts.
+class _LocalCover extends StatefulWidget{
+  const _LocalCover({required this.file,super.key});
+  final DiaryAttachment file;
+  @override
+  State<_LocalCover> createState()=>_LocalCoverState();
+}
+class _LocalCoverState extends State<_LocalCover>{
+  late final photo=const DiaryMediaRepository().readAttachment(widget.file);
+  @override
+  Widget build(BuildContext context)=>FutureBuilder<Uint8List?>(future:photo,builder:(_,shot){
+    final bytes=shot.data;
+    if(bytes==null||bytes.isEmpty)return const SizedBox.shrink();
+    return Image.memory(bytes,fit:BoxFit.cover,width:double.infinity,height:146,cacheWidth:720,
+      errorBuilder:(_,__,___)=>const SizedBox.shrink());
+  });
 }

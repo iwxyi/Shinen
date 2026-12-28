@@ -1,3 +1,4 @@
+import '../core/theme/life_options.dart';
 import 'dart:async';
 import '../core/theme/ambient.dart';
 
@@ -164,9 +165,11 @@ class _TraceStoneAppState extends State<TraceStoneApp>
               onUnlocked: () => unawaited(
                   ShinenMcpBridge.instance.restore(_navigatorKey.currentState)),
               child: AppErrorOverlay(
-                child: AmbientScope(
-                    enabled: themeController.ambient,
-                    child: child ?? const SizedBox.shrink()),
+                child: LifeScope(
+                    options: themeController.lifeFor(themeController.current),
+                    child: AmbientScope(
+                        enabled: themeController.ambient,
+                        child: child ?? const SizedBox.shrink())),
               ),
             );
           },

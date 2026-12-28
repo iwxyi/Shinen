@@ -51,9 +51,27 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                             child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
-                                  Text(source.familyName,
-                                      style:
-                                          Theme.of(ctx).textTheme.titleLarge),
+                                  Row(children: [
+                                    Expanded(
+                                        child: Text(source.familyName,
+                                            style: Theme.of(ctx)
+                                                .textTheme
+                                                .titleLarge)),
+                                    IconButton(
+                                        tooltip: '动态体验',
+                                        icon: const Icon(
+                                            Icons.play_circle_outline),
+                                        onPressed: () => Navigator.push(
+                                            ctx,
+                                            MaterialPageRoute<void>(
+                                                builder: (_) =>
+                                                    _LifePreview(chosen)))),
+                                    IconButton(
+                                        tooltip: '个性化',
+                                        icon: const Icon(Icons.tune),
+                                        onPressed: () =>
+                                            _lifeSettings(ctx, chosen))
+                                  ]),
                                   const SizedBox(height: 12),
                                   ThemeSample(
                                       manifest: chosen,
@@ -306,6 +324,8 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                         _run(() => _workshop(current));
                       case 'import':
                         _run(_import);
+                      case 'life':
+                        _lifeSettings(context, null);
                       case 'ambient':
                         _run(() => themeController
                             .setAmbient(!themeController.ambient));
@@ -322,6 +342,8 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
                             value: 'ambient',
                             checked: themeController.ambient,
                             child: const Text('环境动效')),
+                        const PopupMenuItem(
+                            value: 'life', child: Text('全局场景偏好')),
                         const PopupMenuDivider(),
                         PopupMenuItem(
                             value: 'undo',

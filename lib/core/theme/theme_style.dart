@@ -134,6 +134,17 @@ class ThemeStyle {
             .copyWith(shape: shape, margin: EdgeInsets.all(5 * spacing / 100)),
         dialogTheme: base.dialogTheme.copyWith(shape: shape),
         chipTheme: base.chipTheme.copyWith(shape: shape),
+        popupMenuTheme: base.popupMenuTheme.copyWith(shape: shape),
+        bottomSheetTheme: base.bottomSheetTheme.copyWith(
+            shape: RoundedRectangleBorder(
+                borderRadius:
+                    BorderRadius.vertical(top: Radius.circular(corner)))),
+        snackBarTheme: base.snackBarTheme
+            .copyWith(shape: shape, behavior: SnackBarBehavior.floating),
+        outlinedButtonTheme: OutlinedButtonThemeData(
+            style: ButtonStyle(shape: WidgetStatePropertyAll(shape))),
+        iconButtonTheme: IconButtonThemeData(
+            style: ButtonStyle(shape: WidgetStatePropertyAll(shape))),
         inputDecorationTheme: base.inputDecorationTheme.copyWith(
             border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(corner))),

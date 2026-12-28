@@ -2,6 +2,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
+import 'support/theme_fonts.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -16,36 +17,6 @@ import 'package:trace_stone/features/diary/presentation/diary_home_page.dart';
 import 'package:trace_stone/features/diary/presentation/diary_edit_page.dart';
 import 'package:trace_stone/features/settings/presentation/settings_page.dart';
 import 'package:trace_stone/app/theme_controller.dart';
-
-Future<void> _fonts() async {
-  final root = Platform.environment['FLUTTER_ROOT']!;
-  final fonts = '$root/bin/cache/artifacts/material_fonts';
-  for (final family in [
-    'Roboto',
-    'Ahem',
-    'Georgia',
-    'SimSun',
-    'Consolas',
-    'MaterialIcons'
-  ]) {
-    final paths = family == 'MaterialIcons'
-        ? ['$fonts/materialicons-regular.otf']
-        : Platform.isWindows
-            ? [
-                'C:/Windows/Fonts/${family == 'Georgia' || family == 'SimSun' ? 'simsun.ttc' : 'Deng.ttf'}'
-              ]
-            : [
-                '$fonts/roboto-regular.ttf',
-                'assets/fonts/ShinenUICJK-Regular.otf'
-              ];
-    final loader = FontLoader(family);
-    for (final path in paths) {
-      loader.addFont(
-          Future.value(ByteData.sublistView(File(path).readAsBytesSync())));
-    }
-    await loader.load();
-  }
-}
 
 void main() {
   const enabled = bool.fromEnvironment('THEME_GALLERY');
@@ -66,7 +37,7 @@ void main() {
         .setMockMethodCallHandler(
             const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
             (call) async => null);
-    await tester.runAsync(_fonts);
+    await tester.runAsync(loadGalleryFonts);
     await tester.pumpWidget(const MaterialApp(home: Scaffold()));
     final preload = tester.element(find.byType(Scaffold));
     await tester.runAsync(() async {
@@ -300,27 +271,35 @@ void main() {
             await tester.pumpAndSettle();
             expect(tester.takeException(), isNull,
                 reason: '${manifest.id} $mode $page $spec');
-            final file = '${manifest.id}-$page-$mode-${spec}x$scale.png';
-            await tester.runAsync(() async {
-              final boundary = key.currentContext!.findRenderObject()!
-                  as RenderRepaintBoundary;
-              final image = await boundary.toImage();
-              expect(image.width, dims.first.toInt());
-              expect(image.height, dims.last.toInt());
-              final bytes =
-                  await image.toByteData(format: ui.ImageByteFormat.png);
-              File('${dir.path}/$file')
-                  .writeAsBytesSync(bytes!.buffer.asUint8List());
-              image.dispose();
-            });
-            shots.add({
-              'theme': manifest.familyName,
-              'page': labels[page]!,
-              'mode': mode,
-              'size': spec,
-              'file': file,
-              'scale': scale
-            });
+            const samples =
+                int.fromEnvironment('MOTION_SAMPLES', defaultValue: 1);
+            for (int sample = 0; sample < samples; sample++) {
+              if (sample > 0)
+                await tester.pump(const Duration(milliseconds: 200));
+              final suffix = sample == 0 ? '' : '-frame$sample';
+              final file =
+                  '${manifest.id}-$page-$mode-${spec}x$scale$suffix.png';
+              await tester.runAsync(() async {
+                final boundary = key.currentContext!.findRenderObject()!
+                    as RenderRepaintBoundary;
+                final image = await boundary.toImage();
+                expect(image.width, dims.first.toInt());
+                expect(image.height, dims.last.toInt());
+                final bytes =
+                    await image.toByteData(format: ui.ImageByteFormat.png);
+                File('${dir.path}/$file')
+                    .writeAsBytesSync(bytes!.buffer.asUint8List());
+                image.dispose();
+              });
+              shots.add({
+                'theme': manifest.familyName,
+                'page': sample == 0 ? labels[page]! : '动效 · ${sample * 200} ms',
+                'mode': mode,
+                'size': spec,
+                'file': file,
+                'scale': scale
+              });
+            }
           }
         }
       }
@@ -367,6 +346,11 @@ void main() {
     final template = File('tool/theme_gallery.html').readAsStringSync();
     File('${dir.path}/index.html').writeAsStringSync(
         template.replaceFirst('/*SHOTS*/', jsonEncode(shots)));
+    if (const int.fromEnvironment('MOTION_SAMPLES', defaultValue: 1) > 1) {
+      final player = File('tool/theme_motion.html').readAsStringSync();
+      File('${dir.path}/motion.html').writeAsStringSync(
+          player.replaceFirst('/*SHOTS*/', jsonEncode(shots)));
+    }
     expect(shots, isNotEmpty);
   }, skip: !enabled, timeout: const Timeout(Duration(minutes: 20)));
 }

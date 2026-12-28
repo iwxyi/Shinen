@@ -21,7 +21,7 @@ class Daylight {
   Offset body(Size s) =>
       Offset(s.width * (.33 + .46 * phase), 64 - altitude * 38);
 
-  void draw(Canvas c, Size s, Color ink, bool dark) {
+  void draw(Canvas c, Size s, Color ink, bool dark, {int years = 0}) {
     final w = s.width, h = s.height;
     final center = body(s);
     final glow = 1 - (daylight * 2 - 1).abs();
@@ -80,7 +80,7 @@ class Daylight {
     } else {
       c.drawCircle(center, 16, disk);
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 3 + math.min(3, years); i++) {
       final y = 58.0 + i * 15;
       final ridge = Path()..moveTo(0, y);
       for (int j = 1; j <= 88; j++) {

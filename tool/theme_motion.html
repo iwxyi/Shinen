@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拾年 · 动效采样</title>
+<style>
+body{font:15px system-ui;margin:0 auto;max-width:860px;padding:18px;background:#f4f2ea;color:#243831}
+h1{font-size:22px;margin:0}header,footer{display:flex;flex-wrap:wrap;align-items:center;gap:12px;justify-content:center}
+select,button{font:inherit;border:1px solid #abc4b9;border-radius:10px;padding:8px;background:#fff;color:inherit}
+main{display:flex;justify-content:center;margin:14px 0}img{width:auto;height:auto;max-width:100%;max-height:72vh;border-radius:10px;box-shadow:0 8px 25px #152f291c}p{text-align:center;font-size:13px}
+</style>
+<header><h1>拾年 · 动效采样</h1><select aria-label="主题"></select><button id="play">播放</button></header>
+<main><img alt="主题采样帧"></main>
+<footer><input type="range" min="0" value="0" aria-label="帧"><output></output></footer>
+<p>示例日记 · 每 200 毫秒采样一帧 · 仅用于对照画面变化，实际应用更流畅</p>
+<script>
+const shots=/*SHOTS*/, groups=new Map();
+for(const shot of shots){
+  const key=shot.file.replace(/-frame[0-9]+[.]png$/,'.png');
+  if(!groups.has(key))groups.set(key,[]);
+  groups.get(key).push(shot);
+}
+const choice=document.querySelector('select'),picture=document.querySelector('img'),
+  slider=document.querySelector('input'),label=document.querySelector('output'),play=document.querySelector('#play');
+let images=[],timer;
+for(const [key,group] of groups){
+  const first=group[0];
+  choice.add(new Option([first.theme,key.split('-')[0],first.mode,first.size].join(' · '),key));
+}
+function frame(i){
+  slider.value=i;
+  picture.src=images[i].src;
+  label.textContent=(i*200)+' ms';
+}
+function load(){
+  images=groups.get(choice.value).map(s=>{const img=new Image();img.src=s.file;return img;});
+  slider.max=images.length-1;
+  frame(0);
+}
+function pause(){clearInterval(timer);timer=null;play.textContent='播放';}
+choice.onchange=load;
+slider.oninput=()=>{pause();frame(Number(slider.value));};
+play.onclick=()=>{
+  if(timer){pause();return;}
+  play.textContent='暂停';
+  timer=setInterval(()=>frame((Number(slider.value)+1)%images.length),200);
+};
+document.onvisibilitychange=()=>{if(document.hidden)pause()};
+load();
+if(!matchMedia('(prefers-reduced-motion: reduce)').matches)play.click();
+</script></html>

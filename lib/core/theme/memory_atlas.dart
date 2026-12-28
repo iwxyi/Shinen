@@ -3,9 +3,12 @@ import 'package:flutter/material.dart';
 import 'theme_engine.dart';
 import 'scene_paper.dart';
 import 'ambient.dart';
+import 'life_options.dart';
+import 'life_scene.dart';
 import 'record_growth.dart';
 
 part 'archive_views.dart';
+part 'garden_flower.dart';
 
 typedef OpenMemory = void Function(String id, BuildContext origin);
 
@@ -45,7 +48,7 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
   }
 
   void _index() {
-    _records = RecordIndex(widget.dates);
+    _records = RecordIndex.snapshot(widget.dates);
     if (!_byMonth.containsKey(_month)) _month = _months.lastOrNull;
   }
 
@@ -185,7 +188,8 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                               years.length,
                               selectedYear,
                               theme.colorScheme.primary,
-                              _records.stage);
+                              LifeScope.of(context).growth ? _records.stage : 0,
+                              LifeScope.of(context).season);
                           return GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTapUp: (details) {
@@ -210,12 +214,16 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                                 RepaintBoundary(
                                     child:
                                         CustomPaint(size: size, painter: art)),
-                                AtlasAir(kind)
+                                const WeatherLayer(),
+                                AtlasAir(kind,
+                                    anniversary: LifeScope.of(context).growth &&
+                                        _records.anniversary(DateTime.now()))
                               ])));
                         }))))),
         const SizedBox(height: 8),
       ],
-      if (kind == HistoryLayout.galaxy || kind == HistoryLayout.garden)
+      if (LifeScope.of(context).growth &&
+          (kind == HistoryLayout.galaxy || kind == HistoryLayout.garden))
         Padding(
             padding: const EdgeInsets.only(bottom: 6),
             child: Text(_records.caption(kind == HistoryLayout.galaxy),
@@ -275,8 +283,18 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
 }
 
 class _AtlasPainter extends CustomPainter {
-  const _AtlasPainter(this.kind, this.days, this.month, this.t, this.dark,
-      this.yearCount, this.selectedYear, this.tint, this.stage);
+  const _AtlasPainter(
+      this.kind,
+      this.days,
+      this.month,
+      this.t,
+      this.dark,
+      this.yearCount,
+      this.selectedYear,
+      this.tint,
+      this.stage,
+      this.seasonChoice);
+  final LifeSeason seasonChoice;
   final int stage;
   final Color tint;
   final int yearCount, selectedYear;
@@ -285,7 +303,9 @@ class _AtlasPainter extends CustomPainter {
   final String month;
   final double t;
   final bool dark;
-  int get season => int.parse(month.substring(5)) % 12 ~/ 3;
+  int get season => seasonChoice == LifeSeason.local
+      ? int.parse(month.substring(5)) % 12 ~/ 3
+      : seasonChoice.index % 4;
   double _radius(int i) => .21 + .24 * (i + 1) / math.max(yearCount, 1);
   Offset point(Size size, String day) {
     final i = int.parse(day.substring(8)) - 1;
@@ -299,7 +319,7 @@ class _AtlasPainter extends CustomPainter {
     final rand = math.Random(i + int.parse(month.replaceAll('-', '')));
     final x = w * (col + .5 + (rand.nextDouble() - .5) * .48) / 8;
     return Offset(
-        x,
+        kind == HistoryLayout.garden && w >= 36 ? x.clamp(16.0, w - 16) : x,
         h *
             (kind == HistoryLayout.garden
                 ? .34 + row * .146 + rand.nextDouble() * .065
@@ -437,34 +457,7 @@ class _AtlasPainter extends CustomPainter {
               line(Colors.white70, 1));
         }
       } else if (garden) {
-        final bottom = p + Offset(0, h * .17);
-        c.drawCircle(
-            p,
-            20 * t,
-            Paint()
-              ..shader = RadialGradient(
-                      colors: [const Color(0xcc203420), Colors.transparent])
-                  .createShader(Rect.fromCircle(center: p, radius: 21)));
-        c.drawLine(bottom, Offset.lerp(bottom, p, t)!,
-            line(const Color(0xff315639), 2));
-        c.drawOval(
-            Rect.fromCenter(
-                center: p + const Offset(5, 16), width: 12, height: 6),
-            fill(const Color(0xffa8c77f)));
-        final petal = Color.lerp(
-            const [
-              Color(0xfff2f7ff),
-              Color(0xffffb5bf),
-              Color(0xffffe687),
-              Color(0xffff995a)
-            ][season],
-            tint,
-            .15)!;
-        for (int i = 0; i < 6; i++) {
-          c.drawCircle(p + Offset.fromDirection(i * math.pi / 3, 6 * t),
-              4.7 * t, fill(petal));
-        }
-        c.drawCircle(p, 3.5 * t, fill(const Color(0xff94502c)));
+        _GardenFlower(day, season, tint).paint(c, s, p, t);
       } else {
         c.drawCircle(p, 6 * t,
             fill(dark ? const Color(0xffffd391) : const Color(0xff913f2d)));
@@ -475,6 +468,7 @@ class _AtlasPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_AtlasPainter old) =>
+      seasonChoice != old.seasonChoice ||
       stage != old.stage ||
       tint != old.tint ||
       yearCount != old.yearCount ||

@@ -1,3 +1,4 @@
+import '../../../core/theme/life_scene.dart';
 import 'package:flutter/material.dart';
 
 import '../../../data/repositories/diary_repository.dart';
@@ -51,6 +52,7 @@ class _RecycleBinPageState extends State<RecycleBinPage> {
 
   Future<void> _restore(DiaryTrashItem item) async {
     await _repository.restoreFromTrash(item.entry.id);
+    if(mounted)LifePulse.show(context,LifeAction.restored);
     await _queueRunner.enqueue(item.entry, start: false);
     if (!mounted) return;
     setState(() {

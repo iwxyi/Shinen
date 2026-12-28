@@ -1,3 +1,4 @@
+import 'life_scene.dart';
 import 'package:flutter/material.dart';
 import 'theme_engine.dart';
 import 'scene_paper.dart';
@@ -16,33 +17,7 @@ class ConversationCover extends StatelessWidget {
     final text = theme.textTheme;
     final style = ThemeLayout.of(context).style;
     final finish = style.finish;
-    final title = switch (ThemeLayout.of(context).today) {
-      TodayLayout.board => '墙上回信',
-      TodayLayout.cabinet => '归档来函',
-      TodayLayout.reel => '放映室留言',
-      TodayLayout.shelf => '借阅手记',
-      TodayLayout.tear => '台历便笺',
-      TodayLayout.metrics => '观察日志',
-      TodayLayout.month => '月末寄语',
-      TodayLayout.soft => '轻声说',
-      TodayLayout.neon => '深空接收站',
-      TodayLayout.issue => '本期访谈',
-      TodayLayout.quest => '旅店伙伴',
-      TodayLayout.mini => '瓶中信',
-      TodayLayout.sketch => '兔子来信',
-      TodayLayout.loft => '阁楼夜话',
-      _ => switch (finish) {
-          Finish.press => '读者来信',
-          Finish.linen => '页边随笔',
-          Finish.walnut => '书桌信箱',
-          Finish.wash => '寄语山间',
-          Finish.bloom => '花园回信',
-          Finish.orbit => '星际信号',
-          Finish.pixel => 'CHAT.EXE',
-          Finish.crystal => '聊点什么？',
-          _ => '从哪里聊起？'
-        }
-    };
+    final title = ThemeLayout.of(context).today.identity.$1;
     Widget row(int i) {
       final (icon, label, detail, draft) = starters[i];
       final retro = finish == Finish.pixel;
@@ -189,6 +164,7 @@ class ConversationCover extends StatelessWidget {
     return Align(
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 600), child: body));
+            constraints: const BoxConstraints(maxWidth: 600),
+            child: SurfaceFinish(child: body)));
   }
 }
