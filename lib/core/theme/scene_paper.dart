@@ -506,7 +506,11 @@ class SceneDate extends StatelessWidget {
     final style = scene == ThemeScene.dawn || scene == ThemeScene.frost
         ? base.copyWith(fontFamily: 'Roboto')
         : base;
-    final detail = Text(subtitle ?? '',
+    final meta = subtitle ?? (switch (scene) {
+      ThemeScene.blueprint || ThemeScene.film || ThemeScene.letter => day,
+      _ => null,
+    });
+    final detail = Text(meta ?? '',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: theme.textTheme.bodySmall?.copyWith(height: 1.2));
@@ -529,7 +533,7 @@ class SceneDate extends StatelessWidget {
                 child: Text(split ? '${date.month}月 · $day' : title,
                     style: style.copyWith(
                         height: 1.15, fontSize: split ? 16 : 19))),
-            if (subtitle != null) ...[const SizedBox(height: 2), detail],
+            if (meta != null) ...[const SizedBox(height: 2), detail],
           ])),
     ]);
   }

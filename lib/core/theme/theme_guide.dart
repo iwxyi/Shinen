@@ -28,7 +28,7 @@ extension ThemeGuide on ThemeManifest {
         TodayLayout.dashboard => '把常用模块拖到前面，调整栏宽。拾年会记住你排好的桌面。',
         TodayLayout.retro => '水光随波跳动，偶尔有小猫经过。年度目录可以按月查阅。打开文件看日记，去时光按月份找旧文件。',
         TodayLayout.study => '每个写过日记的月份装订成一册。点书脊重读那个月，或轻点台灯看光里的微尘。',
-        TodayLayout.ink => '山间飞鸟掠过，偶尔有小舟经过。到时光展开横卷，沿着山水回看旧日。',
+        TodayLayout.ink => '江上小舟随水远去。画角的「积墨」记下写过日记的天数，每满 365 天添一枚印记，最多十枚。',
         TodayLayout.glass => '大气泡在玻璃下舒展漂移，小气泡从底部升起。翻页时，水光仍在流动。',
         TodayLayout.board => '拖动图钉微调便签。今天最新一篇日记里的首张照片也会出现在墙上。',
         TodayLayout.cabinet => '点抽屉标签展开内容。想查旧记录，可以在时光里按月份翻找文件。',

@@ -357,10 +357,18 @@ class _LifeTimelineState extends State<LifeTimeline> {
     final year =
         data.years.containsKey(selected) ? selected! : data.years.keys.last;
     final days = data.years[year]!;
-    final series = [
-      for (int i = 1; i <= 12; i++)
-        data.index.byMonth['$year-${i.toString().padLeft(2, "0")}']?.length ?? 0
-    ];
+    final series = <int>[];
+    var entries = 0;
+    for (int i = 1; i <= 12; i++) {
+      final daysInMonth =
+          data.index.byMonth['$year-${i.toString().padLeft(2, "0")}'];
+      series.add(daysInMonth?.length ?? 0);
+      if (daysInMonth != null) {
+        for (final ids in daysInMonth.values) {
+          entries += ids.length;
+        }
+      }
+    }
     final months = series.where((n) => n > 0).length;
     final kind = ThemeLayout.of(context).today;
     final weekday =
@@ -368,7 +376,7 @@ class _LifeTimelineState extends State<LifeTimeline> {
     final title = switch (kind) {
       TodayLayout.feed => '山海拾光 · ${data.years.length} 年',
       TodayLayout.newspaper => '合订本 · $days 期',
-      TodayLayout.book => '年度书页 · $days 页',
+      TodayLayout.book => '年度书页 · $entries 页',
       TodayLayout.dashboard => '常写于周$weekday · $days 天',
       TodayLayout.retro => '$year / $months 个文件夹',
       TodayLayout.galaxy => '星系 · $days 颗星',
@@ -377,7 +385,7 @@ class _LifeTimelineState extends State<LifeTimeline> {
       TodayLayout.study => '年度藏书 · $months 册',
       TodayLayout.ink => '山水长卷 · $months 段',
       TodayLayout.glass => '水光 · $days 滴',
-      TodayLayout.board => '时光墙 · $days 张便笺',
+      TodayLayout.board => '时光墙 · $entries 张便笺',
       TodayLayout.cabinet => '年度归档 · $months 卷',
       TodayLayout.reel => '年度影集 · $months 卷',
       TodayLayout.shelf => '书架 · $months 册',
@@ -385,7 +393,7 @@ class _LifeTimelineState extends State<LifeTimeline> {
       TodayLayout.metrics => '最常在周${weekday}记录',
       TodayLayout.month => '手帐 · $days 枚印章',
       TodayLayout.soft => '云迹 · $months 个月',
-      TodayLayout.neon => 'FM $year · $days 次发声',
+      TodayLayout.neon => 'FM $year · $entries 次发声',
       TodayLayout.issue => '年度特刊 · $months 期',
       TodayLayout.quest => '足迹 · $days 站',
       TodayLayout.mini => '生长日记 · $days 天',
@@ -555,14 +563,18 @@ class LifeProfileHeading extends StatelessWidget {
     final theme = Theme.of(context);
     return Padding(
         padding: const EdgeInsets.only(bottom: 12),
-        child: Row(children: [
-          Icon(identity.$3, size: 20, color: theme.colorScheme.primary),
-          const SizedBox(width: 10),
-          Flexible(
-              child: Text(identity.$2, style: theme.textTheme.titleMedium)),
-          const SizedBox(width: 12),
-          const Expanded(child: Divider())
-        ]));
+        child: LayoutBuilder(builder: (context, constraints) {
+          return Row(children: [
+            Icon(identity.$3, size: 20, color: theme.colorScheme.primary),
+            const SizedBox(width: 10),
+            ConstrainedBox(
+                constraints:
+                    BoxConstraints(maxWidth: constraints.maxWidth * .7),
+                child: Text(identity.$2, style: theme.textTheme.titleMedium)),
+            const SizedBox(width: 12),
+            const Expanded(child: Divider())
+          ]);
+        }));
   }
 }
 

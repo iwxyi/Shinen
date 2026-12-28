@@ -17,6 +17,8 @@ class ConversationCover extends StatelessWidget {
     final text = theme.textTheme;
     final style = ThemeLayout.of(context).style;
     final finish = style.finish;
+    final compact = MediaQuery.sizeOf(context).width < 360;
+    final stagger = compact ? 10.0 : 24.0;
     final title = ThemeLayout.of(context).today.identity.$1;
     Widget row(int i) {
       final (icon, label, detail, draft) = starters[i];
@@ -25,9 +27,14 @@ class ConversationCover extends StatelessWidget {
       final paper = finish == Finish.linen || finish == Finish.wash;
       final orbit = finish == Finish.orbit;
       final color = retro || orbit ? Colors.white : c.onSurface;
+      final radius = BorderRadius.circular(
+          retro || press || paper || orbit ? 0 : style.corner);
       return Material(
+          borderRadius: radius,
+          clipBehavior: Clip.antiAlias,
           color: Colors.transparent,
           child: InkWell(
+              borderRadius: radius,
               onTap: () => onChoose(draft),
               child: Padding(
                   padding: EdgeInsets.symmetric(
@@ -68,7 +75,7 @@ class ConversationCover extends StatelessWidget {
     }
 
     final head = Text(title,
-        style: text.headlineMedium?.copyWith(fontWeight: FontWeight.bold));
+        style: text.headlineSmall?.copyWith(fontWeight: FontWeight.bold));
     final plate = switch (finish) {
       Finish.wash => 'ink',
       Finish.bloom => 'garden',
@@ -131,7 +138,10 @@ class ConversationCover extends StatelessWidget {
               Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             head,
             const SizedBox(height: 4),
-            Text(finish == Finish.press ? 'LETTERS   /   03' : '随手留一句，慢慢展开。',
+            Text(
+                finish == Finish.press
+                    ? "LETTERS   /   ${starters.length.toString().padLeft(2, '0')}"
+                    : '随手留一句，慢慢展开。',
                 style: text.labelMedium),
             for (int i = 0; i < starters.length; i++) ...[
               Divider(color: c.outline),
@@ -144,17 +154,22 @@ class ConversationCover extends StatelessWidget {
                 padding: const EdgeInsets.only(bottom: 16),
                 child: ClipRRect(
                     borderRadius: BorderRadius.circular(style.corner),
-                    child: SizedBox(height: 142, child: ArtPlate(plate)))),
+                    child: SizedBox(
+                        height: (MediaQuery.sizeOf(context).height * .15)
+                            .clamp(64.0, 132.0),
+                        child: ArtPlate(plate)))),
           head,
           const SizedBox(height: 12),
           for (int i = 0; i < starters.length; i++)
             Padding(
                 padding: EdgeInsets.only(
                     bottom: 10,
-                    left: finish == Finish.crystal && i == 1 ? 24 : 0,
-                    right: finish == Finish.crystal && i != 1 ? 24 : 0),
+                    left: finish == Finish.crystal && i == 1 ? stagger : 0,
+                    right: finish == Finish.crystal && i != 1 ? stagger : 0),
                 child: Material(
-                    color: c.surface.withValues(alpha: .88),
+                    clipBehavior: Clip.antiAlias,
+                    color: c.surface.withValues(
+                        alpha: theme.brightness == Brightness.dark ? .94 : .9),
                     shape: RoundedRectangleBorder(
                         side: BorderSide(color: c.outlineVariant),
                         borderRadius: BorderRadius.circular(style.corner)),

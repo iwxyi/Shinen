@@ -19,10 +19,12 @@ class MemoryAtlas extends StatefulWidget {
       required this.kind,
       required this.dates,
       required this.open,
+      this.onTimeline,
       this.compact = false});
   final HistoryLayout kind;
   final Map<String, String> dates;
   final OpenMemory open;
+  final VoidCallback? onTimeline;
   final bool compact;
   @override
   State<MemoryAtlas> createState() => _MemoryAtlasState();
@@ -38,6 +40,14 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
   @override
   void initState() {
     super.initState();
+    if (widget.onTimeline != null) {
+      final saved = PageStorage.maybeOf(context)
+          ?.readState(context, identifier: ('review-atlas', widget.kind));
+      if (saved is (String?, bool?)) {
+        _month = saved.$1;
+        _list = saved.$2;
+      }
+    }
     _index();
   }
 
@@ -50,6 +60,17 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
   void _index() {
     _records = RecordIndex.snapshot(widget.dates);
     if (!_byMonth.containsKey(_month)) _month = _months.lastOrNull;
+  }
+
+  void _change({String? month, bool? list}) {
+    setState(() {
+      _month = month ?? _month;
+      _list = list ?? _list;
+    });
+    if (widget.onTimeline != null) {
+      PageStorage.maybeOf(context)?.writeState(context, (_month, _list),
+          identifier: ('review-atlas', widget.kind));
+    }
   }
 
   void _chooseDay(String day, BuildContext origin) {
@@ -95,20 +116,26 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
     }.contains(kind);
     final years = _months.map((m) => m.substring(0, 4)).toSet().toList();
     final selectedYear = years.indexOf(month.substring(0, 4));
+    final today = ThemeLayout.of(context).today;
     final title = switch (kind) {
       HistoryLayout.galaxy => '记忆星系',
       HistoryLayout.garden => '四季庭院',
       HistoryLayout.rings => '人生年轮',
       HistoryLayout.editions => '往期报刊',
       HistoryLayout.chapters => '章节目录',
-      HistoryLayout.files => '日记文件夹',
-      HistoryLayout.almanac => '书房月历',
+      HistoryLayout.files => today == TodayLayout.cabinet ? '月份档案' : '日记文件夹',
+      HistoryLayout.almanac => switch (today) {
+          TodayLayout.study => '书房月历',
+          TodayLayout.soft => '云端月历',
+          TodayLayout.tear => '台历回放',
+          _ => '记录月历',
+        },
       HistoryLayout.scroll => '山水纪行',
-      HistoryLayout.mosaic => '回忆墙',
-      HistoryLayout.frames => '底片目录',
+      HistoryLayout.mosaic => today == TodayLayout.mini ? '回忆收纳盒' : '回忆墙',
+      HistoryLayout.frames => today == TodayLayout.neon ? '信号记录' : '底片目录',
       HistoryLayout.spines => '本月藏书',
       HistoryLayout.heat => '记录热图',
-      HistoryLayout.trail => '旅程足迹',
+      HistoryLayout.trail => today == TodayLayout.sketch ? '绘本目录' : '旅程足迹',
       _ => '时光合订本'
     };
     final reduced = MediaQuery.disableAnimationsOf(context) ||
@@ -124,18 +151,24 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
           children: [
             Text(const bool.fromEnvironment('THEME_BLIND') ? '记录足迹' : title,
                 style: theme.textTheme.titleLarge),
-            if (!archive)
-              TextButton.icon(
-                  onPressed: () => setState(() => _list = !list),
-                  icon: Icon(list ? Icons.landscape_outlined : Icons.list),
-                  label: Text(list ? '图景' : '日期列表')),
+            Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
+              if (!archive && !MediaQuery.accessibleNavigationOf(context))
+                TextButton.icon(
+                    onPressed: () => _change(list: !list),
+                    icon: Icon(list ? Icons.landscape_outlined : Icons.list),
+                    label: Text(list ? '图景' : '日期列表')),
+              if (widget.onTimeline != null)
+                IconButton(
+                    tooltip: '时间线',
+                    onPressed: widget.onTimeline,
+                    icon: const Icon(Icons.view_timeline_outlined)),
+            ]),
           ]),
       Row(children: [
         IconButton(
             tooltip: '上一个有记录的月',
-            onPressed: index > 0
-                ? () => setState(() => _month = _months[index - 1])
-                : null,
+            onPressed:
+                index > 0 ? () => _change(month: _months[index - 1]) : null,
             icon: const Icon(Icons.chevron_left)),
         Expanded(
             child: Center(
@@ -152,11 +185,11 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                                 alignment: Alignment.center,
                                 child: Text(m))
                         ],
-                        onChanged: (v) => setState(() => _month = v)))),
+                        onChanged: (v) => _change(month: v)))),
         IconButton(
             tooltip: '下一个有记录的月',
             onPressed: index >= 0 && index + 1 < _months.length
-                ? () => setState(() => _month = _months[index + 1])
+                ? () => _change(month: _months[index + 1])
                 : null,
             icon: const Icon(Icons.chevron_right)),
       ]),
@@ -216,6 +249,7 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                                         CustomPaint(size: size, painter: art)),
                                 const WeatherLayer(),
                                 AtlasAir(kind,
+                                    month: month,
                                     anniversary: LifeScope.of(context).growth &&
                                         _records.anniversary(DateTime.now()))
                               ])));
@@ -233,15 +267,16 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
         SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(children: [
-              for (final (i, year) in years.indexed)
+              for (final (i, year) in years.indexed.toList().reversed)
                 Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
                         label: Text(year, style: theme.textTheme.labelLarge),
                         selected: i == selectedYear,
                         onSelected: (_) {
-                          setState(() => _month =
-                              _months.lastWhere((m) => m.startsWith(year)));
+                          _change(
+                              month:
+                                  _months.lastWhere((m) => m.startsWith(year)));
                         })),
             ])),
       if (days.isEmpty)
@@ -405,13 +440,13 @@ class _AtlasPainter extends CustomPainter {
     } else {
       final center = s.center(Offset.zero);
       final wood = dark ? const Color(0xffe3bd90) : const Color(0xff804a2f);
-      for (int i = 1; i <= 20; i++) {
+      for (int i = 1; i <= 12; i++) {
         final path = Path();
         for (int j = 0; j <= 144; j++) {
           final a = j * math.pi / 72;
           final r = math.min(w, h) *
               i *
-              .031 *
+              .052 *
               (1 + .035 * math.sin(5 * a + i * .14) + .024 * math.sin(8 * a));
           final p = center + Offset.fromDirection(a, r);
           if (j == 0) {
@@ -420,18 +455,15 @@ class _AtlasPainter extends CustomPainter {
             path.lineTo(p.dx, p.dy);
           }
         }
-        c.drawPath(
-            path,
-            line(wood.withValues(alpha: i % 5 == 0 ? .52 : .24),
-                i % 5 == 0 ? 2 : 1));
+        c.drawPath(path, line(wood.withValues(alpha: .15), .8));
       }
       // One data ring per recorded year; wood grain above is decorative.
       for (int i = 0; i < yearCount; i++) {
         c.drawCircle(
             center,
             math.min(w, h) * _radius(i),
-            line(wood.withValues(alpha: i == selectedYear ? .84 : .36),
-                i == selectedYear ? 2.5 : 1));
+            line(wood.withValues(alpha: i == selectedYear ? .95 : .55),
+                i == selectedYear ? 2.5 : 1.3));
       }
       final text = TextPainter(
           text: TextSpan(

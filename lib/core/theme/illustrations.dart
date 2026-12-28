@@ -179,6 +179,7 @@ class _Illustration extends CustomPainter {
       case TodayLayout.mini:
         oval(180, 200, 166, 23, ink.withValues(alpha: .10));
         rect(22, 195, 316, 7, accent, 3);
+        final foliage = Color.lerp(leaf, env.seasonColor, .44)!;
         for (int i = -2; i <= 2; i++) {
           final wind = .42 * math.sin(time * 1.45 + i * .45) + breeze;
           final x = 180.0 + 23 * i + 5 * wind,
@@ -199,7 +200,8 @@ class _Illustration extends CustomPainter {
                 ..moveTo(0, h)
                 ..cubicTo(-19, h * .4, -12, -14, 2, -h)
                 ..cubicTo(17, -4, 14, 12, 0, h),
-              paint(Color.lerp(leaf, i.isEven ? gold : ink, .12 * (i + 2))!));
+              paint(
+                  Color.lerp(foliage, i.isEven ? gold : ink, .12 * (i + 2))!));
           line(0, h, 1, -h * .63, cream.withValues(alpha: .64), 1.4);
           line(0, 6, -6, -1, cream.withValues(alpha: .5), 1);
           line(0, 1, 6, -6, cream.withValues(alpha: .5), 1);
@@ -436,26 +438,23 @@ class _Illustration extends CustomPainter {
           line(x + 6, wing, x, y, night, 1.6);
         }
         poly([0, 248, 0, 180, 107, 136, 223, 225, 360, 108, 360, 248], leaf);
-        poly([
-          94,
-          248,
-          211,
-          202,
-          183,
-          187,
-          244,
-          155,
-          198,
-          187,
-          241,
-          205,
-          168,
-          248
-        ], gold);
+        final river = Path()
+          ..moveTo(94, 248)
+          ..lineTo(211, 202)
+          ..lineTo(183, 187)
+          ..lineTo(244, 155)
+          ..lineTo(198, 187)
+          ..lineTo(241, 205)
+          ..lineTo(168, 248)
+          ..close();
+        canvas.drawPath(river, paint(gold));
+        canvas.save();
+        canvas.clipPath(river);
         for (int i = 0; i < 6; i++) {
           final x = 207 - 11.0 * i + 4 * math.sin(time * 1.8 + i);
           line(x, 211 + 6.0 * i, x + 11, 211 + 6.0 * i, cream, 2);
         }
+        canvas.restore();
         for (int i = 0; i < 7; i++)
           line(16, 209 + 5.0 * i, 74 - i * 6, 209 + 5.0 * i, white, 2);
       case TodayLayout.neon:

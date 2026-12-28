@@ -41,30 +41,33 @@ Future<void> _lifeSettings(BuildContext context, ThemeManifest? item) async {
                           value.motion.index,
                           (i) => value =
                               value.copyWith(motion: LifeMotion.values[i])),
-                      choices(
-                          '场景光线',
-                          const ['跟随时间', '晨光', '正午', '黄昏', '月夜'],
-                          value.time.index,
-                          (i) =>
-                              value = value.copyWith(time: LifeTime.values[i])),
-                      choices(
-                          '季节',
-                          const ['自动', '春', '夏', '秋', '冬'],
-                          value.season.index,
-                          (i) => value =
-                              value.copyWith(season: LifeSeason.values[i])),
+                      if (item == null || item.hasClock || item.classic)
+                        choices(
+                            '场景光线',
+                            const ['跟随时间', '晨光', '正午', '黄昏', '月夜'],
+                            value.time.index,
+                            (i) => value =
+                                value.copyWith(time: LifeTime.values[i])),
+                      if (item == null || item.hasSeason)
+                        choices(
+                            '季节',
+                            const ['自动', '春', '夏', '秋', '冬'],
+                            value.season.index,
+                            (i) => value =
+                                value.copyWith(season: LifeSeason.values[i])),
                       choices(
                           '装饰浓度',
                           const ['清淡', '适中', '丰富'],
                           value.density - 1,
                           (i) => value = value.copyWith(density: i + 1)),
-                      SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('天气联动'),
-                          subtitle: const Text('有天气数据时，在支持的场景呈现雨雪'),
-                          value: value.weather,
-                          onChanged: (v) =>
-                              update(() => value = value.copyWith(weather: v))),
+                      if (item == null || item.hasWeather || item.classic)
+                        SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('天气联动'),
+                            subtitle: const Text('有天气数据时，在支持的场景呈现雨雪'),
+                            value: value.weather,
+                            onChanged: (v) => update(
+                                () => value = value.copyWith(weather: v))),
                       SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           title: const Text('成长装饰与年度足迹'),
@@ -90,32 +93,73 @@ Future<void> _lifeSettings(BuildContext context, ThemeManifest? item) async {
 }
 
 class _LifePreview extends StatefulWidget {
-  const _LifePreview(this.item);
+  const _LifePreview(this.item, this.tones, this.onTone);
+  final List<ThemeManifest> tones;
+  final ValueChanged<ThemeManifest> onTone;
   final ThemeManifest item;
   @override
   State<_LifePreview> createState() => _LifePreviewState();
 }
 
 class _LifePreviewState extends State<_LifePreview> {
-  int page = 0, days = 1;
+  late ThemeManifest item = widget.item;
+  int page = 0;
+  DeskLayout? previewDesk;
   bool? dark;
   String weather = '晴';
-  late LifeOptions options = themeController.lifeFor(widget.item);
-  late Map<String, String> dates = _dates();
-  Map<String, String> _dates() {
-    final today = DateTime.now();
-    return {
-      for (int i = 0; i < days; i++)
-        'sample-$i': DateTime(today.year, today.month, today.day - i)
-            .toIso8601String()
-            .substring(0, 10)
-    };
+  late LifeOptions options =
+      themeController.lifeFor(widget.item).copyWith(growth: true);
+  late ThemePreviewPlan plan = ThemePreviewPlan.forTheme(item);
+  late int step = plan.steps.firstOrNull ?? 0;
+  late Map<String, String> dates = plan.dates(step, DateTime.now());
+
+  void chooseStep(int value) {
+    step = value;
+    if (plan.unit == PreviewUnit.light) {
+      options = options.copyWith(
+          time: switch (step) {
+        8 => LifeTime.morning,
+        12 => LifeTime.noon,
+        17 => LifeTime.dusk,
+        _ => LifeTime.night,
+      });
+      dark = step == 22;
+    } else {
+      dates = plan.dates(value, DateTime.now());
+      options = options.copyWith(growth: true);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (plan.unit == PreviewUnit.light) chooseStep(step);
+  }
+
+  void changeTone(ThemeManifest tone) {
+    final next = ThemePreviewPlan.forTheme(tone);
+    if (next.unit != plan.unit) {
+      plan = next;
+      options = themeController.lifeFor(tone).copyWith(growth: true);
+      weather = '晴';
+      step = plan.steps.firstOrNull ?? 0;
+      dates = plan.dates(step, DateTime.now());
+      if (plan.unit == PreviewUnit.light) chooseStep(step);
+    }
+    item = tone;
   }
 
   @override
   Widget build(BuildContext context) {
     final night = dark ?? Theme.of(context).brightness == Brightness.dark;
-    final item = widget.item;
+    final compact = MediaQuery.sizeOf(context).width < 420;
+    final showSeason = item.hasSeason &&
+        (page == 0 || page == 1 && item.layout.history == HistoryLayout.garden);
+    final showSteps = plan.steps.isNotEmpty &&
+        page != 2 &&
+        (page == 0 || plan.unit != PreviewUnit.light) &&
+        !(page == 3 && plan.unit == PreviewUnit.entries);
+
     return Theme(
         data: item.resolve(dark: night, desk: themeController.deskFor(item)),
         child: LifeScope(
@@ -123,20 +167,57 @@ class _LifePreviewState extends State<_LifePreview> {
             child: ScaffoldMessenger(
                 child: Scaffold(
                     appBar: AppBar(
-                        title: Text('${item.familyName} · 体验',
-                            style: const TextStyle(fontSize: 16)),
+                        titleSpacing: 4,
+                        title: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                  compact
+                                      ? item.familyName
+                                      : '${item.familyName} · ${item.toneName}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 16,
+                                      height: 1.35,
+                                      fontFamily: "Roboto",
+                                      fontFamilyFallback: ["ShinenUICJK"])),
+                              if (showSteps)
+                                Text(
+                                    page == 0
+                                        ? plan.hint
+                                        : '模拟记录 · ${plan.label(step)}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 12,
+                                        height: 1.35,
+                                        fontFamily: "Roboto",
+                                        fontFamilyFallback: ["ShinenUICJK"])),
+                            ]),
                         actions: [
-                          if (const {
-                            TodayLayout.feed,
-                            TodayLayout.garden,
-                            TodayLayout.rings,
-                            TodayLayout.study,
-                            TodayLayout.ink
-                          }.contains(item.layout.today))
+                          PopupMenuButton<ThemeManifest>(
+                              tooltip: '切换配色',
+                              icon: const Icon(Icons.palette_outlined),
+                              onSelected: (tone) {
+                                setState(() => changeTone(tone));
+                                widget.onTone(tone);
+                              },
+                              itemBuilder: (_) => [
+                                    for (final tone in widget.tones)
+                                      CheckedPopupMenuItem(
+                                        value: tone,
+                                        checked: tone.id == item.id &&
+                                            tone.tone == item.tone,
+                                        child: Text(tone.toneName),
+                                      )
+                                  ]),
+                          if (item.hasWeather && page == 0)
                             PopupMenuButton<String>(
                                 tooltip: '模拟天气',
                                 icon: Icon(weather == '晴'
-                                    ? Icons.wb_sunny_outlined
+                                    ? Icons.cloud_outlined
                                     : weather == '雨'
                                         ? Icons.water_drop_outlined
                                         : Icons.ac_unit),
@@ -153,6 +234,10 @@ class _LifePreviewState extends State<_LifePreview> {
                               icon: Icon(
                                   night ? Icons.dark_mode : Icons.light_mode),
                               onPressed: () => setState(() {
+                                    if (plan.unit == PreviewUnit.light) {
+                                      chooseStep(night ? 12 : 22);
+                                      return;
+                                    }
                                     dark = !night;
                                     options = options.copyWith(
                                         time: night
@@ -162,44 +247,122 @@ class _LifePreviewState extends State<_LifePreview> {
                         ]),
                     body: SafeArea(
                         child: Column(children: [
-                      SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Row(children: [
-                            for (final entry in const {
-                              1: '第 1 天',
-                              365: '1 年',
-                              1825: '5 年',
-                              3650: '10 年'
-                            }.entries)
-                              Padding(
-                                  padding: const EdgeInsets.only(right: 6),
-                                  child: ChoiceChip(
-                                      label: Text(entry.value),
-                                      selected: entry.key == days,
-                                      onSelected: (_) => setState(() {
-                                            days = entry.key;
-                                            dates = _dates();
-                                            options =
-                                                options.copyWith(growth: true);
-                                          }))),
-                            DropdownButton<LifeSeason>(
-                                value: options.season,
-                                items: [
-                                  for (final v in LifeSeason.values)
-                                    DropdownMenuItem(
-                                        value: v,
-                                        child: Text(const [
-                                          '自动季节',
-                                          '春季',
-                                          '夏季',
-                                          '秋季',
-                                          '冬季'
-                                        ][v.index]))
-                                ],
-                                onChanged: (v) => setState(() =>
-                                    options = options.copyWith(season: v)))
-                          ])),
+                      if (showSteps || showSeason)
+                        Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              if (showSteps)
+                                Flexible(child:
+                                    LayoutBuilder(builder: (ctx, bounds) {
+                                  final extent = MediaQuery.textScalerOf(ctx)
+                                      .scale(plan.unit == PreviewUnit.months
+                                          ? 84
+                                          : 74);
+                                  final all = bounds.maxWidth >=
+                                      plan.steps.length * extent + 12;
+                                  final visible = all
+                                      ? plan.steps.length
+                                      : ((bounds.maxWidth - 86) /
+                                              (compact &&
+                                                      plan.steps.last < 1000 &&
+                                                      plan.unit ==
+                                                          PreviewUnit.days
+                                                  ? 55
+                                                  : extent))
+                                          .floor()
+                                          .clamp(0, plan.steps.length);
+                                  final extra = plan.steps.skip(visible);
+                                  return SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      child: Row(children: [
+                                        for (final value
+                                            in plan.steps.take(visible))
+                                          Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 3),
+                                              child: ChoiceChip(
+                                                  padding: compact
+                                                      ? const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 2)
+                                                      : null,
+                                                  labelPadding: compact
+                                                      ? const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 6)
+                                                      : null,
+                                                  tooltip: plan.hint,
+                                                  showCheckmark: false,
+                                                  label:
+                                                      Text(plan.label(value)),
+                                                  selected: step == value,
+                                                  onSelected: (_) => setState(
+                                                      () =>
+                                                          chooseStep(value)))),
+                                        if (extra.isNotEmpty)
+                                          PopupMenuButton<int>(
+                                              tooltip: '更多阶段',
+                                              onSelected: (v) =>
+                                                  setState(() => chooseStep(v)),
+                                              itemBuilder: (_) => [
+                                                    for (final v in extra)
+                                                      CheckedPopupMenuItem(
+                                                          value: v,
+                                                          checked: v == step,
+                                                          child: Text(
+                                                              plan.label(v)))
+                                                  ],
+                                              child: Padding(
+                                                  padding: const EdgeInsets
+                                                      .symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 12),
+                                                  child: Row(children: [
+                                                    Text(extra.contains(step)
+                                                        ? plan.label(step)
+                                                        : '更多'),
+                                                    const Icon(
+                                                        Icons.arrow_drop_down)
+                                                  ]))),
+                                      ]));
+                                })),
+                              if (showSeason)
+                                Padding(
+                                    padding: const EdgeInsets.only(right: 12),
+                                    child: DropdownButtonHideUnderline(
+                                        child: DropdownButton<LifeSeason>(
+                                            value: options.season,
+                                            selectedItemBuilder: compact
+                                                ? (context) => [
+                                                      for (final v
+                                                          in LifeSeason.values)
+                                                        Center(
+                                                            child: Text(const [
+                                                          '四季',
+                                                          '春',
+                                                          '夏',
+                                                          '秋',
+                                                          '冬'
+                                                        ][v.index]))
+                                                    ]
+                                                : null,
+                                            items: [
+                                              for (final v in LifeSeason.values)
+                                                DropdownMenuItem(
+                                                    value: v,
+                                                    child: Text(const [
+                                                      '自动季节',
+                                                      '春季',
+                                                      '夏季',
+                                                      '秋季',
+                                                      '冬季'
+                                                    ][v.index]))
+                                            ],
+                                            onChanged: (v) => setState(() =>
+                                                options = options.copyWith(
+                                                    season: v)))))
+                            ]),
                       Expanded(
                           child: LayoutBuilder(
                               builder: (ctx, box) => _LayoutPreview(
@@ -208,6 +371,9 @@ class _LifePreviewState extends State<_LifePreview> {
                                   live: true,
                                   interactive: true,
                                   demo: dates,
+                                  desk: previewDesk,
+                                  onDeskChanged: (v) =>
+                                      setState(() => previewDesk = v),
                                   weather: weather,
                                   page: page,
                                   select: (n) => setState(() => page = n),

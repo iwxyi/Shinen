@@ -359,19 +359,18 @@ class _ProfileContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final layout=ThemeLayout.of(context).profile;
-    final tools=_ProfileAiToolsCard(
-            memoryCount: loadingInitial ? null : data.memoryCount,
-            webdavConfigured: data.webdavConfigured);
-    final portrait=loadingInitial ?
-          const Center(
+    final layout = ThemeLayout.of(context).profile;
+    final tools = _ProfileAiToolsCard(
+        memoryCount: loadingInitial ? null : data.memoryCount,
+        webdavConfigured: data.webdavConfigured);
+    final portrait = loadingInitial
+        ? const Center(
             child: Padding(
               padding: EdgeInsets.all(24),
               child: CircularProgressIndicator(),
             ),
           )
-        :
-          _UserProfileCard(
+        : _UserProfileCard(
             profileState: data.profileState,
             profileJob: data.profileJob,
             developerMode: data.developerMode,
@@ -379,18 +378,28 @@ class _ProfileContent extends StatelessWidget {
             onRebuildProfile: onRebuildProfile,
             onReviseObservation: onReviseObservation,
           );
-    return LayoutBuilder(builder:(context,box){
-      final wide=layout!=ProfileLayout.cards && box.maxWidth>=700;
-      final controls=Column(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
-        const LifeProfileHeading(),
-        SurfaceFinish(child:header),const SizedBox(height:16),tools,
+    return LayoutBuilder(builder: (context, box) {
+      final wide = layout != ProfileLayout.cards && box.maxWidth >= 700;
+      final controls =
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        header,
+        const SizedBox(height: 16),
+        tools,
       ]);
-      return ListView(key:const PageStorageKey('profile-content'),
-        physics:const AlwaysScrollableScrollPhysics(),padding:const EdgeInsets.all(20),children:[
-          if(wide)Row(crossAxisAlignment:CrossAxisAlignment.start,children:[
-            Expanded(child:controls),const SizedBox(width:18),Expanded(child:portrait)
-          ])else ...[controls,const SizedBox(height:24),portrait],
-        ]);
+      return ListView(
+          key: const PageStorageKey('profile-content'),
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          children: [
+            const LifeProfileHeading(),
+            if (wide)
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Expanded(child: controls),
+                const SizedBox(width: 16),
+                Expanded(child: portrait)
+              ])
+            else ...[controls, const SizedBox(height: 16), portrait],
+          ]);
     });
   }
 }
@@ -444,9 +453,11 @@ class _ProfileHeader extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Card(
+      margin: EdgeInsets.zero,
       elevation: 0,
       clipBehavior: Clip.antiAlias,
-      child: Column(
+      child: SurfaceFinish(
+          child: Column(
         children: [
           InkWell(
             onTap: loggedIn ? onOpenAccount : onLogin,
@@ -490,7 +501,7 @@ class _ProfileHeader extends StatelessWidget {
             ),
           ],
         ],
-      ),
+      )),
     );
   }
 }
@@ -505,6 +516,7 @@ class _ProfileAiToolsCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Card(
+      margin: EdgeInsets.zero,
       elevation: 0,
       child: Column(
         children: [
@@ -598,7 +610,8 @@ class _UserProfileCardState extends State<_UserProfileCard> {
 
   List<String> _profileStatus(AiUserProfileState state) => [
         state.label,
-        '引用 ${state.sourceEntryCount} 篇 · 日记共 ${state.totalEntryCount} 篇',
+        '引用 ${state.sourceEntryCount} 篇',
+        '日记共 ${state.totalEntryCount} 篇',
         if (state.changedEntryCount > 0) '变化 ${state.changedEntryCount} 篇',
       ];
 
@@ -743,38 +756,54 @@ class _UserProfileCardState extends State<_UserProfileCard> {
             .toList();
     final page = readings.isEmpty ? 0 : _firstPortrait % readings.length;
     return Card(
+      margin: EdgeInsets.zero,
       elevation: 0,
       child: Padding(
-        padding: const EdgeInsets.all(18),
+        padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                const Icon(Icons.psychology_alt_outlined, size: 22),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text('用户画像', style: theme.textTheme.titleLarge),
-                ),
-                if (developerMode && profile != null && state != null)
-                  IconButton(
-                    tooltip: '复制画像',
-                    icon: const Icon(Icons.copy_outlined),
-                    onPressed: () => _copyProfile(context, state, profile),
-                  ),
-                FilledButton.tonalIcon(
-                  onPressed: rebuildingProfile ? null : onRebuildProfile,
-                  icon: rebuildingProfile
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.auto_awesome_outlined),
-                  label: Text(rebuildingProfile ? '正在生成' : '重新生成'),
-                ),
-              ],
-            ),
+            SizedBox(
+                width: double.infinity,
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      const Icon(Icons.psychology_alt_outlined, size: 22),
+                      const SizedBox(width: 8),
+                      Flexible(
+                          child:
+                              Text('用户画像', style: theme.textTheme.titleLarge)),
+                    ]),
+                    Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (developerMode && profile != null && state != null)
+                            IconButton(
+                              tooltip: '复制画像',
+                              icon: const Icon(Icons.copy_outlined),
+                              onPressed: () =>
+                                  _copyProfile(context, state, profile),
+                            ),
+                          FilledButton.tonalIcon(
+                            onPressed:
+                                rebuildingProfile ? null : onRebuildProfile,
+                            icon: rebuildingProfile
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.auto_awesome_outlined),
+                            label: Text(rebuildingProfile ? '正在生成' : '重新生成'),
+                          ),
+                        ]),
+                  ],
+                )),
             const SizedBox(height: 12),
             if (_generationIssue case final reason?)
               Padding(
@@ -782,11 +811,15 @@ class _UserProfileCardState extends State<_UserProfileCard> {
                 child: Text(reason, style: theme.textTheme.bodySmall),
               ),
             if (state != null) ...[
-              Text(
-                _profileStatus(state).join(' · '),
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
+              Wrap(
+                spacing: 12,
+                runSpacing: 4,
+                children: [
+                  for (final part in _profileStatus(state))
+                    Text(part, style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    )),
+                ],
               ),
               const SizedBox(height: 12),
             ],

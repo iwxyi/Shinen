@@ -53,6 +53,7 @@ class _DiaryQueueTileState extends State<DiaryQueueTile> {
           icon: Icons.auto_awesome_motion_outlined,
           title: DiaryQueueTile.title,
           status: snapshot.data,
+          adaptive: true,
           route: AppRoutes.aiTaskQueue,
         ),
       );

@@ -657,7 +657,8 @@ enum ThemeScene {
               : null,
       fontFamilyFallback: [
         if (serif) ...['Songti SC', 'SimSun', 'Noto Serif CJK SC'],
-        if (kIsWeb) 'ShinenUICJK',
+        'ShinenUICJK',
+        'Roboto',
       ],
       letterSpacing: switch (this) {
         letter => 2,

@@ -334,8 +334,14 @@ class _ReviewPageState extends State<ReviewPage> {
       appBar: AppBar(
         titleSpacing: 20,
         centerTitle: !_isSelectionMode,
-        leadingWidth: _isSelectionMode ? null : 60,
-        leading: _isSelectionMode ? null : Center(child: Text(_appBarTitle)),
+        leadingWidth: _isSelectionMode ? null : 72,
+        leading: _isSelectionMode ? null : Padding(
+          padding: const EdgeInsets.only(left: 20),
+          child: Align(alignment: Alignment.centerLeft, child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(_appBarTitle, style: Theme.of(context).textTheme.titleLarge),
+          )),
+        ),
         title: _isSelectionMode
             ? Text(_appBarTitle)
             : _ReviewViewSwitcher(
@@ -384,14 +390,34 @@ class _ReviewPageState extends State<ReviewPage> {
     if(kind==HistoryLayout.classic||_selectedIndex!=2||_isSelectionMode||_isLoadingEntries||_entriesError!=null){
       return _buildBody();
     }
-    return Column(children:[
-      Align(alignment:Alignment.centerRight,child:TextButton.icon(
-        onPressed:()=>setState(()=>_classic=!_classic),icon:Icon(_classic?Icons.auto_awesome:Icons.view_list),
-        label:Text(_classic?'主题视图':'时间线'))),
-      Expanded(child:_classic?_buildBody():ListView(padding:const EdgeInsets.fromLTRB(20,0,20,28),children:[
-        MemoryAtlas(kind:kind,dates:_entryDates,open:_openEntry),
-      ])),
-    ]);
+    if (_classic) {
+      return Column(children: [
+        Align(
+          alignment: Alignment.centerRight,
+          child: Padding(
+            padding: const EdgeInsets.only(right: 20),
+            child: TextButton.icon(
+              onPressed: () => setState(() => _classic = false),
+              icon: const Icon(Icons.auto_awesome),
+              label: const Text('主题视图'),
+            ),
+          ),
+        ),
+        Expanded(child: _buildBody()),
+      ]);
+    }
+    return ListView(
+      key: PageStorageKey(('review-atlas-scroll', kind)),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
+      children: [
+        MemoryAtlas(
+          kind: kind,
+          dates: _entryDates,
+          open: _openEntry,
+          onTimeline: () => setState(() => _classic = true),
+        ),
+      ],
+    );
   }
 
   Widget _buildBody() {

@@ -41,79 +41,114 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
         isScrollControlled: true,
         useSafeArea: true,
         showDragHandle: true,
-        builder: (ctx) => StatefulBuilder(
-            builder: (ctx, update) => SingleChildScrollView(
-                child: Center(
-                    child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 540),
-                        child: Padding(
-                            padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
-                            child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Row(children: [
-                                    Expanded(
-                                        child: Text(source.familyName,
-                                            style: Theme.of(ctx)
-                                                .textTheme
-                                                .titleLarge)),
-                                    IconButton(
-                                        tooltip: '动态体验',
-                                        icon: const Icon(
-                                            Icons.play_circle_outline),
-                                        onPressed: () => Navigator.push(
-                                            ctx,
-                                            MaterialPageRoute<void>(
-                                                builder: (_) =>
-                                                    _LifePreview(chosen)))),
-                                    IconButton(
-                                        tooltip: '个性化',
-                                        icon: const Icon(Icons.tune),
-                                        onPressed: () =>
-                                            _lifeSettings(ctx, chosen))
-                                  ]),
-                                  const SizedBox(height: 12),
-                                  ThemeSample(
-                                      manifest: chosen,
-                                      selected: false,
-                                      onTap: () => Navigator.push(
-                                          ctx,
-                                          MaterialPageRoute<void>(
-                                              builder: (_) =>
-                                                  _SizeLab(initial: chosen)))),
-                                  const SizedBox(height: 12),
-                                  if (!chosen.id.startsWith('user-')) ...[
-                                    Text(chosen.discovery,
-                                        style:
-                                            Theme.of(ctx).textTheme.bodyMedium),
-                                    const SizedBox(height: 8)
-                                  ],
-                                  Wrap(spacing: 8, runSpacing: 4, children: [
-                                    for (final m in options)
-                                      ChoiceChip(
-                                          avatar: CircleAvatar(
-                                              backgroundColor: m
-                                                  .resolve(
-                                                      dark: Theme.of(ctx)
-                                                              .brightness ==
-                                                          Brightness.dark)
-                                                  .colorScheme
-                                                  .primary),
-                                          label: Text(m.toneName,
+        builder: (ctx) => StatefulBuilder(builder: (ctx, update) {
+              final compact = MediaQuery.sizeOf(ctx).height < 600;
+              final sample = ThemeSample(
+                  manifest: chosen,
+                  selected: false,
+                  onTap: () => Navigator.push(
+                      ctx,
+                      MaterialPageRoute<void>(
+                          builder: (_) => _SizeLab(initial: chosen))));
+              return Align(
+                  alignment: Alignment.bottomCenter,
+                  heightFactor: 1,
+                  child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 540),
+                      child: Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+                          child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Flexible(
+                                    child: SingleChildScrollView(
+                                        child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.stretch,
+                                            children: [
+                                      Wrap(
+                                        alignment: WrapAlignment.spaceBetween,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        children: [
+                                          Text(source.familyName,
                                               style: Theme.of(ctx)
                                                   .textTheme
-                                                  .labelLarge),
-                                          selected: chosen.id == m.id &&
-                                              chosen.tone == m.tone,
-                                          onSelected: (_) =>
-                                              update(() => chosen = m))
-                                  ]),
-                                  const SizedBox(height: 12),
-                                  FilledButton(
-                                      onPressed: () =>
-                                          Navigator.pop(ctx, chosen),
-                                      child: const Text('应用配色'))
-                                ])))))));
+                                                  .titleLarge),
+                                          Wrap(children: [
+                                            TextButton.icon(
+                                                icon: const Icon(
+                                                    Icons.play_circle_outline),
+                                                label: const Text('动态体验'),
+                                                onPressed: () => Navigator.push(
+                                                    ctx,
+                                                    MaterialPageRoute<void>(
+                                                        builder: (_) =>
+                                                            _LifePreview(
+                                                                chosen, options,
+                                                                (value) {
+                                                              if (ctx.mounted)
+                                                                update(() =>
+                                                                    chosen =
+                                                                        value);
+                                                            })))),
+                                            TextButton.icon(
+                                                icon: const Icon(Icons.tune),
+                                                label: const Text('个性化'),
+                                                onPressed: () =>
+                                                    _lifeSettings(ctx, chosen)),
+                                          ]),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 12),
+                                      if (!compact) ...[
+                                        sample,
+                                        const SizedBox(height: 12)
+                                      ],
+                                      if (!chosen.id.startsWith('user-')) ...[
+                                        Text(chosen.discovery,
+                                            style: Theme.of(ctx)
+                                                .textTheme
+                                                .bodyMedium),
+                                        const SizedBox(height: 8)
+                                      ],
+                                      Wrap(
+                                          spacing: 8,
+                                          runSpacing: 4,
+                                          children: [
+                                            for (final m in options)
+                                              ChoiceChip(
+                                                  avatar: CircleAvatar(
+                                                      backgroundColor: m
+                                                          .resolve(
+                                                              dark: Theme.of(
+                                                                          ctx)
+                                                                      .brightness ==
+                                                                  Brightness
+                                                                      .dark)
+                                                          .colorScheme
+                                                          .primary),
+                                                  label: Text(m.toneName,
+                                                      style: Theme.of(ctx)
+                                                          .textTheme
+                                                          .labelLarge),
+                                                  selected: chosen.id == m.id &&
+                                                      chosen.tone == m.tone,
+                                                  onSelected: (_) =>
+                                                      update(() => chosen = m))
+                                          ]),
+                                      if (compact) ...[
+                                        const SizedBox(height: 8),
+                                        sample
+                                      ],
+                                    ]))),
+                                const SizedBox(height: 12),
+                                FilledButton(
+                                    onPressed: () => Navigator.pop(ctx, chosen),
+                                    child: const Text('应用配色'))
+                              ]))));
+            }));
     if (result != null) await themeController.select(result);
   }
 
@@ -273,9 +308,8 @@ class _ThemeSettingsPageState extends State<_ThemeSettingsPage> {
             selected: item.id == current.id && item.version == current.version,
             onColors: _section == 1 ? null : () => _run(() => _colors(item)),
             onAction: (action) => _run(() => _manage(item, action)),
-            onTap: () => _run(() => item.classic && _section == 0
-                ? _colors(item)
-                : themeController.select(item))),
+            onTap: () => _run(() =>
+                _section == 0 ? _colors(item) : themeController.select(item))),
         if (_section == 1 && themeController.mediaMissing(item))
           TextButton.icon(
               icon: const Icon(Icons.warning_amber),
@@ -827,7 +861,7 @@ class _SizeLabState extends State<_SizeLab> {
                       : manifest.variants.map((v) => manifest.withTone(v.$2)))
                     DropdownMenuItem(
                         value: choice.classic ? choice.id : choice.toneName,
-                        child: Text('配色 · ${choice.toneName}'))
+                        child: Text(choice.toneName))
                 ],
                 onChanged: (value) => setState(() => manifest = manifest.classic
                     ? ThemeRegistry.lookup(value)

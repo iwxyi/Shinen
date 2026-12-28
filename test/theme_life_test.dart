@@ -119,17 +119,28 @@ void main() {
     }
 
     await press(find.text('主题设置'));
-    await press(find.byKey(const ValueKey('colors-daily')));
+    await press(find.byKey(const ValueKey('sample-daily')));
+    expect(themeController.current.id, original.id);
+    expect(find.text('应用配色'), findsOneWidget);
     await capture('detail');
-    await press(find.byTooltip('个性化'));
+    await press(find.text('个性化'));
     await press(find.text('沉浸'));
     await capture('settings');
     await press(find.text('保存偏好'));
-    await press(find.byTooltip('动态体验'));
-    await press(find.text('10 年'));
+    await press(find.text('动态体验'));
+    expect(find.text('自动季节'), findsNothing);
+    await press(find.text('3650 天'));
     await press(find.byTooltip('模拟日夜'));
     await capture('demo');
     await press(find.text('时光'));
+    await press(find.byTooltip('切换配色'));
+    await press(find.widgetWithText(CheckedPopupMenuItem<ThemeManifest>, '蓝墨'));
+    expect(themeController.current, original);
+    expect(
+        t
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '3650 天'))
+            .selected,
+        isTrue);
     await capture('archive');
     expect(find.byType(MemoryAtlas), findsOneWidget);
     expect(t.widget<MemoryAtlas>(find.byType(MemoryAtlas)).dates.length, 3650);
@@ -137,6 +148,21 @@ void main() {
     expect(find.byType(ConversationCover), findsOneWidget);
     await press(find.text('我'));
     expect(find.byType(LifeProfileHeading), findsOneWidget);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(t.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '蓝墨')).selected,
+        isTrue);
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(390, 380);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.binding.setSurfaceSize(const Size(390, 380));
+    await t.pumpAndSettle();
+    expect(find.text('应用配色').hitTestable(), findsOneWidget);
+    expect(find.widgetWithText(ChoiceChip, '蓝墨').hitTestable(), findsOneWidget);
+    await capture('compact');
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
     expect(themeController.current, original);
     await t.pumpWidget(const SizedBox());
   });

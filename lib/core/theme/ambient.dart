@@ -192,7 +192,8 @@ class _Frame extends CustomPainter {
 
 // Decorative particles only. Interactive dates stay fixed in the atlas.
 class AtlasAir extends StatelessWidget {
-  const AtlasAir(this.kind, {super.key, this.anniversary = false});
+  const AtlasAir(this.kind, {super.key, this.anniversary = false, this.month});
+  final String? month;
   final bool anniversary;
   final HistoryLayout kind;
   static final stars = List.generate(
@@ -201,7 +202,8 @@ class AtlasAir extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final prefs = LifeScope.of(context);
-    final season = prefs.seasonAt(DateTime.now());
+    final season = prefs
+        .seasonAt(month == null ? DateTime.now() : DateTime.parse('$month-01'));
     return AmbientPaint((c, s, t) {
       final w = s.width, h = s.height;
       if (kind == HistoryLayout.galaxy) {

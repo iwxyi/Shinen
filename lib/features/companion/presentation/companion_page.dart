@@ -594,9 +594,10 @@ class _CompanionPageState extends State<CompanionPage> {
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 20,
-        title:Text(switch(ThemeLayout.of(context).chat){
-          ChatLayout.bubbles=>'树洞', ChatLayout.letters=>'树洞 · 往来书信',ChatLayout.terminal=>'树洞 / Chat.exe',
-        }),
+        actionsPadding: const EdgeInsets.only(right: 12),
+        title: Text(ThemeLayout.of(context).chat == ChatLayout.terminal
+            ? '树洞 / Chat.exe'
+            : '树洞', maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
           IconButton(
             tooltip: '新建会话',
@@ -1518,7 +1519,10 @@ class _ComposerBar extends StatelessWidget {
               maxLines: 5,
               textInputAction: TextInputAction.send,
               decoration: InputDecoration(
-                hintText: '写下想问的事，或想整理的感受……',
+                hintText: MediaQuery.sizeOf(context).width < 420
+                    ? '想聊点什么？'
+                    : '写下想问的事，或想整理的感受……',
+                hintMaxLines: 1,
                 contentPadding:
                     const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
               ),
@@ -1526,27 +1530,24 @@ class _ComposerBar extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 10),
-          AnimatedScale(
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutBack,
-            scale: isSending ? 0.94 : 1,
-            child: IconButton.filled(
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: controller,
+            child: AnimatedSwitcher(
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero : const Duration(milliseconds: 220),
+              child: isSending
+                  ? const SizedBox(
+                      key: ValueKey('sending'),
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.arrow_upward, key: ValueKey('send')),
+            ),
+            builder: (context, value, icon) => IconButton.filled(
               tooltip: '发送',
-              onPressed: isSending ? null : onSend,
-              icon: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 220),
-                child: isSending
-                    ? const SizedBox(
-                        key: ValueKey('sending'),
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(
-                        Icons.arrow_upward,
-                        key: ValueKey('send'),
-                      ),
-              ),
+              onPressed: isSending || value.text.trim().isEmpty ? null : onSend,
+              icon: icon!,
             ),
           ),
         ],

@@ -81,7 +81,14 @@ class _CollectionState extends State<_Collection> {
         day(DateTime(now.year, now.month, now.day + offset));
     _index(source, today);
     final dates = _dates, days = _days;
-    final current = focus ?? today;
+    final selection = focus;
+    final current = selection != null &&
+            (kind == TodayLayout.tear ||
+                kind == TodayLayout.month ||
+                kind == TodayLayout.metrics ||
+                _days.contains(selection))
+        ? selection
+        : today;
     final months = _volumes.keys.toList();
     final selected =
         _volumes.containsKey(volume) ? volume! : today.substring(0, 7);
@@ -498,7 +505,7 @@ class _CollectionState extends State<_Collection> {
                 }, interval: const Duration(milliseconds: 66)))
               ])),
           const SizedBox(height: 18),
-          label('FRAME   /   $current'),
+          label('FRAME   /   $current    ·    ${days.length} 格'),
           const Divider(),
           entries(current)
         ]);

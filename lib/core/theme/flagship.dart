@@ -79,34 +79,10 @@ class _StudioState extends State<_Studio> {
                   AmbientPaint((canvas, size, time) {
                     final paint = Paint();
                     if (ink) {
-                      final phase = environment.event(time);
-                      if (phase < 1) {
-                        canvas.save();
-                        canvas.translate((size.width + 52) * phase - 26,
-                            size.height * .76 + math.sin(time * 2) * 1.5);
-                        paint.color = const Color(0xff493734);
-                        canvas.drawPath(
-                            Path()
-                              ..moveTo(-17, -3)
-                              ..lineTo(16, -3)
-                              ..lineTo(10, 1)
-                              ..lineTo(-10, 1)
-                              ..close(),
-                            paint);
-                        canvas.drawPath(
-                            Path()
-                              ..moveTo(0, -4)
-                              ..lineTo(0, -22)
-                              ..quadraticBezierTo(12, -15, 11, -5)
-                              ..close(),
-                            paint..color = const Color(0xffaf5942));
-                        canvas.drawLine(
-                            const Offset(-17, 3),
-                            const Offset(12, 3),
-                            paint
-                              ..color = Colors.black26
-                              ..strokeWidth = 1);
-                        canvas.restore();
+                      if (environment.options.surprises) {
+                        paintInkBoat(canvas, size, time,
+                            immersive: environment.options.motion ==
+                                LifeMotion.immersive);
                       }
                       for (int i = 0; i < 3; i++) {
                         final x = (size.width + 100) * ((time / 29 + .34) % 1) -
@@ -168,6 +144,16 @@ class _StudioState extends State<_Studio> {
                             heightFactor: .32,
                             child: WeatherLayer())),
                   if (ink) ...[
+                    if (environment.records.days > 0)
+                      Positioned(
+                          left: 14,
+                          bottom: 10,
+                          child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 112),
+                              child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child:
+                                      InkSignature(environment.records.days)))),
                     Positioned(
                         left: 14,
                         top: 12,
@@ -233,7 +219,7 @@ class _StudioState extends State<_Studio> {
 
     final story =
         Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (count > 0)
+      if (count > 1)
         Row(children: [
           IconButton(
               tooltip: '上一篇',
@@ -372,7 +358,17 @@ class _StudioState extends State<_Studio> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [hero!, shelf])),
           const SizedBox(width: 28),
-          Expanded(flex: glass ? 2 : 4, child: glass ? data.memories : panel)
+          Expanded(
+              flex: glass ? 2 : 4,
+              child: glass
+                  ? data.memories
+                  : Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                          panel,
+                          const SizedBox(height: 16),
+                          data.progress
+                        ]))
         ])
       else ...[
         if (hero != null) ...[
@@ -389,7 +385,7 @@ class _StudioState extends State<_Studio> {
       ],
       if (!wide && shelf != null) shelf,
       const SizedBox(height: 24),
-      if (!glass) data.progress,
+      if (!glass && !wide) data.progress,
       if (!glass || !wide) data.memories,
       data.queue,
       data.summary
@@ -433,7 +429,7 @@ class _Backdrop extends StatelessWidget {
         LiquidSky(
             dark: dark,
             tint: Color.lerp(Theme.of(context).colorScheme.primary,
-                env.seasonColor, (env.records.seed % 13) / 42)!),
+                env.seasonColor, .18 + (env.records.seed % 13) / 100)!),
       if (photo != null)
         Image.memory(photo,
             fit: BoxFit.cover,
@@ -559,10 +555,21 @@ void _pixelCoast(
             2),
         p..color = light.withValues(alpha: .87 - .065 * i));
   }
+  // A wooden pier under the paws, above the water and its reflection.
+  const deck = 126.0;
+  canvas.drawRect(
+      Rect.fromLTWH(0, deck, w, 16), p..color = const Color(0xff211e38));
+  for (double left = 0; left < w; left += 30) {
+    canvas.drawRect(Rect.fromLTWH(left, deck, 28, 4),
+        p..color = dark ? const Color(0xff857798) : const Color(0xffb37967));
+    canvas.drawRect(Rect.fromLTWH(left + 4, deck + 5, 21, 2),
+        p..color = const Color(0xff584362));
+  }
   final phase = env.event(t);
   if (phase < 1) {
     final x = ((w + 64) * phase / 3).floor() * 3.0 - 32;
-    final y = 108 + 3.0 * ((t * 5).floor() % 2);
+    const y = deck - 18;
+    final stride = (t * 5).floor().isOdd;
     const cat = [
       '       b  b',
       'b      bbbb',
@@ -574,7 +581,11 @@ void _pixelCoast(
     for (final (j, row) in cat.indexed) {
       for (int i = 0; i < row.length; i++) {
         if (row[i] == ' ') continue;
-        canvas.drawRect(Rect.fromLTWH(x + 3 * i, y + 3 * j, 3, 3),
+        final paw = j == cat.length - 1;
+        final lift = paw && ((i == 2 || i == 8) == stride);
+        canvas.drawRect(
+            Rect.fromLTWH(
+                x + 3 * i + (lift ? 2 : 0), y + 3 * j - (lift ? 2 : 0), 3, 3),
             p..color = row[i] == 'y' ? light : const Color(0xff131827));
       }
     }

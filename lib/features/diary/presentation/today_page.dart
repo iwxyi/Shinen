@@ -1332,12 +1332,7 @@ class _TodayTitle extends StatelessWidget {
       future: locationWeatherFuture,
       initialData: LocationWeatherService.cachedCurrent,
       builder: (context, snapshot) {
-        final hasData = snapshot.hasData;
-        final metaLabel = !hasData &&
-                (snapshot.connectionState == ConnectionState.waiting ||
-                    snapshot.connectionState == ConnectionState.active)
-            ? '定位中'
-            : _locationWeatherLabel(snapshot.data);
+        final metaLabel = _locationWeatherLabel(snapshot.data);
 
         return SceneDate(date: date, subtitle: metaLabel);
       },
@@ -1345,7 +1340,7 @@ class _TodayTitle extends StatelessWidget {
   }
 
   String? _locationWeatherLabel(LocationWeather? value) {
-    if (value == null || value.isMissing) return '地点天气未获取';
+    if (value == null || value.isMissing) return null;
     final location = value.locationName.trim();
     final weather = [
       value.weather.trim(),
@@ -1355,7 +1350,7 @@ class _TodayTitle extends StatelessWidget {
       if (location.isNotEmpty && location != '未选择地点') location,
       if (weather.isNotEmpty) weather,
     ];
-    if (parts.isEmpty) return '地点天气未获取';
+    if (parts.isEmpty) return null;
     return parts.join(' · ');
   }
 }

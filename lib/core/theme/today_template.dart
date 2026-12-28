@@ -9,6 +9,8 @@ import 'theme_engine.dart';
 import 'memory_atlas.dart';
 import 'ambient.dart';
 import 'life_scene.dart';
+import 'ink_river.dart';
+import 'life_options.dart';
 import 'record_growth.dart';
 
 part 'today_layouts.dart';
@@ -86,6 +88,7 @@ class TodayTemplate extends StatelessWidget {
       final inline = (short || !narrow) &&
           !const {TodayLayout.book, TodayLayout.newspaper, TodayLayout.retro}
               .contains(layout);
+      final fixedCompose = narrow && MediaQuery.sizeOf(context).height >= 540;
       final compose = Builder(
           builder: (origin) => FilledButton.icon(
               onPressed: () => modules.write(origin),
@@ -101,8 +104,8 @@ class TodayTemplate extends StatelessWidget {
                   strength: .025,
                   child: ListView(
                     key: PageStorageKey('today-${layout.name}'),
-                    padding: EdgeInsets.fromLTRB(
-                        wide ? 28 : 14, 6, wide ? 28 : 14, inline ? 20 : 96),
+                    padding: EdgeInsets.fromLTRB(wide ? 28 : 14, 6,
+                        wide ? 28 : 14, inline || fixedCompose ? 20 : 96),
                     children: [
                       PageAccent(layout,
                           child: _Entrance(
@@ -131,15 +134,14 @@ class TodayTemplate extends StatelessWidget {
                     ],
                   )));
         }))),
-        bottomNavigationBar: narrow && MediaQuery.sizeOf(context).height >= 640
+        bottomNavigationBar: fixedCompose
             ? SafeArea(
                 top: false,
                 child: Padding(
                     padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
                     child: compose))
             : null,
-        floatingActionButton: inline ||
-                narrow && MediaQuery.sizeOf(context).height >= 640
+        floatingActionButton: inline || fixedCompose
             ? null
             : short
                 ? Builder(

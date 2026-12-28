@@ -278,6 +278,7 @@ void main() {
     await _settle(tester);
     final input = find.byType(TextField);
     await tester.enterText(input, '为什么总觉得累？');
+    await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     service.complete();
     await _settle(tester);
@@ -453,6 +454,7 @@ void main() {
     await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '最近我在担心什么？');
+    await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 20));
@@ -495,6 +497,7 @@ void main() {
     await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '这次为什么失败？');
+    await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await _settle(tester);
 
@@ -518,6 +521,7 @@ void main() {
     await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '帮我看看睡眠');
+    await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump(const Duration(milliseconds: 20));
 
@@ -594,6 +598,7 @@ void main() {
     await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '最近我写过哪些睡眠变化？');
+    await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await tester.pump(const Duration(milliseconds: 20));
     expect(find.text('复制问答'), findsNothing);
@@ -601,6 +606,7 @@ void main() {
     await _settle(tester);
 
     await tester.enterText(find.byType(TextField), '这些变化是什么时候开始的？');
+    await tester.pump();
     await tester.tap(find.byTooltip('发送'));
     await _settle(tester);
 

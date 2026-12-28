@@ -1,5 +1,6 @@
 import 'dart:async';
 import '../../../core/theme/life_options.dart';
+import '../../../core/theme/preview_plan.dart';
 import '../../../core/theme/life_scene.dart';
 import '../../../core/theme/memory_atlas.dart';
 import '../../../core/theme/conversation_views.dart';
@@ -606,8 +607,15 @@ class _PreviewMenuState extends State<_PreviewMenu> {
         onEnter: (_) {
           setState(() => hovered = true);
           hoverDelay?.cancel();
+          if (!themeController.ambient ||
+              MediaQuery.disableAnimationsOf(context) ||
+              themeController.lifeFor(item).motion == LifeMotion.still) return;
           hoverDelay = Timer(const Duration(seconds: 1), () {
-            if (mounted && hovered) setState(() => playing = true);
+            if (mounted &&
+                hovered &&
+                ModalRoute.of(context)?.isCurrent == true) {
+              setState(() => playing = true);
+            }
           });
         },
         onExit: (_) {
@@ -621,7 +629,12 @@ class _PreviewMenuState extends State<_PreviewMenu> {
             behavior: HitTestBehavior.opaque,
             onLongPress: () => menu.open(),
             child: Stack(children: [
-              playing
+              playing &&
+                      themeController.ambient &&
+                      !MediaQuery.disableAnimationsOf(context) &&
+                      themeController.lifeFor(item).motion !=
+                          LifeMotion.still &&
+                      ModalRoute.isCurrentOf(context) == true
                   ? LifeScope(
                       options: themeController.lifeFor(item),
                       child: _LayoutPreview(manifest: item, live: true))
@@ -672,6 +685,8 @@ class _LayoutPreview extends StatelessWidget {
       this.weather = "晴",
       this.live = false,
       this.demo,
+      this.desk,
+      this.onDeskChanged,
       this.select,
       this.page = 0,
       this.notice,
@@ -679,6 +694,8 @@ class _LayoutPreview extends StatelessWidget {
   final bool live, interactive;
   final String weather;
   final Map<String, String>? demo;
+  final DeskLayout? desk;
+  final ValueChanged<DeskLayout>? onDeskChanged;
   final ValueChanged<int>? select;
   final ValueChanged<String>? notice;
   final int page;
@@ -692,13 +709,19 @@ class _LayoutPreview extends StatelessWidget {
     final theme = Theme.of(context);
     final layout = ThemeLayout.of(context);
     final sample = demo;
+    final history = sample == null ? null : LifeHistory(sample);
+    final now = DateTime.now();
+    final day = now.toIso8601String().substring(0, 10);
+    final ids = history?.index.byMonth[day.substring(0, 7)]?[day];
+    final entryCount = sample == null ? 2 : ids?.length ?? 0;
     void read(String id, BuildContext _) =>
-        notice?.call('示例日记 · ${sample?[id] ?? "写在扉页"}');
+        notice?.call('示例日记 · ${sample?[id] ?? id}');
     final data = TodayModules(
       dates: sample == null ? _dates : Future.value(sample),
       openMemory: read,
       weather: Future.value(weather),
-      desk: ThemeLayout.of(context).desk,
+      desk: desk ?? ThemeLayout.of(context).desk,
+      saveDesk: onDeskChanged,
       date: SceneDate(
           date: DateTime.now(),
           subtitle: weather == '晴'
@@ -707,20 +730,43 @@ class _LayoutPreview extends StatelessWidget {
                   ? '雨 · 16°C'
                   : '雪 · -2°C'),
       stories: [
-        for (final (title, excerpt) in [
+        for (final (i, (title, excerpt)) in [
           (
             '写在扉页',
             manifest.id.startsWith('user-')
                 ? manifest.description
                 : manifest.discovery
           ),
-          ('翻阅提示', manifest.description),
-        ])
+          if (entryCount >= 2) ('翻阅提示', manifest.description),
+          for (int i = 3; i <= entryCount; i++)
+            (
+              '第 $i 篇 · ${const [
+                '午后的风',
+                '窗边的光',
+                '回家的路',
+                '晚霞',
+                '翻开旧书',
+                '热茶',
+                '日落',
+                '夜色'
+              ][i - 3]}',
+              const [
+                '风吹动了窗帘。',
+                '一小片阳光落在书角。',
+                '路过那家熟悉的花店。',
+                '天边的云渐渐变红。',
+                '书里还夹着去年的车票。',
+                '刚泡好的茶冒着热气。',
+                '沿河散步，看太阳落下。',
+                '街灯一盏盏亮了。'
+              ][i - 3]
+            ),
+        ].take(entryCount).indexed)
           TodayStory(
-              id: title,
+              id: ids?[i] ?? title,
               title: title,
               excerpt: excerpt,
-              open: (ctx) => read(title, ctx))
+              open: (ctx) => read(ids?[i] ?? title, ctx))
       ],
       loading: false,
       write: (_) => notice?.call('预览中不会写入日记'),
@@ -733,10 +779,20 @@ class _LayoutPreview extends StatelessWidget {
                   children: [
                     Text('时光刻度', style: theme.textTheme.titleLarge),
                     const SizedBox(height: 18),
-                    const LinearProgressIndicator(value: .62),
+                    if (history != null)
+                      Text(
+                          '累计 ${history.days} 天 · ${history.index.entryCount} 篇'),
+                    LinearProgressIndicator(
+                        value: now.day /
+                            DateUtils.getDaysInMonth(now.year, now.month)),
                   ]))),
-      memories: const Padding(
-          padding: EdgeInsets.all(20), child: Text('往日回忆  ·  去年的今天')),
+      memories: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Text(history == null
+              ? '往日回忆'
+              : history.days > 1
+                  ? '往日回忆  ·  ${history.first!.toIso8601String().substring(0, 10)}'
+                  : '记录更多日子后，在这里重温往事')),
       queue: const SizedBox.shrink(),
       summary: const SizedBox.shrink(),
     );
@@ -748,11 +804,8 @@ class _LayoutPreview extends StatelessWidget {
                   : layout.history,
               dates: sample ?? const {},
               open: read),
-          if (sample != null)
-            LifeData(
-                history: LifeHistory(sample),
-                weather: '',
-                child: const LifeTimeline())
+          if (history != null)
+            LifeData(history: history, weather: '', child: const LifeTimeline())
         ]),
       2 => ListView(padding: const EdgeInsets.all(16), children: [
           ConversationCover(starters: const [
@@ -762,13 +815,10 @@ class _LayoutPreview extends StatelessWidget {
         ]),
       3 => ListView(padding: const EdgeInsets.all(16), children: [
           const LifeProfileHeading(),
-          if (sample != null)
-            LifeData(
-                history: LifeHistory(sample),
-                weather: '',
-                child: const LifeTimeline())
+          if (history != null)
+            LifeData(history: history, weather: '', child: const LifeTimeline())
         ]),
-      _ => TodayTemplate(data)
+      _ => TodayTemplate(data, key: sample == null ? null : ObjectKey(sample))
     };
     final viewport = MediaQuery(
       data: MediaQueryData(
