@@ -181,6 +181,7 @@ class _IndexedDiaryStorage implements DiaryStorage, DiaryOrderIndex {
       await transaction.completed;
       return false;
     }
+    await SearchDelta.track(records, (key) async => await store.getObject(key) as String?);
     await Future.wait([
       transaction.completed,
       for (final date in dates.entries)

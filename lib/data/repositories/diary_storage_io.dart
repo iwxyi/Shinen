@@ -146,6 +146,8 @@ class SqliteDiaryStorage implements DiaryStorage {
         final values = await _readPage(transaction, page);
         if (page.any((key) => values[key] != expected[key])) return false;
       }
+      await SearchDelta.track(records,
+          (key) async => (await _readPage(transaction, [key]))[key]);
       final batch = transaction.batch();
       for (final change in records.entries) {
         if (change.value case final value?) {

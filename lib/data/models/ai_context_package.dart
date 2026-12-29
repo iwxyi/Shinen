@@ -153,9 +153,12 @@ class AiSearchMatch {
     required this.reasons,
     required this.matchedTokens,
     this.date,
+    this.semanticPassage,
     this.rerankSignals = const {},
   });
 
+  // Request-scoped, never a generated summary or an automatic citation.
+  final String? semanticPassage;
   final String sourceType;
   final String sourceId;
   final String entryId;

@@ -44,7 +44,9 @@ class TestDiaryStorage implements DiaryStorage {
     if (expected.entries.any((item) => _records[item.key] != item.value))
       return false;
     final dates = diaryDateChanges(changes);
-    for (final item in diaryRecordChanges(changes).entries) {
+    final records = diaryRecordChanges(changes);
+    await SearchDelta.track(records, read);
+    for (final item in records.entries) {
       if (item.value case final value?) {
         _records[item.key] = value;
       } else {

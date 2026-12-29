@@ -398,6 +398,32 @@ void main() {
   });
 
   group('AppAuthService', () {
+    test('shared refresh failure exposes only its category and keeps the session', () async {
+      SharedPreferences.setMockInitialValues({});
+      const repo = AppAuthRepository();
+      await repo.saveSession(const AppAuthSession(
+          token:'access', refreshToken:'refresh', userId:1, mobile:'private', appId:'1003'));
+      for (final category in ['network', 'http_503', 'rejected', 'invalid_response']) {
+        var calls = 0;
+        final service = AppAuthService(client: MockClient((request) async {
+          calls++;
+          if (category == 'network') throw http.ClientException('private');
+          if (category == 'http_503') return http.Response('private', 503);
+          if (category == 'rejected') return http.Response('{"code":1,"message":"private"}', 200);
+          return http.Response('{}', 200);
+        }));
+        final errors = <String>[];
+        final results = await Future.wait([
+          service.restoreSession(forceRefresh:true),
+          service.restoreSession(forceRefresh:true, onRefreshFailure:errors.add),
+        ]);
+        expect(results, [null,null]);
+        expect(calls, 1);
+        expect(errors, [category]);
+        expect((await repo.loadSession())?.refreshToken, 'refresh');
+      }
+    });
+
     test('resets a password with the bound mobile and SMS code', () async {
       SharedPreferences.setMockInitialValues({});
       final client = MockClient((request) async {
@@ -3453,6 +3479,9 @@ void main() {
       for (var i=1; i<8; i++) {
         await diaries.saveEntry(_entry(id:'day-$i',date:DateTime(2025,12,i)));
       }
+      const unrelated = '借书章放在柜台，留言簿借去开会了。';
+      await diaries.saveEntry(_entry(id:'different-event',date:DateTime(2025,12,9),
+          content:unrelated));
       final today = _entry(id:'notice-again',date:DateTime(2025,12,16),
           content:'借书章还停在上个月。\n$message');
       await diaries.saveEntry(today);
@@ -3465,6 +3494,8 @@ void main() {
       };
       final local = _AgentClient([{'day_summary':draft}]);
       final first = await DiaryAnalysisService(client:local).analyzeEntry(today);
+      expect(local.prompts.single, contains(unrelated));
+      expect(local.prompts.single, contains(message));
       final spec = local.prompts.first.split('只返回 JSON：').last;
       expect(spec, contains('"thread_id"'));
       expect(spec, contains('"comparison"'));
@@ -3488,6 +3519,8 @@ void main() {
       expect(saved.threadIds, contains(threadId));
       expect(saved.sources.where((e) => e.role==EvidenceRole.historicalComparison)
           .single.entryId,old.id);
+      expect(client.prompts.single, contains(unrelated));
+      expect(client.editorInputs.single, isNot(contains(unrelated)));
       expect(insight.relatedMemories.single.entryId,old.id);
       final thread = (await const MemoryRepository().threads().archive(asOf:today.date))
           .singleWhere((t) => t.id==threadId);
@@ -12233,12 +12266,12 @@ void main() {
       ]);
       final insight =
           await DiaryAnalysisService(client: client).analyzeEntry(current);
-      // Indexed matches alone do not provide a verified thread quote.
-      expect(client.prompts.single, isNot(contains('相关线索的已核验原文')));
-      expect(client.prompts.single, isNot(contains('current_outcome')));
-      expect(client.prompts.single, isNot(contains(earlier.content)));
+      // Re-open the matching original before offering an unarchived lead.
+      expect(client.prompts.single, contains('可能有关的原段'));
+      expect(client.prompts.single, contains('current_outcome'));
+      expect(client.prompts.single, contains(earlier.content));
       expect(client.prompts.single, isNot(contains(future.content)));
-      expect(client.prompts.single, isNot(contains(sameDay.content)));
+      expect(client.prompts.single, contains(sameDay.content));
       expect(insight.relatedMemories.first.entryId, earlier.id);
       expect(insight.relatedMemories.last.entryId, isNull);
     });

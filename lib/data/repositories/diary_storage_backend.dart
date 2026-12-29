@@ -64,6 +64,51 @@ Set<String> entriesOnSharedDays(List<String> ids, Map<String, String> days) {
   };
 }
 
+// Local only. The same transaction invalidates cached search results in
+// other tabs, including edits which change neither the date nor the ID.
+const diarySearchRevision = 'local.diarySearch.revision';
+const threadSearchRevision = 'local.threadSearch.revision';
+const observationPrefix = '${narrativeArchivePrefix}observations.v2.';
+
+// The revision token is local to the database. Keep only a short in-memory
+// chain of deltas so a missed write (e.g. another tab) forces a clean rebuild.
+// An aborted transaction cannot be followed: its token never becomes current.
+class SearchDelta {
+  SearchDelta._(this.previous, this.ids);
+  final String? previous;
+  final Set<String> ids;
+  static final _recent = <String, SearchDelta>{};
+
+  static Future<void> track(Map<String, String?> records,
+      Future<String?> Function(String) read) async {
+    for (final (prefix, key) in const [
+      ('diary.entries.', diarySearchRevision),
+      (observationPrefix, threadSearchRevision),
+    ]) {
+      final ids = records.keys.where((k) => k.startsWith(prefix))
+          .map((k) => k.substring(prefix.length)).take(129).toSet();
+      if (ids.isEmpty) continue;
+      final token = const Uuid().v4();
+      records[key] = token;
+      if (ids.length > 128) continue;
+      final previous = await read(key);
+      if (_recent.length >= 32) _recent.remove(_recent.keys.first);
+      _recent[token] = SearchDelta._(previous, ids);
+    }
+  }
+
+  static Set<String>? since(String? previous, String? current) {
+    final ids = <String>{};
+    while (current != previous) {
+      final delta = _recent[current];
+      if (delta == null) return null;
+      ids.addAll(delta.ids);
+      current = delta.previous;
+    }
+    return ids;
+  }
+}
+
 Map<String, String?> diaryRecordChanges(Map<String, String?> changes) {
   final result = Map<String, String?>.of(changes);
   for (final change in changes.entries) {

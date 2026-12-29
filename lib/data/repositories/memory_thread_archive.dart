@@ -6,7 +6,7 @@ class MemoryThreadArchive {
   const MemoryThreadArchive._(this.diaries);
 
   final DiaryRepository diaries;
-  static const _observations = '${narrativeArchivePrefix}observations.v2.';
+  static const _observations = observationPrefix;
   static const _verdicts = '${narrativeArchivePrefix}verdicts.v2.';
   static const _endings = '${narrativeArchivePrefix}endings.v2.';
   static const _intents = '${narrativeArchivePrefix}intents.v2.';
@@ -375,6 +375,51 @@ class MemoryThreadArchive {
     return null;
   }
 
+  static final _directories = Expando<_ThreadDirectory>();
+
+  // Index only locations. Even on a hit we load and verify the original
+  // observation, its full quote, date and current diary version as before.
+  static Stream<List<ThreadObservation>> _pages(DiaryStorage storage,
+      {Set<String>? sourceIds, Set<String>? threadIds, String? repeatedIn}) async* {
+    _ThreadDirectory? building;
+    late final List<String> keys;
+    if (sourceIds != null) {
+      keys = sourceIds.map((id) => '$_observations$id').toList();
+    } else {
+      final revision = await storage.read(threadSearchRevision);
+      final cached = _directories[storage];
+      final changes = SearchDelta.since(cached?.revision, revision);
+      if (cached == null || changes == null || threadIds == null) {
+        building = _ThreadDirectory(revision);
+        keys = await storage.keysWithPrefix(_observations);
+      } else {
+        final ids = cached.lookup(threadIds, repeatedIn);
+        if (changes.isNotEmpty) {
+          _directories[storage] = null;
+          cached.remove(changes);
+          cached.revision = revision;
+          building = cached;
+          ids.addAll(changes);
+        }
+        keys = ids.map((id) => '$_observations$id').toList();
+      }
+    }
+    for (var i = 0; i < keys.length; i += 128) {
+      final rows = await storage.readMany(keys.skip(i).take(128));
+      final page = <ThreadObservation>[];
+      for (final row in rows.entries) {
+        final id = row.key.substring(_observations.length);
+        for (final item in _decodeObservations(row.value)) {
+          if (item.evidence.entryId != id) continue;
+          building?.add(item);
+          page.add(item);
+        }
+      }
+      yield page;
+    }
+    if (building != null) _directories[storage] = building;
+  }
+
   Future<List<NarrativeThread>> archive({
     required DateTime asOf,
     void Function(ThreadEvidence evidence, DiaryEntry entry)? onVerifiedSource,
@@ -387,22 +432,20 @@ class MemoryThreadArchive {
     Iterable<ThreadObservation> additionalObservations = const [],
   }) async {
     final storage = await diaries.synchronizationStorage();
-    final keys = sourceIds == null
-        ? await storage.keysWithPrefix(_observations)
-        : sourceIds.map((id) => '$_observations$id').toList();
-    final rows = await storage.readMany(keys);
-    final observations = [
-      for (final row in rows.entries)
-        for (final item in _decodeObservations(row.value))
-          if (!excludedEntryIds.contains(item.evidence.entryId) &&
-              (threadIds == null || threadIds.contains(item.threadId) ||
-                  (includeRepeatedScenes && throughEntry != null &&
-                      item.evidence.quote.runes.length >= 12 &&
-                      throughEntry.content.contains(item.evidence.quote))) &&
-              !dayAfter(item.evidence.date, asOf) &&
-              item.evidence.entryId == row.key.substring(_observations.length))
-            item,
-    ];
+    final observations = <ThreadObservation>[];
+    final repeatedIn = includeRepeatedScenes ? throughEntry?.content : null;
+    await for (final page in _pages(storage,
+        sourceIds: sourceIds, threadIds: threadIds, repeatedIn: repeatedIn)) {
+      for (final item in page) {
+        if (excludedEntryIds.contains(item.evidence.entryId) ||
+            dayAfter(item.evidence.date, asOf)) continue;
+        if (threadIds == null || threadIds.contains(item.threadId) ||
+            (repeatedIn != null && item.evidence.quote.runes.length >= 12 &&
+                repeatedIn.contains(item.evidence.quote))) {
+          observations.add(item);
+        }
+      }
+    }
     if (additionalObservations.isNotEmpty) {
       final stored = observations.map((item) => (item.threadId, item.evidence.entryId)).toSet();
       observations.addAll(additionalObservations.where((item) =>
@@ -541,12 +584,9 @@ class MemoryThreadArchive {
     if (byThread.isEmpty) return const {};
 
     final storage = await diaries.synchronizationStorage();
-    final rows =
-        await storage.readMany(await storage.keysWithPrefix(_observations));
     final candidates = <ThreadObservation>[];
-    for (final raw in rows.values) {
-      if (!raw.contains('"supersedes_evidence_id"')) continue;
-      for (final item in _decodeObservations(raw)) {
+    await for (final page in _pages(storage, threadIds: byThread.keys.toSet())) {
+      for (final item in page) {
         final previous = byThread[item.threadId]?[item.supersedesEvidenceId];
         if (previous != null &&
             _replaces(item, previous) &&
@@ -714,5 +754,36 @@ class MemoryThreadArchive {
         continue;
       }
     }
+  }
+}
+
+/// Prefix hashes only narrow the search. Collisions cost one extra read,
+/// never a match. Twelve code units fit every eligible twelve-rune quote.
+class _ThreadDirectory {
+  _ThreadDirectory(this.revision);
+  String? revision;
+  final _locations = <Object, Set<String>>{};
+
+  void add(ThreadObservation item) {
+    final id = item.evidence.entryId;
+    _locations.putIfAbsent(item.threadId, () => {}).add(id);
+    final quote = item.evidence.quote;
+    if (quote.length >= 12) {
+      _locations.putIfAbsent(quote.substring(0, 12).hashCode, () => {}).add(id);
+    }
+  }
+
+  Set<String> lookup(Set<String> threads, String? body) => {
+    for (final thread in threads) ...?_locations[thread],
+    if (body != null)
+      for (var i = 0; i + 12 <= body.length; i++)
+        ...?_locations[body.substring(i, i + 12).hashCode],
+  };
+
+  void remove(Set<String> changed) {
+    _locations.removeWhere((_, ids) {
+      ids.removeAll(changed);
+      return ids.isEmpty;
+    });
   }
 }

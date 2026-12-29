@@ -184,12 +184,35 @@ $diaryPerspective 同义转述不必改。保留读者听出来的分量，别�
       ...context.searchMatches.map((m) => m.entryId),
     });
     final parallel = parallelWording(entry, history);
-    final threadContext = evidenceService.promptContext(pastThreads,
-            includeCorrectionTargets: true, excludingCurrentEntry: entry.id) +
-            (parallel.isEmpty ? '' : '\n重复原句，仅对照写法 recent_evidence：${jsonEncode(parallel)}');
     for (final match in parallel) {
       historicalQuotes.putIfAbsent(match['entry_id']!, () => []).add(match['quote']!);
     }
+    // An older entry may not have a thread yet. Only pass a verified passage,
+    // never a generated summary. Retrieval does not imply a citation.
+    final originals = {for (final old in history) old.id: old};
+    // Keep the most distant lead and a possible paraphrase within the
+    // existing two-passage budget, then fill unused space by score.
+    final hits = context.searchMatches;
+    final rankedHits = [...hits]..sort((a,b) => b.score.compareTo(a.score));
+    final passages = <Map<String,String>>[];
+    for (final hit in {
+      ...hits.take(1),
+      ...hits.where((m) => m.semanticPassage != null),
+      ...rankedHits,
+    }) {
+      final old = originals[hit.entryId];
+      if (old == null || old.id == entry.id || historicalQuotes.containsKey(old.id)) continue;
+      final quote = hit.summary;
+      if (quote.trim().isEmpty || !old.content.contains(quote) || entry.content.contains(quote) ||
+          passages.any((p) => p['quote'] == quote)) continue;
+      historicalQuotes[old.id] = [quote];
+      passages.add({'entry_id':old.id, 'date':old.dayKey, 'quote':quote});
+      if (passages.length == 2) break;
+    }
+    final threadContext = evidenceService.promptContext(pastThreads,
+            includeCorrectionTargets: true, excludingCurrentEntry: entry.id) +
+            (parallel.isEmpty ? '' : '\n重复原句，仅对照写法 recent_evidence：${jsonEncode(parallel)}') +
+            (passages.isEmpty ? '' : '\n可能有关的原段，先核对是否同一件事，无关则略过 recent_evidence：${jsonEncode(passages)}');
     return (context:context, feedback:feedback, names:names,
       pastThreads:pastThreads, knownThreads:knownThreads, history:history,
       historicalQuotes:historicalQuotes, parallel:parallel,
@@ -207,7 +230,7 @@ $diaryPerspective 同义转述不必改。保留读者听出来的分量，别�
     String prompt(bool writingOnly) => _buildPrompt(source.context,
         feedback:source.feedback, threadContext:source.threadContext,
         writingOnly:writingOnly);
-    final hasPast = source.pastThreads.isNotEmpty || source.parallel.isNotEmpty;
+    final hasPast = source.pastThreads.isNotEmpty || source.historicalQuotes.isNotEmpty;
     final feedback = source.feedback;
     final note = source.context.currentSummary?.dayUserLine;
     final letterBase = '''$_daySafety
