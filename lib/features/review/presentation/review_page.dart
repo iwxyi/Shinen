@@ -4,6 +4,8 @@ import 'dart:ui' show FontFeature;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import '../../../core/theme/memory_cards.dart';
+import '../../diary/presentation/diary_summaries.dart';
 import '../../../core/theme/scene_paper.dart';
 import '../../../core/theme/theme_engine.dart';
 import '../../../core/theme/memory_atlas.dart';
@@ -410,12 +412,12 @@ class _ReviewPageState extends State<ReviewPage> {
       key: PageStorageKey(('review-atlas-scroll', kind)),
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
       children: [
-        MemoryAtlas(
+        MemorySource(load: loadDiarySummaries, snapshot: _entryDates, child: MemoryAtlas(
           kind: kind,
           dates: _entryDates,
           open: _openEntry,
           onTimeline: () => setState(() => _classic = true),
-        ),
+        )),
       ],
     );
   }

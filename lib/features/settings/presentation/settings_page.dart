@@ -12,6 +12,7 @@ import 'package:uuid/uuid.dart';
 import '../../../core/theme/theme_pack.dart';
 import '../../../data/services/diary_file_exporter.dart';
 import 'package:flutter/material.dart';
+import '../../../core/theme/memory_cards.dart';
 
 import '../../../app/theme_controller.dart';
 import '../../../core/routing/app_routes.dart';
@@ -820,6 +821,10 @@ class _LayoutPreview extends StatelessWidget {
         ]),
       _ => TodayTemplate(data, key: sample == null ? null : ObjectKey(sample))
     };
+    final examples = {
+      for (final story in data.stories)
+        story.id: (title: story.title, excerpt: story.excerpt)
+    };
     final viewport = MediaQuery(
       data: MediaQueryData(
           size: size,
@@ -829,7 +834,19 @@ class _LayoutPreview extends StatelessWidget {
               !themeController.ambient),
       child: PrimaryScrollController.none(
           child: ThemeShell(
-              selectedIndex: page, onSelect: select ?? (_) {}, child: body)),
+              selectedIndex: page,
+              onSelect: select ?? (_) {},
+              child: MemorySource(
+                  snapshot: sample,
+                  load: (keys) async => {
+                        for (final id in keys)
+                          id: examples[id] ??
+                              (
+                                title: '示例日记 · ${sample?[id] ?? "往日"}',
+                                excerpt: manifest.discovery
+                              )
+                      },
+                  child: body))),
     );
     if (interactive) return HeroMode(enabled: false, child: viewport);
     return ExcludeSemantics(

@@ -194,7 +194,7 @@ void main() {
           .tap(find.byKey(ValueKey('${scroll ? 'pick' : 'date'}-2026-04-02')));
       await t.pumpAndSettle();
       if (calendar || scroll) {
-        await t.tap(find.text('打开 02 日 · 1 篇'));
+        await t.tap(find.byKey(const ValueKey('memory-a')));
         await t.pumpAndSettle();
       }
       expect(opened, 'a');

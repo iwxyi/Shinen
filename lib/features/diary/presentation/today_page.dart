@@ -6,6 +6,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart'
     show kIsWeb, ValueListenable, ValueNotifier;
 import 'package:flutter/material.dart';
+import '../../../core/theme/memory_cards.dart';
+import 'diary_summaries.dart';
 import '../../../core/theme/scene_paper.dart';
 import '../../../core/theme/theme_engine.dart';
 import '../../../app/theme_controller.dart';
@@ -866,7 +868,7 @@ class _TodayPageState extends State<TodayPage> {
           summary: _buildPendingSummaryCard(),
           memories: _buildEchoCard(),
         );
-        return TodayTemplate(data);
+        return MemorySource(load: loadDiarySummaries, snapshot: _allDatesFuture, child: TodayTemplate(data));
       },
     );
   }

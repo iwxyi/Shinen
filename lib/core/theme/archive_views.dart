@@ -1,8 +1,19 @@
 part of 'memory_atlas.dart';
 
-/// Alternate month projections. No content or storage handles enter this layer.
+/// Directories show titles. Calendar and scroll load only the selected day.
 class _Volume extends StatefulWidget {
-  const _Volume(this.kind, this.days, this.records, this.choose, {super.key});
+  const _Volume(this.kind, this.days, this.records, this.choose, this.open,
+      {required this.current,
+      required this.earlier,
+      required this.later,
+      required this.select,
+      required this.summaries,
+      super.key});
+  final String current;
+  final String? earlier, later;
+  final ValueChanged<String> select;
+  final Map<String, MemorySummary> summaries;
+  final OpenMemory open;
   final HistoryLayout kind;
   final List<String> days;
   final Map<String, List<String>> records;
@@ -12,15 +23,44 @@ class _Volume extends StatefulWidget {
 }
 
 class _VolumeState extends State<_Volume> {
-  String? focus;
-  bool tiles = true;
+  bool? useTiles;
+  final _chip = GlobalKey();
+  final _selection = GlobalKey();
+  void selectDay(String day) {
+    widget.select(day);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final chosen = _chip.currentContext;
+      if (chosen != null) {
+        Scrollable.maybeOf(chosen, axis: Axis.horizontal)
+            ?.position
+            .ensureVisible(chosen.findRenderObject()!, alignment: .5);
+      }
+      final target = _selection.currentContext;
+      if (target == null || !mounted) return;
+      final scrollable = Scrollable.maybeOf(target);
+      final box = target.findRenderObject();
+      if (scrollable == null || box is! RenderBox || !box.hasSize) return;
+      // Keep the date controls in view when possible. Only scroll if the first
+      // excerpt would be below the viewport on a short screen.
+      final viewport = scrollable.context.findRenderObject() as RenderBox;
+      final top = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
+      if (top + box.size.height + 112 > viewport.size.height) {
+        Scrollable.ensureVisible(target,
+            alignment: .28,
+            duration: MediaQuery.disableAnimationsOf(target)
+                ? Duration.zero
+                : const Duration(milliseconds: 180));
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context),
         c = theme.colorScheme,
         text = theme.textTheme;
     final days = widget.days.reversed.toList();
-    final current = days.contains(focus) ? focus! : days.first;
+    final current = widget.current;
     final index = days.indexOf(current);
     final month = DateTime.parse(current);
     final layout = ThemeLayout.of(context);
@@ -28,6 +68,26 @@ class _VolumeState extends State<_Volume> {
         .duration(context, 350, still: layout.motion == MotionStyle.still);
     String count(String day) => '${widget.records[day]!.length} 篇';
     String date(String day) => day.substring(8);
+    Widget titles(String day) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final id in widget.records[day]!)
+                if (widget.summaries[id] case final entry?)
+                  Builder(
+                      builder: (origin) => InkWell(
+                          key: ValueKey('headline-$id'),
+                          onTap: () => widget.open(id, origin),
+                          child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 7),
+                              child: Text(
+                                  entry.title?.trim().isNotEmpty == true
+                                      ? entry.title!.trim()
+                                      : entry.excerpt,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: text.bodyMedium))))
+            ]);
     Widget link(String day, Widget child, {bool select = false}) => Builder(
         builder: (origin) => Semantics(
             label: '$day · ${count(day)}',
@@ -37,37 +97,42 @@ class _VolumeState extends State<_Volume> {
                 color: Colors.transparent,
                 child: InkWell(
                     key: ValueKey('date-$day'),
-                    onTap: () => select
-                        ? setState(() => focus = day)
-                        : widget.choose(day, origin),
+                    onTap: () =>
+                        select ? selectDay(day) : widget.choose(day, origin),
                     child: child))));
-    Widget tabs() => Wrap(spacing: 6, runSpacing: 4, children: [
+    Widget tabs() => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(children: [
           for (final day in days)
-            ChoiceChip(
-                key: ValueKey('pick-$day'),
-                label: Text('${date(day)} 日', style: text.labelLarge),
-                selected: current == day,
-                onSelected: (_) => setState(() => focus = day))
-        ]);
-    Widget browse() => Row(children: [
+            Padding(
+                key: current == day ? _chip : null,
+                padding: const EdgeInsets.only(right: 6),
+                child: ChoiceChip(
+                    key: ValueKey('pick-$day'),
+                    label: Text('${date(day)} 日', style: text.labelLarge),
+                    selected: current == day,
+                    onSelected: (_) => selectDay(day)))
+        ]));
+    Widget browse() => Row(key: _selection, children: [
           IconButton(
               tooltip: '更早一天',
-              onPressed: index + 1 < days.length
-                  ? () => setState(() => focus = days[index + 1])
+              onPressed: widget.earlier != null
+                  ? () => selectDay(widget.earlier!)
                   : null,
               icon: const Icon(Icons.west)),
           Expanded(
-              child: FilledButton.tonal(
-                  onPressed: () => widget.choose(current, context),
-                  child: Text('打开 ${date(current)} 日 · ${count(current)}',
-                      textAlign: TextAlign.center))),
+              child: Text('$current · ${count(current)}',
+                  textAlign: TextAlign.center, style: text.titleMedium)),
           IconButton(
               tooltip: '更晚一天',
-              onPressed: index > 0
-                  ? () => setState(() => focus = days[index - 1])
-                  : null,
+              onPressed:
+                  widget.later != null ? () => selectDay(widget.later!) : null,
               icon: const Icon(Icons.east)),
         ]);
+    Widget selectedEntries() => MemoryCards(
+        source: MemorySource.of(context),
+        rows: dayRows(current, widget.records[current]!),
+        open: widget.open);
     switch (widget.kind) {
       case HistoryLayout.frames:
       case HistoryLayout.spines:
@@ -100,23 +165,32 @@ class _VolumeState extends State<_Volume> {
           Container(color: c.outline, height: 8)
         ]);
       case HistoryLayout.mosaic:
-        return Wrap(spacing: 12, runSpacing: 16, children: [
-          for (final (i, d) in days.indexed)
-            Transform.rotate(
-                angle: i.isEven ? .035 : -.028,
-                child: link(
-                    d,
-                    Container(
-                        padding: const EdgeInsets.all(13),
-                        color:
-                            i.isEven ? c.primaryContainer : c.tertiaryContainer,
-                        child:
-                            Column(mainAxisSize: MainAxisSize.min, children: [
-                          Icon(Icons.push_pin, color: c.primary),
-                          Text('${date(d)} 日', style: text.titleLarge),
-                          Text(count(d))
-                        ]))))
-        ]);
+        return LayoutBuilder(builder: (_, box) {
+          final columns =
+              (box.maxWidth / MediaQuery.textScalerOf(context).scale(164))
+                  .floor()
+                  .clamp(1, 6);
+          return Wrap(spacing: 12, runSpacing: 16, children: [
+            for (final (i, d) in days.indexed)
+              Transform.rotate(
+                  angle: i.isEven ? .035 : -.028,
+                  child: link(
+                      d,
+                      Container(
+                          width: (box.maxWidth - 12 * (columns - 1)) / columns,
+                          padding: const EdgeInsets.all(13),
+                          color: i.isEven
+                              ? c.primaryContainer
+                              : c.tertiaryContainer,
+                          child:
+                              Column(mainAxisSize: MainAxisSize.min, children: [
+                            Icon(Icons.push_pin, color: c.primary),
+                            Text('${date(d)} 日', style: text.titleLarge),
+                            Text(count(d)),
+                            titles(d)
+                          ]))))
+          ]);
+        });
       case HistoryLayout.heat:
         final start = DateTime(month.year, month.month);
         final end = DateTime(month.year, month.month + 1, 0).day;
@@ -159,9 +233,21 @@ class _VolumeState extends State<_Volume> {
                     i.isEven ? const Alignment(-.5, 0) : const Alignment(.5, 0),
                 child: link(
                     d,
-                    Chip(
-                        avatar: Icon(i == 0 ? Icons.flag : Icons.place),
-                        label: Text('${date(d)} 日 · ${count(d)}'))))
+                    Card(
+                        child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(i == 0 ? Icons.flag : Icons.place),
+                                        const SizedBox(width: 6),
+                                        Text('${date(d)} 日 · ${count(d)}')
+                                      ]),
+                                  titles(d)
+                                ])))))
           ]
         ]);
       case HistoryLayout.editions:
@@ -175,46 +261,50 @@ class _VolumeState extends State<_Volume> {
                     (box.maxWidth / MediaQuery.textScalerOf(context).scale(136))
                         .floor()
                         .clamp(1, 5);
-                return Wrap(children: [
-                  for (final d in days)
-                    SizedBox(
-                        width: box.maxWidth / cols,
-                        child: link(
-                            d,
-                            Container(
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                    border: Border(
-                                        bottom: BorderSide(color: c.outline),
-                                        right: BorderSide(
-                                            color: c.outlineVariant))),
-                                child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text('第 ${date(d)} 期',
-                                          style: text.labelMedium?.copyWith(
-                                              color: c.primary,
-                                              letterSpacing: 2)),
-                                      Text('${month.month}.${date(d)}',
-                                          style: text.headlineMedium?.copyWith(
-                                              fontWeight: FontWeight.w800)),
-                                      Divider(color: c.onSurface),
-                                      Text('${count(d)}  /  阅报',
-                                          style: text.bodySmall),
-                                      const SizedBox(height: 6),
-                                      for (int j = 0; j < 3; j++)
-                                        FractionallySizedBox(
-                                            widthFactor: j == 2 ? .56 : 1,
-                                            child: Divider(
-                                                height: 4,
-                                                color: c.outlineVariant,
-                                                thickness: 2))
-                                    ]))))
-                ]);
+                return Table(
+                    defaultVerticalAlignment:
+                        TableCellVerticalAlignment.intrinsicHeight,
+                    children: [
+                      for (int i = 0; i < days.length; i += cols)
+                        TableRow(children: [
+                          for (final d in days.skip(i).take(cols))
+                            link(
+                                d,
+                                Container(
+                                    padding: const EdgeInsets.all(12),
+                                    decoration: BoxDecoration(
+                                        border: Border(
+                                            bottom:
+                                                BorderSide(color: c.outline),
+                                            right: BorderSide(
+                                                color: c.outlineVariant))),
+                                    child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text('第 ${date(d)} 期',
+                                              style: text.labelMedium?.copyWith(
+                                                  color: c.primary,
+                                                  letterSpacing: 2)),
+                                          Text('${month.month}.${date(d)}',
+                                              style: text.headlineMedium
+                                                  ?.copyWith(
+                                                      fontWeight:
+                                                          FontWeight.w800)),
+                                          Divider(color: c.onSurface),
+                                          Text('${count(d)}  /  阅报',
+                                              style: text.bodySmall),
+                                          const SizedBox(height: 6),
+                                          titles(d)
+                                        ]))),
+                          for (int pad = days.length - i; pad < cols; pad++)
+                            const SizedBox.shrink(),
+                        ])
+                    ]);
               })
             ]);
       case HistoryLayout.files:
+        final tiles = useTiles ?? MediaQuery.sizeOf(context).width >= 520;
         return Container(
             decoration: BoxDecoration(
                 color: c.surface,
@@ -231,7 +321,7 @@ class _VolumeState extends State<_Volume> {
                                 fontFamily: 'Consolas', color: Colors.white))),
                     IconButton(
                         tooltip: tiles ? '详细信息' : '大图标',
-                        onPressed: () => setState(() => tiles = !tiles),
+                        onPressed: () => setState(() => useTiles = !tiles),
                         icon: Icon(tiles ? Icons.list : Icons.grid_view,
                             color: Colors.white))
                   ])),
@@ -243,14 +333,15 @@ class _VolumeState extends State<_Volume> {
                         link(
                             d,
                             SizedBox(
-                                width: 100,
+                                width: 122,
                                 child: Column(children: [
                                   layout.style.icon(
                                       context, 0, Icons.description,
                                       size: 32),
                                   Text('${date(d)}.txt',
                                       textAlign: TextAlign.center),
-                                  Text(count(d), style: text.labelSmall)
+                                  Text(count(d), style: text.labelSmall),
+                                  titles(d)
                                 ])))
                     ]))
               else
@@ -261,7 +352,14 @@ class _VolumeState extends State<_Volume> {
                           padding: const EdgeInsets.all(12),
                           child: Row(children: [
                             const Icon(Icons.article_outlined),
-                            Expanded(child: Text(' ${date(d)}.txt')),
+                            Expanded(
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                  Text(' ${date(d)}.txt'),
+                                  titles(d)
+                                ])),
                             Text(count(d))
                           ])))
             ]));
@@ -330,7 +428,8 @@ class _VolumeState extends State<_Volume> {
                   ])
               ])),
           const SizedBox(height: 14),
-          browse()
+          browse(),
+          selectedEntries()
         ]);
       case HistoryLayout.scroll:
         return Column(children: [
@@ -339,10 +438,8 @@ class _VolumeState extends State<_Volume> {
                   ? null
                   : (e) {
                       final v = e.primaryVelocity ?? 0;
-                      if (v.abs() > 130)
-                        setState(() => focus = days[(index + (v < 0 ? 1 : -1))
-                            .clamp(0, days.length - 1)
-                            .toInt()]);
+                      final next = v < 0 ? widget.later : widget.earlier;
+                      if (v.abs() > 130 && next != null) selectDay(next);
                     },
               child: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
@@ -371,9 +468,10 @@ class _VolumeState extends State<_Volume> {
                                                 height: 1.25))))))
                       ])))),
           const SizedBox(height: 8),
-          browse(),
+          tabs(),
           const SizedBox(height: 6),
-          tabs()
+          browse(),
+          selectedEntries()
         ]);
       case HistoryLayout.chapters:
         return Container(
@@ -401,7 +499,7 @@ class _VolumeState extends State<_Volume> {
                               child: Padding(
                                   padding: const EdgeInsets.symmetric(
                                       horizontal: 10),
-                                  child: Divider(color: c.outlineVariant))),
+                                  child: titles(d))),
                           Text(count(d)),
                           const SizedBox(width: 10),
                           Icon(Icons.bookmark,

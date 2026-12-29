@@ -27,32 +27,11 @@ class _StudyShelfState extends State<_StudyShelf> {
       BuildContext origin) async {
     final days = entries.keys.toList()..sort();
     final rows = [
-      for (final day in days.reversed)
-        for (final (i, id) in entries[day]!.indexed)
-          (id, entries[day]!.length == 1 ? day : '$day · 第 ${i + 1} 篇')
+      for (final day in days.reversed) ...dayRows(day, entries[day]!)
     ];
     final source = widget.dates;
-    final id = await showModalBottomSheet<String>(
-        context: context,
-        showDragHandle: true,
-        useSafeArea: true,
-        builder: (ctx) => SafeArea(
-            child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: rows.length + 1,
-                itemBuilder: (ctx, i) {
-                  if (i == 0)
-                    return Padding(
-                        padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
-                        child: Text(
-                            '$month · ${days.length} 天 · ${rows.length} 篇',
-                            style: Theme.of(ctx).textTheme.titleLarge));
-                  final row = rows[i - 1];
-                  return ListTile(
-                      title: Text(row.$2),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => Navigator.pop(ctx, row.$1));
-                })));
+    final id = await showMemoryList(context, rows,
+        heading: '$month · ${days.length} 天 · ${rows.length} 篇');
     if (id != null && mounted && origin.mounted && source == widget.dates)
       widget.open(id, origin);
   }

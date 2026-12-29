@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'memory_cards.dart';
 import 'theme_engine.dart';
 import 'scene_paper.dart';
 import 'ambient.dart';
@@ -34,7 +35,7 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
   late RecordIndex _records;
   Map<String, Map<String, List<String>>> get _byMonth => _records.byMonth;
   List<String> get _months => _records.months;
-  String? _month;
+  String? _month, _selectedDay;
   bool? _list;
 
   @override
@@ -43,9 +44,10 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
     if (widget.onTimeline != null) {
       final saved = PageStorage.maybeOf(context)
           ?.readState(context, identifier: ('review-atlas', widget.kind));
-      if (saved is (String?, bool?)) {
+      if (saved is (String?, bool?, String?)) {
         _month = saved.$1;
         _list = saved.$2;
+        _selectedDay = saved.$3;
       }
     }
     _index();
@@ -60,15 +62,20 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
   void _index() {
     _records = RecordIndex.snapshot(widget.dates);
     if (!_byMonth.containsKey(_month)) _month = _months.lastOrNull;
+    if (_byMonth[_month]?.containsKey(_selectedDay) != true)
+      _selectedDay = null;
   }
 
-  void _change({String? month, bool? list}) {
+  void _change({String? month, bool? list, String? day}) {
     setState(() {
-      _month = month ?? _month;
+      if (month != null && month != _month) _selectedDay = null;
+      _month = day?.substring(0, 7) ?? month ?? _month;
+      _selectedDay = day ?? _selectedDay;
       _list = list ?? _list;
     });
     if (widget.onTimeline != null) {
-      PageStorage.maybeOf(context)?.writeState(context, (_month, _list),
+      PageStorage.maybeOf(context)?.writeState(
+          context, (_month, _list, _selectedDay),
           identifier: ('review-atlas', widget.kind));
     }
   }
@@ -79,17 +86,9 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
       widget.open(ids.first, origin);
       return;
     }
-    showModalBottomSheet<int>(
-        context: context,
-        showDragHandle: true,
-        builder: (ctx) => ListView.builder(
-            shrinkWrap: true,
-            itemCount: ids.length,
-            itemBuilder: (_, i) => ListTile(
-                title: Text('$day · 第 ${i + 1} 篇'),
-                onTap: () => Navigator.pop(ctx, i)))).then((i) {
-      if (i != null && mounted && origin.mounted && widget.dates[ids[i]] == day)
-        widget.open(ids[i], origin);
+    showMemoryList(context, dayRows(day, ids)).then((id) {
+      if (id != null && mounted && origin.mounted && widget.dates[id] == day)
+        widget.open(id, origin);
     });
   }
 
@@ -101,6 +100,18 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
     final records = _byMonth[month] ?? const <String, List<String>>{};
     final days = records.keys.toList()..sort();
     final index = _months.indexOf(month);
+    final current = _selectedDay ?? days.lastOrNull;
+    final selectedIndex = current == null ? -1 : days.indexOf(current);
+    String? neighbor(int delta) {
+      if (selectedIndex < 0) return null;
+      final next = selectedIndex + delta;
+      if (next >= 0 && next < days.length) return days[next];
+      final adjacent = index + delta;
+      if (adjacent < 0 || adjacent >= _months.length) return null;
+      final other = _byMonth[_months[adjacent]]!.keys.toList()..sort();
+      return delta < 0 ? other.last : other.first;
+    }
+
     final archive = kind == HistoryLayout.archive;
     final volume = const {
       HistoryLayout.editions,
@@ -142,8 +153,27 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
         ThemeLayout.of(context).motion == MotionStyle.still;
     final style = ThemeLayout.of(context).style;
     final list = _list ?? (style.chart == ChartMode.list);
+    final source = MemorySource.of(context);
+    final paged = kind == HistoryLayout.almanac || kind == HistoryLayout.scroll;
+    final directory = const {
+      HistoryLayout.editions,
+      HistoryLayout.chapters,
+      HistoryLayout.files,
+      HistoryLayout.mosaic,
+      HistoryLayout.trail
+    }.contains(kind);
     final showList =
         archive || list || MediaQuery.accessibleNavigationOf(context);
+    List<MemoryRow> monthRows() =>
+        [for (final day in days.reversed) ...dayRows(day, records[day]!)];
+    Widget projection([Map<String, MemorySummary> summaries = const {}]) =>
+        _Volume(kind, days, records, _chooseDay, widget.open,
+            current: current!,
+            earlier: neighbor(-1),
+            later: neighbor(1),
+            select: (day) => _change(day: day),
+            summaries: summaries,
+            key: ValueKey((kind, paged ? null : month)));
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -288,8 +318,19 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
             style: theme.textTheme.labelLarge),
         const SizedBox(height: 8),
         if (volume && !showList)
-          _Volume(kind, days, records, _chooseDay, key: ValueKey((kind, month)))
-        else if (showList)
+          if (directory && source != null)
+            MemoryCards(
+                source: source,
+                rows: monthRows(),
+                open: widget.open,
+                directory: projection)
+          else
+            projection(),
+        if (source != null &&
+            (showList || (!widget.compact && !directory && !paged))) ...[
+          if (!showList) const SizedBox(height: 12),
+          MemoryCards(source: source, rows: monthRows(), open: widget.open)
+        ] else if (showList)
           for (final day in days.reversed)
             Builder(
                 builder: (origin) => ListTile(
@@ -298,7 +339,7 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
                     title: Text(day),
                     trailing: Text('${records[day]!.length} 篇'),
                     onTap: () => _chooseDay(day, origin)))
-        else
+        else if (!volume)
           SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               child: Row(children: [

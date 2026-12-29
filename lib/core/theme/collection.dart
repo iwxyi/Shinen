@@ -43,7 +43,9 @@ class _CollectionState extends State<_Collection> {
         _dates.addAll(month);
       }
     }
-    if (widget.kind == TodayLayout.reel || widget.kind == TodayLayout.shelf) {
+    if (widget.kind == TodayLayout.reel ||
+        widget.kind == TodayLayout.shelf ||
+        widget.kind == TodayLayout.tear) {
       _days = ({..._dates.keys, today}.toList()..sort()).reversed.toList();
       for (final d in _days) {
         (_volumes[d.substring(0, 7)] ??= []).add(d);
@@ -83,8 +85,7 @@ class _CollectionState extends State<_Collection> {
     final dates = _dates, days = _days;
     final selection = focus;
     final current = selection != null &&
-            (kind == TodayLayout.tear ||
-                kind == TodayLayout.month ||
+            (kind == TodayLayout.month ||
                 kind == TodayLayout.metrics ||
                 _days.contains(selection))
         ? selection
@@ -147,16 +148,11 @@ class _CollectionState extends State<_Collection> {
     Widget entries(String d) {
       if (d == today) return m.pages;
       final ids = dates[d] ?? const <String>[];
-      return col([
-        if (ids.isEmpty) const Text('这一天没有记录'),
-        for (final (i, id) in ids.indexed)
-          Builder(
-              builder: (origin) => ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('$d · 第 ${i + 1} 篇'),
-                  trailing: const Icon(Icons.arrow_forward),
-                  onTap: () => m.openMemory?.call(id, origin)))
-      ]);
+      if (ids.isEmpty) return const Text('这一天没有记录');
+      return MemoryCards(
+          source: MemorySource.of(context),
+          rows: dayRows(d, ids),
+          open: (id, origin) => m.openMemory?.call(id, origin));
     }
 
     BoxDecoration hardware(double radius, {bool vertical = false}) =>
@@ -184,8 +180,12 @@ class _CollectionState extends State<_Collection> {
             ]);
     Widget flip(String d) {
       final at = DateTime.parse(d);
-      void turn(int n) =>
-          setState(() => focus = day(DateTime(at.year, at.month, at.day + n)));
+      final position = days.indexOf(d);
+      void turn(int n) {
+        final next = position - n;
+        if (next >= 0 && next < days.length) setState(() => focus = days[next]);
+      }
+
       return GestureDetector(
           onVerticalDragEnd: l.style.swipe
               ? (e) {
@@ -208,15 +208,16 @@ class _CollectionState extends State<_Collection> {
                 const Divider(thickness: 3),
                 Row(children: [
                   IconButton(
-                      tooltip: '前一天',
-                      onPressed: () => turn(-1),
+                      tooltip: '更早一天',
+                      onPressed:
+                          position + 1 < days.length ? () => turn(-1) : null,
                       icon: const Icon(Icons.chevron_left)),
                   Expanded(
                       child: Center(
                           child: Text(d.substring(0, 7), style: t.titleLarge))),
                   IconButton(
-                      tooltip: '后一天',
-                      onPressed: () => turn(1),
+                      tooltip: '更晚一天',
+                      onPressed: position > 0 ? () => turn(1) : null,
                       icon: const Icon(Icons.chevron_right))
                 ]),
                 TweenAnimationBuilder<double>(
@@ -612,8 +613,20 @@ class _CollectionState extends State<_Collection> {
         main = split(flip(current), pad(entries(current)));
       case TodayLayout.month:
         final at = DateTime.parse(current), first = DateTime(at.year, at.month);
-        void turn(int n) =>
-            setState(() => focus = day(DateTime(at.year, at.month + n)));
+        void turn(int n) {
+          final start = day(DateTime(at.year, at.month + n));
+          final month = start.substring(0, 7);
+          final recorded = source == null
+              ? null
+              : RecordIndex.snapshot(source).byMonth[month];
+          final targets = recorded?.keys.toList()?..sort();
+          final selected = targets == null || targets.isEmpty
+              ? start
+              : n < 0
+                  ? targets.last
+                  : targets.first;
+          setState(() => focus = selected);
+        }
         final last = DateTime(at.year, at.month + 1, 0).day;
         main = split(
             box(

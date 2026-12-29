@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'memory_cards.dart';
 import 'ambient.dart';
 import 'life_options.dart';
 import 'record_growth.dart';
@@ -335,17 +336,13 @@ class _LifeTimelineState extends State<LifeTimeline> {
       for (final day in (dates.keys.toList()..sort()))
         for (final (i, id) in dates[day]!.indexed) (id, day, i + 1)
     ];
-    final symbol = ThemeLayout.of(context).today.identity.$3;
-    final id = await showModalBottomSheet<String>(
-        context: context,
-        showDragHandle: true,
-        builder: (ctx) => ListView.builder(
-            shrinkWrap: true,
-            itemCount: rows.length,
-            itemBuilder: (_, i) => ListTile(
-                leading: Icon(symbol),
-                title: Text('${rows[i].$2} · 第 ${rows[i].$3} 篇'),
-                onTap: () => Navigator.pop(ctx, rows[i].$1))));
+    final id = await showMemoryList(
+        context,
+        [
+          for (final row in rows)
+            (id: row.$1, label: '${row.$2} · 第 ${row.$3} 篇')
+        ],
+        heading: key);
     if (id != null && mounted) open(id, context);
   }
 
