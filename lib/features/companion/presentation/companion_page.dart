@@ -1434,11 +1434,11 @@ class _ConversationStarters extends StatelessWidget {
     final colors = theme.colorScheme;
     const starters = [
       (Icons.chat_bubble_outline, '说说今天', '从眼下最想说的事开始', '我今天最想说的是：'),
-      (Icons.timeline_rounded, '回看一段变化', '把不同日子的记录放在一起看', '我想回看自己在这件事上的变化：'),
+      (Icons.timeline_rounded, '回看一段变化', '对照不同日子的记录', '我想回看自己在这件事上的变化：'),
       (
         Icons.bookmark_border_rounded,
         '找回一篇日记',
-        '用一个人、一段时间或一句话来找',
+        '按人名、日期或原话找',
         '帮我找找以前写过的一件事：'
       ),
     ];

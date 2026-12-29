@@ -1909,8 +1909,8 @@ void main() {
     await tester.tap(link);
     await _settle(tester);
     final open = find.widgetWithText(FilledButton, '打开完整日记');
-    final empty = find.text('还没有 AI 分析');
     final dialog = find.byType(Dialog);
+    final empty = find.descendant(of: dialog, matching: find.text('等待分析'));
     final pager = find.descendant(of: dialog, matching: find.byType(PageView));
     expect(open, findsOneWidget);
     expect(find.text('2/3'), findsOneWidget);
