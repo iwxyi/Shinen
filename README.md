@@ -164,6 +164,7 @@ flutter analyze
 | [`docs/PRD.md`](docs/PRD.md) | 产品需求文档 |
 | [`docs/THEME_COLLECTION.md`](docs/THEME_COLLECTION.md) | 全部 25 套、80 种配色与统一验收 |
 | [`docs/THEME_FLAGSHIPS.md`](docs/THEME_FLAGSHIPS.md) | 经典拾年、二级配色、旗舰验收与创作者工具 |
+| [25 套主题体验图鉴](docs/THEME_GUIDE.md) | 每套主题的观察位置、互动方式、成长节点与动态预览档位 |
 | [`docs/THEME_ENGINE.md`](docs/THEME_ENGINE.md) | 主题引擎、混搭工坊、主题包协议和多尺寸截图验收 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 技术架构与模块边界 |
 | [`docs/MVP_ROADMAP.md`](docs/MVP_ROADMAP.md) | MVP 迭代计划 |
