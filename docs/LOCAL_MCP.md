@@ -52,7 +52,7 @@ MCP 页面显示下次尝试时间，也可选择「立即重连」。
 | 无人值守 | `bridge_status`、`queue_list`、`queue_wait`、`queue_retry`、`queue_ignore_diary`、`queue_cancel`、`queue_set_paused` | 检查配对、查看依赖、等待结果、重试或忽略任务、暂停或继续队列 |
 | 诊断 | `diary_search`、`trash_list`、`analysis_verify`、`debug_trace_get`、`threads_list`、`thread_get` | 本地原文搜索、回收站查询、证据复核、模型诊断和查看线索档案 |
 | 叙事抽样 | `narrative_sample_start`、`narrative_sample_get` | 启动单个日、月、年、画像或树洞样本，用 `run_id` 查询状态和证据回执 |
-| AI 登录诊断 | `ai_session_status` | 只读本地状态，不请求模型、不刷新令牌。官方服务返回 missing、valid 或 expired，can_refresh 仅表示本地有刷新凭据，不能证明服务器可用。自定义服务返回 not_required，不代表已配好 API。 |
+| AI 登录诊断 | `ai_session_status` | 只读本地状态，不请求模型、不刷新令牌。官方服务返回 missing、valid 或 expired，can_refresh 仅表示本地有刷新凭据，不能证明服务器可用。官方账号的 account_endpoint 仅区分 default_local（默认 localhost:8888）、custom_loopback（自定义回环地址）、custom_other（其他地址）与 invalid（地址格式错误）。不返回地址、凭据，也不探测可达性。自定义 AI 服务返回 not_required，不代表已配好 API。 |
 | 调用记录 | `bridge_history` | 每页 20 条，最近 7 天且最多 1000 条应用工具调用 |
 
 单月重跑可通过 `analysis_refresh` 的可选 `correction` 传入用户补充。补充保存在目标月份，重跑前会与该月已有补充合并。同时传入 `first_passage_only: true` 时，如果该月日记及其他段落的证据未变，本次只重写首段。

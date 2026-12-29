@@ -2474,7 +2474,9 @@ class _SampleStorage implements DiaryStorage {
       Map<String, String?> expected, Map<String, String?> changes) async {
     if (expected.entries.any((entry) => _records[entry.key] != entry.value))
       return false;
-    changes.forEach((key, value) =>
+    final records = Map<String, String?>.of(changes);
+    await SearchDelta.track(records, read);
+    records.forEach((key, value) =>
         value == null ? _records.remove(key) : _records[key] = value);
     return true;
   }

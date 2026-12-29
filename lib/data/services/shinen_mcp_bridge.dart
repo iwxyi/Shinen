@@ -589,7 +589,7 @@ class ShinenMcpTools {
             {'kind': _kind, 'target': _string},
             required: ['kind', 'target']),
         _spec('ai_session_status',
-            'Read local AI backend and sign-in state only. No secrets, model calls or token refresh.', {}),
+            'Read AI backend, account endpoint category and sign-in state only. No secrets, model calls or token refresh.', {}),
         _spec('profile_get',
             'Read the stored user profile and its queue state.', {}),
         _spec(
@@ -1050,9 +1050,11 @@ class ShinenMcpTools {
         if (backend == AiBackendPreference.custom) {
           return {'backend': backend.name, 'session': 'not_required'};
         }
-        final saved = await const AppAuthRepository().loadSession(allowExpired: true);
+        const auth = AppAuthRepository();
+        final saved = await auth.loadSession(allowExpired: true);
         return {
           'backend': backend.name,
+          'account_endpoint': _accountEndpoint(await auth.loadBaseUrl()),
           'session': saved == null ? 'missing' : saved.isValid ? 'valid' : 'expired',
           'can_refresh': saved?.refreshToken.isNotEmpty == true,
         };
@@ -1864,6 +1866,20 @@ class ShinenMcpTools {
     DiaryChangeBus.bump();
     AiAnalysisQueueBus.bump();
     return {'id': id, 'deleted': text == null};
+  }
+
+  // The configured URL can contain private hostnames or credentials.
+  static String _accountEndpoint(String base) {
+    if (base == AppAuthRepository.defaultBaseUrl) return 'default_local';
+    final uri = Uri.tryParse(base);
+    if (uri == null || !{'http', 'https'}.contains(uri.scheme) || uri.host.isEmpty) {
+      return 'invalid';
+    }
+    if (uri.host == 'localhost' || uri.host == '::1' ||
+        RegExp(r'^127(?:\.[0-9]{1,3}){3}$').hasMatch(uri.host)) {
+      return 'custom_loopback';
+    }
+    return 'custom_other';
   }
 
   static String _text(Map<String, dynamic> args, String key,

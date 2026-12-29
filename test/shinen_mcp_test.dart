@@ -38,11 +38,20 @@ void main() {
         (await reader.call('ai_session_status', {}))['structuredContent'];
     FlutterSecureStorage.setMockInitialValues({});
     SharedPreferences.setMockInitialValues({});
-    expect(await inspect(), {'backend':'official','session':'missing','can_refresh':false});
-    SharedPreferences.setMockInitialValues({'app.auth.session':jsonEncode({
+    expect(await inspect(), {'backend':'official','session':'missing','can_refresh':false,'account_endpoint':'default_local'});
+    SharedPreferences.setMockInitialValues({'app.backend.baseUrl':'https://private.example.test/secret?key=private','app.auth.session':jsonEncode({
       'token':'private','userId':1,'mobile':'personal','appId':'1003','refreshToken':'refresh',
     })});
-    expect(await inspect(), {'backend':'official','session':'valid','can_refresh':true});
+    expect(await inspect(), {'backend':'official','session':'valid','can_refresh':true,'account_endpoint':'custom_other'});
+    for (final sample in {
+      'http://127.0.0.1:9000': 'custom_loopback',
+      'http://[::1]:9000': 'custom_loopback',
+      'https://127.example.test': 'custom_other',
+      'missing-scheme': 'invalid',
+    }.entries) {
+      SharedPreferences.setMockInitialValues({'app.backend.baseUrl': sample.key});
+      expect((await inspect() as Map)['account_endpoint'], sample.value);
+    }
     SharedPreferences.setMockInitialValues({'ai.useOfficial':false,'ai.apiKey':'private'});
     expect(await inspect(), {'backend':'custom','session':'not_required'});
   });
