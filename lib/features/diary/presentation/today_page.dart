@@ -12,6 +12,8 @@ import '../../../core/theme/scene_paper.dart';
 import '../../../core/theme/theme_engine.dart';
 import '../../../app/theme_controller.dart';
 import '../../../core/theme/today_template.dart';
+import '../../../core/theme/mark_button.dart';
+import '../../../core/theme/record_growth.dart';
 import 'package:trace_stone/core/widgets/ai_queue_retry_countdown.dart';
 import 'package:flutter/services.dart';
 
@@ -103,6 +105,35 @@ class _TodayPageState extends State<TodayPage> {
   final locationWeatherService = const LocationWeatherService();
   late Future<Map<String, String>> _allDatesFuture =
       repository.listEntryDates();
+  Timer? _markMidnight;
+  void _scheduleMarkUpdate() {
+    final now = DateTime.now();
+    final next = DateTime(now.year, now.month, now.day + 1);
+    _markMidnight = Timer(next.difference(now), () {
+      if (!mounted) return;
+      setState(() => _growth = _loadMark(_allDatesFuture));
+      _scheduleMarkUpdate();
+    });
+  }
+
+  final _markSession = MarkSession();
+  late Future<MarkGrowth> _growth = _loadMark(_allDatesFuture);
+
+  Future<MarkGrowth> _loadMark(Future<Map<String, String>> dates) async {
+    final index = RecordIndex.snapshot(
+        await dates.onError((_, __) => const <String, String>{}));
+    if (index.entryCount == 0) return const MarkGrowth();
+    // Limit metadata reads even if a user imports years of journals at once.
+    final ids = index.months.reversed.expand((month) {
+      final days = index.byMonth[month]!;
+      return (days.keys.toList()..sort()).reversed.expand((d) => days[d]!);
+    });
+    try {
+      return MarkGrowth.from(index, await repository.recentCreationTimes(ids));
+    } on Exception {
+      return MarkGrowth.from(index, const []);
+    }
+  }
   late Future<List<DiaryEntry>> _entriesFuture = _loadTodayEntries();
   late final _queueSnapshot = ValueNotifier<Future<AiAnalysisQueueSnapshot>>(
       queueRepository.snapshot(liveDisplay: true));
@@ -131,6 +162,7 @@ class _TodayPageState extends State<TodayPage> {
   @override
   void initState() {
     super.initState();
+    _scheduleMarkUpdate();
     widget.activity?.addListener(_flushRefresh);
     DiaryChangeBus.version.addListener(_refreshEntries);
     AiAnalysisQueueBus.version.addListener(_refreshQueue);
@@ -140,6 +172,7 @@ class _TodayPageState extends State<TodayPage> {
 
   @override
   void dispose() {
+    _markMidnight?.cancel();
     widget.activity?.removeListener(_flushRefresh);
     _queueRefreshTimer?.cancel();
     DiaryChangeBus.version.removeListener(_refreshEntries);
@@ -160,6 +193,7 @@ class _TodayPageState extends State<TodayPage> {
       _analysisFuture = null;
       _developerModeFuture = _loadDeveloperMode();
       _allDatesFuture = repository.listEntryDates();
+      _growth = _loadMark(_allDatesFuture);
       _summaryQueueState = null;
       _entriesFuture = _loadTodayEntries();
       _pendingSummaryFuture = _loadPendingSummaryData();
@@ -835,6 +869,7 @@ class _TodayPageState extends State<TodayPage> {
         final latestEntry = entries.isEmpty ? null : entries.first;
 
         final data = TodayModules(
+          mark: MarkButton(session: _markSession, growth: _growth),
           desk:ThemeLayout.of(context).desk,saveDesk:themeController.saveDesk,
           dates:_allDatesFuture,weather:_sceneWeather,
           openMemory:(id,origin) async {

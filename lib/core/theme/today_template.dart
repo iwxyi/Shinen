@@ -40,6 +40,7 @@ class TodayStory {
 class TodayModules {
   const TodayModules(
       {required this.date,
+      this.mark,
       required this.stories,
       required this.loading,
       required this.write,
@@ -59,6 +60,12 @@ class TodayModules {
   final DeskLayout desk;
   final ValueChanged<DeskLayout>? saveDesk;
   final Widget date, progress, queue, summary, memories;
+  final Widget? mark;
+
+  Widget get markedDate => mark == null ? date : Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [mark!, const SizedBox(width: 4), Flexible(child: date)],
+  );
   final List<TodayStory> stories;
   final bool loading;
   final ValueChanged<BuildContext> write;
@@ -199,6 +206,7 @@ class _Newspaper extends StatelessWidget {
     ]);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Row(children: [
+        if (data.mark != null) ...[data.mark!, const SizedBox(width: 6)],
         Expanded(
             child: Align(
                 alignment: Alignment.centerLeft,
@@ -383,7 +391,7 @@ class _BookState extends State<_Book> {
     }
 
     final header = Row(children: [
-      Expanded(child: data.date),
+      Expanded(child: data.markedDate),
       IconButton(
           tooltip: '搜索',
           onPressed: data.search,
@@ -559,7 +567,16 @@ class _Feed extends StatelessWidget {
             : const ScenePaper(header: true, child: SizedBox.expand()),
         titleSpacing: Theme.of(context).shinenColors.scene.inset,
         actionsPadding: const EdgeInsets.only(right: 12),
-        title: data.date,
+        centerTitle: false,
+        title: Padding(
+          // Reserve the right-hand illustration without increasing bar height.
+          padding: EdgeInsets.only(right: switch (scene) {
+            ThemeScene.rain || ThemeScene.blueprint || ThemeScene.garden ||
+            ThemeScene.frost => 46,
+            _ => 0,
+          }),
+          child: data.markedDate,
+        ),
         actions: [
           IconButton(
             tooltip: '搜索',

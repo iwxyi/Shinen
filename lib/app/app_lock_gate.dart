@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import '../core/theme/mark_button.dart';
+import '../core/theme/shinen_mark.dart';
 
 import '../data/models/app_lock_settings.dart';
 import '../data/repositories/app_lock_repository.dart';
@@ -126,7 +128,7 @@ class AppLockGateState extends State<AppLockGate> {
     return Stack(
       fit: StackFit.expand,
       children: [
-        widget.child,
+        MarkVisibility(visible: !_locked && !_loading, child: widget.child),
         if (!_loading && _locked)
           _AppLockOverlay(
             settings: _settings,
@@ -201,14 +203,12 @@ class _AppLockOverlayState extends State<_AppLockOverlay> {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircleAvatar(
-                    radius: 34,
-                    child: Icon(
-                      _usesSecret
-                          ? Icons.lock_outline
-                          : Icons.fingerprint_outlined,
-                      size: 32,
+                  const DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: ShinenMark.paper,
+                      borderRadius: BorderRadius.all(Radius.circular(15)),
                     ),
+                    child: CustomPaint(size: Size.square(68), painter: ShinenMark()),
                   ),
                   const SizedBox(height: 18),
                   Text('拾年已锁定', style: theme.textTheme.headlineSmall),

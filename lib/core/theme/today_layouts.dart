@@ -10,7 +10,7 @@ extension _Blocks on TodayModules {
           ],
         ]);
   Widget get toolbar => Row(children: [
-        Expanded(child: date),
+        Expanded(child: markedDate),
         IconButton(
             tooltip: '搜索', onPressed: search, icon: const Icon(Icons.search)),
         Builder(
@@ -267,7 +267,7 @@ class _RetroState extends State<_Retro> {
                       ])),
                   Padding(
                       padding: EdgeInsets.all(compact ? 5 : 12),
-                      child: data.date),
+                      child: data.markedDate),
                   const Divider(),
                   Padding(
                       padding: const EdgeInsets.all(12),

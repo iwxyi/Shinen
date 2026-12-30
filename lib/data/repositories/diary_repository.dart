@@ -450,6 +450,12 @@ class DiaryRepository {
     );
   }
 
+  Future<List<DateTime>> recentCreationTimes(Iterable<String> ids) async {
+    final storage = await _storage();
+    if (storage is! DiaryCreationIndex) return const [];
+    return (storage as DiaryCreationIndex).creationTimes(ids.take(128).toList());
+  }
+
   Future<Map<String, DiaryEntryOrder>> entryOrder(List<String> ids) async {
     final storage = await _storage();
     if (storage is DiaryOrderIndex) {

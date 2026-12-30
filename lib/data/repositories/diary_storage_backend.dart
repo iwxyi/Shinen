@@ -30,6 +30,11 @@ abstract interface class DiaryOrderIndex {
   Future<Map<String, DiaryEntryOrder>> readEntryOrder(List<String> ids);
 }
 
+/// Optional bounded projection. A missing timestamp is not a writing event.
+abstract interface class DiaryCreationIndex {
+  Future<List<DateTime>> creationTimes(List<String> ids);
+}
+
 Iterable<MapEntry<String, String?>> diaryEntryChanges(
     Map<String, String?> changes) sync* {
   const prefix = 'diary.entries.';

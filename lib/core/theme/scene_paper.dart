@@ -503,7 +503,7 @@ class SceneDate extends StatelessWidget {
     final centered = scene == ThemeScene.letter;
     final base =
         theme.appBarTheme.titleTextStyle ?? theme.textTheme.titleLarge!;
-    final style = scene == ThemeScene.dawn || scene == ThemeScene.frost
+    final style = scene == ThemeScene.dawn || scene == ThemeScene.frost || scene == ThemeScene.rain
         ? base.copyWith(fontFamily: 'Roboto')
         : base;
     final meta = subtitle ?? (switch (scene) {

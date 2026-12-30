@@ -43,8 +43,23 @@ Future<DiaryStorage> _open() async {
   return SqliteDiaryStorage(database);
 }
 
-class SqliteDiaryStorage implements DiaryStorage {
+class SqliteDiaryStorage implements DiaryStorage, DiaryCreationIndex {
   const SqliteDiaryStorage(this.database);
+
+  @override
+  Future<List<DateTime>> creationTimes(List<String> ids) async {
+    if (ids.isEmpty) return [];
+    final rows = await database.rawQuery('''
+      SELECT CASE WHEN json_valid(value) THEN json_extract(value, '\$.createdAt')
+      END AS stamp FROM records
+      WHERE key IN (${List.filled(ids.length, '?').join(',')})
+    ''', [for (final id in ids) 'diary.entries.$id']);
+    return [
+      for (final row in rows)
+        if (DateTime.tryParse(row['stamp']?.toString() ?? '') case final time?)
+          time.toLocal(),
+    ];
+  }
 
   final Database database;
   static const _readChunkSize = 128 * 1024;

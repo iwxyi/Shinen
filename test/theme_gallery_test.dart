@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:trace_stone/core/routing/app_routes.dart';
 import 'package:trace_stone/core/theme/theme_engine.dart';
+import 'package:trace_stone/core/theme/mark_button.dart';
 import 'package:trace_stone/data/models/diary_entry.dart';
 import 'package:trace_stone/data/repositories/diary_repository.dart';
 import 'package:trace_stone/features/diary/presentation/diary_home_page.dart';
@@ -271,6 +272,10 @@ void main() {
             await tester.pumpAndSettle();
             expect(tester.takeException(), isNull,
                 reason: '${manifest.id} $mode $page $spec');
+            if (page == 'today') {
+              expect(find.byType(MarkButton).hitTestable(), findsOneWidget,
+                  reason: '${manifest.id} $mode $spec · 今日印记');
+            }
             const samples =
                 int.fromEnvironment('MOTION_SAMPLES', defaultValue: 1);
             for (int sample = 0; sample < samples; sample++) {

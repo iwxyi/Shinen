@@ -18,8 +18,13 @@ class Daylight {
   double get altitude => math.sin(math.pi * phase);
   double get daylight =>
       ((math.sin((hour - 6) * math.pi / 12) * 3 + 1) / 2).clamp(0, 1);
-  Offset body(Size s) =>
-      Offset(s.width * (.33 + .46 * phase), 64 - altitude * 38);
+  Offset body(Size s) {
+    // Keep the moving disc clear of the date, including its leading mark.
+    final right = math.min(s.width * .79, math.max(0.0, s.width - 84));
+    final left =
+        math.max(0.0, math.min(right - 24, math.max(216.0, s.width * .33)));
+    return Offset(left + (right - left) * phase, 64 - altitude * 38);
+  }
 
   void draw(Canvas c, Size s, Color ink, bool dark, {int years = 0}) {
     final w = s.width, h = s.height;

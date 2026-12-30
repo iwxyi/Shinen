@@ -39,8 +39,19 @@ Future<DiaryStorage> _open() async {
   return _IndexedDiaryStorage(database);
 }
 
-class _IndexedDiaryStorage implements DiaryStorage, DiaryOrderIndex {
+class _IndexedDiaryStorage implements DiaryStorage, DiaryOrderIndex, DiaryCreationIndex {
   const _IndexedDiaryStorage(this.database);
+
+  @override
+  Future<List<DateTime>> creationTimes(List<String> ids) async {
+    final store = database.transaction('dates', 'readonly').objectStore('dates');
+    final rows = await Future.wait(ids.map((id) => store.getObject(id)));
+    return [
+      for (final row in rows.whereType<Map>().where((r) => r['inferredTime'] != true))
+        if (row['createdAtMicros'] case final int micros)
+          DateTime.fromMicrosecondsSinceEpoch(micros),
+    ];
+  }
 
   final idb.Database database;
 
@@ -200,10 +211,12 @@ class _IndexedDiaryStorage implements DiaryStorage, DiaryOrderIndex {
 }
 
 Map<String, Object> _dateRecord(Map<String, dynamic> entry) {
-  final createdAt = DateTime.tryParse(entry['createdAt']?.toString() ?? '') ??
+  final original = DateTime.tryParse(entry['createdAt']?.toString() ?? '');
+  final createdAt = original ??
       DateTime.tryParse(entry['updatedAt']?.toString() ?? '');
   return {
     'day': entry['date'].toString().substring(0, 10),
+    if (original == null) 'inferredTime': true,
     if (createdAt != null) 'createdAtMicros': createdAt.microsecondsSinceEpoch,
   };
 }

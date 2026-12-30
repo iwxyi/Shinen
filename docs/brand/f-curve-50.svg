@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="青叶 · 星月 · 1286 篇" viewBox="0 0 256 256" width="256" height="256">
+<rect width="256" height="256" rx="55" fill="#fbf4e8"/>
+<defs>
+<linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="40" y1="65" x2="215" y2="192">
+<stop stop-color="oklch(0.36 0.064 116.4)"/>
+<stop offset="1" stop-color="oklch(0.52 0.064 183.6)"/>
+</linearGradient>
+</defs>
+<path d="M116 209 C 72 166 36.5 153 36.5 110 C 36.5 68.107 70.562 46.49 115.599 38.973 q 4 1 0 4 C 74.962 55.49 44.5 74.027 44.5 110 C 44.5 149 78 164 116 209 Z" fill="url(#ink)"/>
+<path d="M116 209 C 83.667 163.667 53.667 157 53.667 120 C 53.667 81.846 87.512 63.79 130.533 58.696 q 4 1 0 4 C 91.292 72.79 61.667 86.859 61.667 120 C 61.667 153 89.667 161.667 116 209 Z" fill="url(#ink)"/>
+<path d="M116 209 C 95.333 161.333 70.833 161 70.833 130 C 70.833 96.625 103.098 82.345 142.512 79.134 q 4 1 0 4 C 106.258 91.345 78.833 100.732 78.833 130 C 78.833 157 101.333 159.333 116 209 Z" fill="url(#ink)"/>
+<path d="M116 209 C 107 159 88 165 88 140 C 88 112.4 117.21 102 151.5 100 q 4 1 0 4 C 119.75 111 96 115.6 96 140 C 96 161 113 157 116 209 Z" fill="url(#ink)"/>
+<g fill="#dfa954" transform="translate(189 75)">
+<path d="M7 -19 A20 20 0 1 0 17 12 A18 18 0 0 1 7 -19Z"/>
+<path d="M14 -13 Q15 -6 21 -5 Q15 -4 14 3 Q13 -4 7 -5 Q13 -6 14 -13"/>
+</g>
+<path transform="rotate(0 116 209)" fill="url(#ink)" d="M23 178 C55 174 92 186 116 208 C148 183 193 175 232 181 Q237 183 232 186 C186 186 153 194 119 214 Q116 216 113 214 C85 193 53 183 23 182 Q19 180 23 178Z"/>
+<path transform="rotate(-1.9000000000000004 116 209)" fill="url(#ink)" d="M116 209 C146 165 182 157 209 155 Q223 154 230 148 C228 156 224 166 218 168 C195 172 162 163 116 209Z"/>
+<path transform="rotate(-0.40000000000000036 116 209)" fill="url(#ink)" d="M116 209 C124 159 159 132 195 120 Q207 116 214 112 C212 122 209 137 202 140 C175 149 142 149 116 209Z"/>
+<g transform="rotate(-0.40000000000000036 116 209)">
+<text x="183" y="142.34" transform="rotate(-24 183 142.34)" text-anchor="middle" fill="#fbf4e8" font-size="14" font-weight="600" font-family="Georgia,serif" style="font-variant-numeric:lining-nums tabular-nums">1286</text>
+</g>
+</svg>
