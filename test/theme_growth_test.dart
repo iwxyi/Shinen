@@ -83,7 +83,7 @@ void main() {
     await t.pumpAndSettle();
     await t.tap(find.text('2 月'));
     await t.pumpAndSettle();
-    await t.tap(find.text('2024-02-29 · 第 2 篇'));
+    await t.tap(find.byKey(const ValueKey('memory-b')).last);
     await t.pumpAndSettle();
     expect(opened, 'b');
     await show({...sample}

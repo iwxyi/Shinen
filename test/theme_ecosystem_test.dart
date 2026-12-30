@@ -295,7 +295,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('2026-08-01'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('2026-08-01 · 第 2 篇'));
+      await tester.tap(find.byKey(const ValueKey('memory-b')).last);
       await tester.pumpAndSettle();
       expect(opened, 'b');
       await tester.pumpWidget(atlas(const {}));

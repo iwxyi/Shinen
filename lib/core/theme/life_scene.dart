@@ -334,15 +334,9 @@ class _LifeTimelineState extends State<LifeTimeline> {
     if (dates == null) return;
     final rows = [
       for (final day in (dates.keys.toList()..sort()))
-        for (final (i, id) in dates[day]!.indexed) (id, day, i + 1)
+        ...sheetRows(day, dates[day]!)
     ];
-    final id = await showMemoryList(
-        context,
-        [
-          for (final row in rows)
-            (id: row.$1, label: '${row.$2} · 第 ${row.$3} 篇')
-        ],
-        heading: key);
+    final id = await showMemoryList(context, rows, heading: key);
     if (id != null && mounted) open(id, context);
   }
 

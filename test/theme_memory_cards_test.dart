@@ -37,11 +37,18 @@ void main() {
                     builder: (ctx) => TextButton(
                         onPressed: () async {
                           opened = await showMemoryList(
-                              ctx, dayRows('2026-04-14', ids));
+                              ctx, sheetRows('2026-04-14', ids));
                         },
                         child: const Text('月册')))))));
     await t.tap(find.text('月册'));
     await t.pumpAndSettle();
+    final preview = find.text('正文摘录').first;
+    expect(t.widget<Text>(preview).maxLines, 1);
+    expect(t.getTopLeft(preview).dy,
+        greaterThan(t.getBottomLeft(find.text('日记id0')).dy));
+    expect(find.textContaining('第 '), findsNothing);
+    expect(t.getCenter(find.text('2026-04-14').first).dy,
+        t.getCenter(find.text('日记id0')).dy);
     final last = find.byKey(const ValueKey('memory-id21'));
     await t.scrollUntilVisible(last, 240,
         scrollable: find

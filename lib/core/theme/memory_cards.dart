@@ -27,6 +27,9 @@ List<MemoryRow> dayRows(String day, List<String> ids) => [
         (id: id, label: ids.length == 1 ? day : '$day · 第 ${i + 1} 篇')
     ];
 
+List<MemoryRow> sheetRows(String day, List<String> ids) =>
+    [for (final id in ids) (id: id, label: day)];
+
 Future<String?> showMemoryList(BuildContext context, List<MemoryRow> rows,
     {String? heading}) {
   final source = MemorySource.of(context);
@@ -54,6 +57,7 @@ Future<String?> showMemoryList(BuildContext context, List<MemoryRow> rows,
                                   style: Theme.of(ctx).textTheme.titleLarge));
                     return MemoryCards(
                         source: source,
+                        compact: true,
                         rows: rows.skip((i - 1) * batch).take(batch).toList(),
                         open: (id, _) => Navigator.pop(ctx, id));
                   }))));
@@ -65,11 +69,13 @@ class MemoryCards extends StatefulWidget {
       required this.rows,
       required this.open,
       this.directory,
+      this.compact = false,
       required this.source});
   final Widget Function(Map<String, MemorySummary>)? directory;
   final List<MemoryRow> rows;
   final void Function(String, BuildContext) open;
   final MemorySource? source;
+  final bool compact;
   @override
   State<MemoryCards> createState() => _MemoryCardsState();
 }
@@ -115,6 +121,52 @@ class _MemoryCardsState extends State<MemoryCards> {
                   final title = item?.title?.trim() ?? '';
                   final excerpt = item?.excerpt.trim() ?? '';
                   final theme = Theme.of(origin);
+                  if (widget.compact) {
+                    return InkWell(
+                        key: ValueKey('memory-${row.id}'),
+                        onTap: () => widget.open(row.id, origin),
+                        child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(children: [
+                                    Text(row.label,
+                                        style: theme.textTheme.labelMedium
+                                            ?.copyWith(
+                                                color:
+                                                    theme.colorScheme.primary)),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                        child: state.connectionState ==
+                                                ConnectionState.waiting
+                                            ? const LinearProgressIndicator(
+                                                minHeight: 2)
+                                            : Text(
+                                                title.isEmpty ? '无标题' : title,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme
+                                                    .textTheme.bodyMedium
+                                                    ?.copyWith(
+                                                        fontWeight: FontWeight
+                                                            .normal))),
+                                    const Icon(Icons.chevron_right, size: 18)
+                                  ]),
+                                  if (excerpt.isNotEmpty &&
+                                      excerpt != title) ...[
+                                    const SizedBox(height: 4),
+                                    Text(excerpt,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodyMedium
+                                            ?.copyWith(
+                                                color: theme.colorScheme
+                                                    .onSurfaceVariant
+                                                    .withValues(alpha: 0.76)))
+                                  ]
+                                ])));
+                  }
                   return Card(
                       margin: const EdgeInsets.only(bottom: 10),
                       clipBehavior: Clip.antiAlias,

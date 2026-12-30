@@ -185,7 +185,7 @@ void main() {
     await t.pumpAndSettle();
     await t.tap(find.bySemanticsLabel('2月记录1天'));
     await t.pumpAndSettle();
-    await t.tap(find.text('2020-02-29 · 第 2 篇'));
+    await t.tap(find.byKey(const ValueKey('memory-b')).last);
     await t.pumpAndSettle();
     expect(selected, 'b');
   });

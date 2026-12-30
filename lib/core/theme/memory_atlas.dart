@@ -86,7 +86,7 @@ class _MemoryAtlasState extends State<MemoryAtlas> {
       widget.open(ids.first, origin);
       return;
     }
-    showMemoryList(context, dayRows(day, ids)).then((id) {
+    showMemoryList(context, sheetRows(day, ids)).then((id) {
       if (id != null && mounted && origin.mounted && widget.dates[id] == day)
         widget.open(id, origin);
     });

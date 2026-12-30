@@ -27,7 +27,7 @@ class _StudyShelfState extends State<_StudyShelf> {
       BuildContext origin) async {
     final days = entries.keys.toList()..sort();
     final rows = [
-      for (final day in days.reversed) ...dayRows(day, entries[day]!)
+      for (final day in days.reversed) ...sheetRows(day, entries[day]!)
     ];
     final source = widget.dates;
     final id = await showMemoryList(context, rows,
