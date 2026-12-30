@@ -153,22 +153,21 @@ class NarrativeEvidenceService {
               .map((item) => item.evidence.entryId).toSet().length,
           'recent_evidence': [
             for (final source in sources)
-              {'entry_id': source.entryId, 'date': DiaryEntry.dateKey(source.date),
-                'quote': source.quote},
+              {
+                'entry_id': source.entryId,
+                'date': DiaryEntry.dateKey(source.date),
+                'quote': source.quote,
+                if (includeCorrectionTargets) 'evidence_id': source.id,
+              },
           ],
           if (sources.firstOrNull case final prior?) ...{
             'last_seen_at': DiaryEntry.dateKey(prior.date),
-            'latest_source_entry_id': prior.entryId,
-            'latest_quote': prior.quote,
+            // Daily prompts already identify each correctable quote above.
+            if (!includeCorrectionTargets) ...{
+              'latest_source_entry_id': prior.entryId,
+              'latest_quote': prior.quote,
+            },
           },
-          if (includeCorrectionTargets)
-            'possible_correction_targets': [
-              for (final item in sources)
-                {
-                  'evidence_id': item.id,
-                  'quote': String.fromCharCodes(item.quote.runes.take(160))
-                },
-            ],
           'user_verdicts': [
             for (final verdict in thread.verdicts.reversed.take(8))
               verdict.toJson(),

@@ -87,12 +87,14 @@ void main() {
       final earlier = <String>{};
       for (final thread in known) {
         expect(thread['user_verdicts'], isA<List>());
-        if (thread['latest_source_entry_id'] case final String id) {
+        for (final item in (thread['recent_evidence'] as List).cast<Map>()) {
+          final id = item['entry_id'] as String;
+          expect(item['evidence_id'], isNotEmpty);
           expect(id, isNot(record.id));
           final source = originals[id];
           expect(source, isNotNull);
-          expect(source!.content.contains(thread['latest_quote'] as String),
-              isTrue);
+          expect(source!.content.contains(item['quote'] as String), isTrue);
+          expect(source.dayKey, item['date']);
           expect(source.dayKey.compareTo(record.dayKey), lessThanOrEqualTo(0));
           earlier.add(id);
         }

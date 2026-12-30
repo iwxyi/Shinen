@@ -760,11 +760,16 @@ void main() {
                   final known = (jsonDecode(context) as List).cast<Map>();
                   final thread = known.singleWhere(
                       (item) => item['thread_id'] == original.threadIds.single);
-                  expect(thread['latest_source_entry_id'], 'day-test-5');
-                  expect(
-                      (thread['possible_correction_targets'] as List)
-                          .map((item) => item['evidence_id']),
+                  final recent = (thread['recent_evidence'] as List).cast<Map>();
+                  expect(recent.first['entry_id'], 'day-test-5');
+                  expect(recent.first['date'], thread['last_seen_at']);
+                  expect(recent, hasLength(3));
+                  expect(recent.map((item) => item['evidence_id']),
+                      everyElement(isNotEmpty));
+                  expect(recent.map((item) => item['evidence_id']),
                       isNot(contains(original.sources.single.id)));
+                  expect(thread, isNot(contains('possible_correction_targets')));
+                  expect(thread, isNot(contains('latest_quote')));
                   expect(
                       (thread['user_verdicts'] as List)
                           .map((item) => item['verdict_id']),

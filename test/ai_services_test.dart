@@ -3505,6 +3505,7 @@ void main() {
       expect(proposal.sources.map((e) => e.entryId), everyElement(today.id));
       expect(first.relatedMemories, isEmpty);
       expect(jsonDecode(local.editorInputs.single), isNot(contains('history')));
+      expect(jsonDecode(local.editorInputs.single), isNot(contains('comparison')));
       final archived = await const MemoryRepository().threads().archive(asOf:today.date);
       expect(archived.singleWhere((t) => t.id==threadId).lastSeen, today.date);
 
@@ -3521,6 +3522,7 @@ void main() {
           .single.entryId,old.id);
       expect(client.prompts.single, contains(unrelated));
       expect(client.editorInputs.single, isNot(contains(unrelated)));
+      expect(jsonDecode(client.editorInputs.single)['comparison'], 'wording');
       expect(insight.relatedMemories.single.entryId,old.id);
       final thread = (await const MemoryRepository().threads().archive(asOf:today.date))
           .singleWhere((t) => t.id==threadId);

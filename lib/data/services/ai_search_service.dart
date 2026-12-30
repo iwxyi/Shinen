@@ -109,7 +109,8 @@ class AiSearchService {
     }..removeAll(indexedIds);
 
     for (final earlier in await _diaryRepository.getEntriesByIds(ids)) {
-      final excerpt = matchingPassage(earlier.content, queryTokens);
+      final excerpt = matchingPassage(earlier.content, queryTokens,
+          currentText: entry.content);
       if (excerpt == null) continue;
       final match = _matchSource(
         queryTokens: queryTokens,
@@ -156,9 +157,12 @@ class AiSearchService {
   }
 
   // Keep original whitespace and spelling for the final citation check.
-  String? matchingPassage(String body, Set<String> queryTokens) {
+  String? matchingPassage(String body, Set<String> queryTokens,
+      {String? currentText}) {
     String? best;
     var bestScore = 0;
+    String? repeated;
+    var repeatedScore = 0;
     // Score only text that can reach the writer. Overlap keeps a scene
     // straddling a window boundary together, including at the end of a line.
     const width = 320;
@@ -174,14 +178,23 @@ class AiSearchService {
         if (shared.length >= 2 || (shared.length == 1 && shared.first.length >= 4)) {
           final score = _keywordScore(shared, shared);
           if (score > bestScore) {
-            best = quote;
-            bestScore = score;
+            // A verbatim copy is useful for wording comparisons only. Keep
+            // it as a fallback if no other window meets the same threshold.
+            if (currentText != null && currentText.contains(quote)) {
+              if (score > repeatedScore) {
+                repeated = quote;
+                repeatedScore = score;
+              }
+            } else {
+              best = quote;
+              bestScore = score;
+            }
           }
         }
         if (offset >= last) break;
       }
     }
-    return best;
+    return best ?? repeated;
   }
 
   Future<AiSearchResponse> searchWithDiagnostics(
@@ -357,7 +370,7 @@ class AiSearchService {
         // with the whole query before a result can occupy a daily slot.
         final excerpt = indexedQuery == null ? null : excerpts.putIfAbsent(
           source.entryId,
-          () => matchingPassage(source.original, queryTokens),
+          () => matchingPassage(source.original, queryTokens, currentText: query),
         );
         if (indexedQuery != null && excerpt == null && source.verifiedSegment == null) {
           continue;

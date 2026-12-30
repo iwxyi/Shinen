@@ -302,6 +302,61 @@ void main() {
     expect(prompt.split(repeated), hasLength(2));
   });
 
+  for (final indexed in [false, true]) {
+    test('repeated wording keeps a distinct earlier outcome (indexed=$indexed)',
+        () async {
+      const repeat = '晚上回来把车停在院门旁，照例关了厨房的灯，再给窗台的花浇水。';
+      const earlier = '海岛渡轮停航，码头通知退票，我只好取消行程。';
+      final old = entry('old', '$repeat\n$earlier', 2012);
+      final now = entry('now', '$repeat\n海岛渡轮终于复航，我在码头上了船。', 2025);
+      await const DiaryRepository().saveImportedEntries([old, now]);
+      if (indexed) {
+        for (final item in [old, now]) {
+          await const AiEmbeddingRepository()
+              .saveEmbedding(_Vectors(2).vector(item.id, 1));
+        }
+      }
+      final prompt = (await const DiaryAnalysisService().dayTrialPrompts(now)).combined;
+      expect(prompt.contains(earlier), isTrue, reason: 'previous cancellation');
+      expect(prompt.split(repeat), hasLength(3)); // today and wording reference
+    });
+  }
+
+  test('identical wording alone stays a single wording reference', () async {
+    const repeat = '晚上回来把车停在院门旁，照例关了厨房的灯，再给窗台的花浇水。';
+    final old = entry('old', '$repeat\n别处没有相关记录。', 2012);
+    final now = entry('now', repeat, 2025);
+    await const DiaryRepository().saveImportedEntries([old, now]);
+    final matches = await const AiSearchService()
+        .searchDiaryEvidence(entry: now, eligibleEntryIds: {old.id});
+    expect(matches.single.summary, repeat);
+    final prompt = (await const DiaryAnalysisService().dayTrialPrompts(now)).combined;
+    expect(prompt.split(repeat), hasLength(3));
+    expect(prompt, isNot(contains('别处没有相关记录')));
+    expect(prompt, isNot(contains('可能有关的原段')));
+  });
+
+  test('an unrelated archived quote does not hide another scene from that diary',
+      () async {
+    const quoted = '我给画室换了一盏灯。';
+    const contrast = '这趟海岛渡轮从码头准点开船。';
+    final old = entry('old', '$quoted\n$contrast', 2018);
+    final now = entry('now', '海岛渡轮在码头等到天黑，今天还是没开船。', 2025);
+    await const DiaryRepository().saveImportedEntries([old, now]);
+    const type = NarrativeThreadType.event;
+    await const MemoryRepository().threads().replaceObservations(old, [
+      ThreadObservation(ThreadObservation.idFor(type, '画室换灯'), type, '画室换灯',
+          ThreadEvidence.anchor(old, quoted, ThreadIncrement.newEvidence, '', old.date)),
+    ]);
+    final prompt = (await const DiaryAnalysisService().dayTrialPrompts(now)).combined;
+    expect(prompt, contains(quoted));
+    expect(prompt.contains(contrast), isTrue, reason: 'prior departure');
+    final trial = await const DiaryAnalysisService().scopeTrialPrompts(now);
+    expect(trial.quotes, 2);
+    expect(trial.arms['full_history']!.user, contains(quoted));
+    expect(trial.arms['full_history']!.user, contains(contrast));
+  });
+
   test('old unindexed original reaches the writer, respecting edits and dates',
       () async {
     const repo = DiaryRepository();
