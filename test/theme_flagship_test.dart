@@ -40,7 +40,7 @@ void main() {
         find.ancestor(of: find.text(label), matching: find.byType(Card)).first;
     expect(t.element(card('日夜间')), same(t.element(card('主题设置'))));
     expect(t.element(card('回收站')), same(t.element(card('清空数据'))));
-    expect(t.element(card('回收站')), isNot(same(t.element(card('WebDAV 备份')))));
+    expect(t.element(card('回收站')), isNot(same(t.element(card('WebDAV 云同步')))));
     expect(t.getTopLeft(find.text('回收站')).dy,
         lessThan(t.getTopLeft(find.text('清空数据')).dy));
     await press(find.text('主题设置'));

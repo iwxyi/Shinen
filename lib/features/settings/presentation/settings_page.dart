@@ -241,7 +241,7 @@ class SettingsPage extends StatelessWidget {
             child: ListTile(
               leading: const Icon(Icons.auto_awesome_outlined),
               title: const Text('自定义 AI'),
-              subtitle: const Text('官方 AI / OpenAI 兼容接口'),
+              subtitle: const Text('官方或 OpenAI 兼容接口'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => Navigator.of(context).pushNamed(AppRoutes.customAi),
             ),
@@ -252,18 +252,16 @@ class SettingsPage extends StatelessWidget {
           Card(
             child: Column(
               children: [
-                const SettingsStatusTile(
-                  icon: Icons.cloud_sync_outlined,
-                  title: 'WebDAV 备份',
-                  status: '备份和恢复日记',
-                  route: AppRoutes.webDavSync,
-                  adaptive: true,
+                ListTile(
+                  leading: const Icon(Icons.cloud_sync_outlined),
+                  title: const Text('WebDAV 云同步'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).pushNamed(AppRoutes.webDavSync),
                 ),
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.lock_outline),
                   title: const Text('日记锁'),
-                  subtitle: const Text('PIN、密码或系统认证'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () =>
                       Navigator.of(context).pushNamed(AppRoutes.diaryLock),
@@ -287,7 +285,7 @@ class SettingsPage extends StatelessWidget {
                 ListTile(
                   leading: const Icon(Icons.delete_outline),
                   title: const Text('回收站'),
-                  subtitle: const Text('删除的日记保留 90 天'),
+                  subtitle: const Text('保留 90 天'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () =>
                       Navigator.of(context).pushNamed(AppRoutes.recycleBin),
@@ -815,7 +813,10 @@ class _LayoutPreview extends StatelessWidget {
           ], onChoose: (v) => notice?.call('模拟对话 · $v'))
         ]),
       3 => ListView(padding: const EdgeInsets.all(16), children: [
-          const LifeProfileHeading(),
+          const Card(
+              child: ListTile(
+                  leading: CircleAvatar(child: Icon(Icons.person_outline)),
+                  title: Text('示例用户'))),
           if (history != null)
             LifeData(history: history, weather: '', child: const LifeTimeline())
         ]),

@@ -288,7 +288,7 @@ class _BlankPage extends StatelessWidget {
                 runSpacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Icon(ThemeLayout.of(context).today.identity.$3,
+                  Icon(ThemeLayout.of(context).today.sceneIcon,
                       color: Theme.of(context).colorScheme.primary, size: 28),
                   Text('写下今天的第一篇',
                       style: Theme.of(context).textTheme.titleLarge)

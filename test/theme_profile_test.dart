@@ -4,13 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:trace_stone/core/theme/life_scene.dart';
 import 'package:trace_stone/core/theme/theme_engine.dart';
 import 'package:trace_stone/features/settings/presentation/profile_page.dart';
 import 'support/theme_fonts.dart';
 
 void main() {
-  testWidgets('profile heading spans aligned cards in all theme families',
+  testWidgets('profile starts with aligned account and tools cards in all theme families',
       (t) async {
     SharedPreferences.setMockInitialValues({});
     const folder = String.fromEnvironment('PROFILE_REVIEW');
@@ -44,25 +43,19 @@ void main() {
                 .first);
           }
 
-          final heading = t.getRect(find.byType(LifeProfileHeading));
-          final account = card('未登录用户'),
+          final content = t.getRect(
+              find.byKey(const PageStorageKey('profile-content')));
+          final account = card('点击登录'),
               tools = card('线索档案'),
               profile = card('用户画像');
           if (folder.isNotEmpty && m.id == 'study') {
             final queue = find.text('日记整理进度');
             expect(t.getSize(queue).height, lessThan(32));
           }
-          expect(heading.left, account.left);
-          expect(
-              t
-                  .getRect(find.descendant(
-                      of: find.byType(LifeProfileHeading),
-                      matching: find.byType(Divider)))
-                  .right,
-              profile.right);
-          expect(heading.bottom, account.top);
+          expect(account.top - content.top, 12);
+          expect(account.left - content.left, 20);
+          expect(content.right - profile.right, 20);
           expect(tools.top - account.bottom, 16);
-          expect(heading.right, profile.right);
           if (width >= 700 && m.layout.profile != ProfileLayout.cards) {
             expect(profile.top, account.top, reason: m.name);
             expect(profile.left - account.right, 16);

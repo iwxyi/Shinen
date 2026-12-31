@@ -301,6 +301,7 @@ void main() {
         .pumpWidget(MaterialApp(home: CompanionPage(answerService: service)));
     await _settle(tester);
 
+    expect(find.text('从哪里聊起？'), findsNothing);
     await tester.tap(find.text('回看一段变化'));
     await _settle(tester);
     final input = find.byType(TextField);
@@ -1822,6 +1823,9 @@ void main() {
     await _settle(tester);
 
     expect(find.text('整理已暂停'), findsOneWidget);
+    expect(find.textContaining('待继续日记：'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('home-queue-counts-toggle')));
+    await _settle(tester);
     expect(find.textContaining('待继续日记：'), findsOneWidget);
     expect(find.widgetWithText(TextButton, '继续'), findsOneWidget);
   });
@@ -1898,6 +1902,9 @@ void main() {
     await tester.pumpWidget(const MaterialApp(home: TodayPage()));
     await _settle(tester);
 
+    expect(find.text('2025年1月3日 第三篇'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('home-queue-counts-toggle')));
+    await _settle(tester);
     expect(find.text('2025年1月3日 第三篇'), findsOneWidget);
     expect(find.text('2025年1月2日 第二篇'), findsOneWidget);
     expect(find.text('（建立相似记忆索引 5/9）'), findsOneWidget);
@@ -2708,10 +2715,9 @@ void main() {
     await tester.pump();
     await _settle(tester);
 
-    expect(find.text('未登录用户'), findsOneWidget);
-    expect(find.text('登录'), findsOneWidget);
+    expect(find.text('点击登录'), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(TextButton, '登录'));
+    await tester.tap(find.text('点击登录'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(find.text('登录 / 注册'), findsWidgets);

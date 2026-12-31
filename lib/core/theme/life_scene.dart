@@ -118,32 +118,32 @@ extension LifeDesign on TodayLayout {
           SurfaceGrain.light,
         _ => SurfaceGrain.paper
       };
-  (String, String, IconData) get identity => switch (this) {
-        TodayLayout.feed => ('拾年寄语', '我的拾年', Icons.landscape_outlined),
-        TodayLayout.newspaper => ('读者来信', '报社资料页', Icons.newspaper),
-        TodayLayout.book => ('页边批注', '藏书票', Icons.auto_stories),
-        TodayLayout.dashboard => ('灵感速记', '我的工作台', Icons.dashboard_outlined),
-        TodayLayout.retro => ('即时通讯', '系统控制面板', Icons.computer),
-        TodayLayout.galaxy => ('深空通讯', '星际航行档案', Icons.auto_awesome),
-        TodayLayout.rings => ('林间回声', '岁月拓片', Icons.fingerprint),
-        TodayLayout.garden => ('树下信箱', '园艺手册', Icons.local_florist_outlined),
-        TodayLayout.study => ('桌上信笺', '书房抽屉', Icons.light_outlined),
-        TodayLayout.ink => ('山水题跋', '行旅印记', Icons.terrain),
-        TodayLayout.glass => ('水下回音', '水光倒影', Icons.bubble_chart_outlined),
-        TodayLayout.board => ('墙上回信', '收藏夹', Icons.push_pin_outlined),
-        TodayLayout.cabinet => ('归档来函', '个人档案', Icons.inventory_2_outlined),
-        TodayLayout.reel => ('放映室留言', '电影收藏档案', Icons.movie_outlined),
-        TodayLayout.shelf => ('图书馆咨询台', '个人借阅证', Icons.library_books_outlined),
-        TodayLayout.tear => ('台历便笺', '岁时纪念册', Icons.today),
-        TodayLayout.metrics => ('观察日志', '记录概览', Icons.query_stats),
-        TodayLayout.month => ('月末寄语', '手帐扉页', Icons.date_range),
-        TodayLayout.soft => ('轻声说', '云端名片', Icons.cloud_outlined),
-        TodayLayout.neon => ('电台来电', '私人频道', Icons.graphic_eq),
-        TodayLayout.issue => ('人物访谈', '作者专栏', Icons.menu_book_outlined),
-        TodayLayout.quest => ('旅途对话', '角色属性', Icons.flag_outlined),
-        TodayLayout.mini => ('瓶中信', '窗边珍藏', Icons.spa_outlined),
-        TodayLayout.sketch => ('小兔来信', '绘本主人', Icons.pets),
-        TodayLayout.loft => ('阁楼私语', '小楼住户', Icons.home_outlined)
+  IconData get sceneIcon => switch (this) {
+        TodayLayout.feed => Icons.landscape_outlined,
+        TodayLayout.newspaper => Icons.newspaper,
+        TodayLayout.book => Icons.auto_stories,
+        TodayLayout.dashboard => Icons.dashboard_outlined,
+        TodayLayout.retro => Icons.computer,
+        TodayLayout.galaxy => Icons.auto_awesome,
+        TodayLayout.rings => Icons.fingerprint,
+        TodayLayout.garden => Icons.local_florist_outlined,
+        TodayLayout.study => Icons.light_outlined,
+        TodayLayout.ink => Icons.terrain,
+        TodayLayout.glass => Icons.bubble_chart_outlined,
+        TodayLayout.board => Icons.push_pin_outlined,
+        TodayLayout.cabinet => Icons.inventory_2_outlined,
+        TodayLayout.reel => Icons.movie_outlined,
+        TodayLayout.shelf => Icons.library_books_outlined,
+        TodayLayout.tear => Icons.today,
+        TodayLayout.metrics => Icons.query_stats,
+        TodayLayout.month => Icons.date_range,
+        TodayLayout.soft => Icons.cloud_outlined,
+        TodayLayout.neon => Icons.graphic_eq,
+        TodayLayout.issue => Icons.menu_book_outlined,
+        TodayLayout.quest => Icons.flag_outlined,
+        TodayLayout.mini => Icons.spa_outlined,
+        TodayLayout.sketch => Icons.pets,
+        TodayLayout.loft => Icons.home_outlined
       };
 }
 
@@ -545,30 +545,6 @@ class _YearFrieze extends CustomPainter {
       !listEquals(days, old.days);
 }
 
-class LifeProfileHeading extends StatelessWidget {
-  const LifeProfileHeading({super.key});
-  @override
-  Widget build(BuildContext context) {
-    final layout = ThemeLayout.of(context);
-    final identity = layout.today.identity;
-    final theme = Theme.of(context);
-    return Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: LayoutBuilder(builder: (context, constraints) {
-          return Row(children: [
-            Icon(identity.$3, size: 20, color: theme.colorScheme.primary),
-            const SizedBox(width: 10),
-            ConstrainedBox(
-                constraints:
-                    BoxConstraints(maxWidth: constraints.maxWidth * .7),
-                child: Text(identity.$2, style: theme.textTheme.titleMedium)),
-            const SizedBox(width: 12),
-            const Expanded(child: Divider())
-          ]);
-        }));
-  }
-}
-
 enum LifeAction { saved, restored, removed, analysis }
 
 /// A single non-modal signal. It can outlive an editor route but never receives taps.
@@ -587,7 +563,7 @@ class LifePulse {
     final icon = switch (action) {
       LifeAction.analysis => Icons.mark_email_unread_outlined,
       LifeAction.removed => Icons.inventory_2_outlined,
-      _ => kind.identity.$3
+      _ => kind.sceneIcon
     };
     final color = Theme.of(context).colorScheme;
     final stamp =

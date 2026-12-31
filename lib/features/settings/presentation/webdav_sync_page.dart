@@ -312,12 +312,12 @@ class _WebDavSyncPageState extends State<WebDavSyncPage> {
   Widget _buildPage(BuildContext context) {
     if (_loading) {
       return Scaffold(
-        appBar: AppBar(title: const Text('WebDAV 备份')),
+        appBar: AppBar(title: const Text('WebDAV 云同步')),
         body: const Center(child: CircularProgressIndicator()),
       );
     }
     return Scaffold(
-      appBar: AppBar(title: const Text('WebDAV 备份')),
+      appBar: AppBar(title: const Text('WebDAV 云同步')),
       body: Align(
         alignment: Alignment.topCenter,
         child: ConstrainedBox(

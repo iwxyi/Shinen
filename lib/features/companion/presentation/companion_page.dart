@@ -1433,12 +1433,12 @@ class _ConversationStarters extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     const starters = [
-      (Icons.chat_bubble_outline, '说说今天', '从眼下最想说的事开始', '我今天最想说的是：'),
-      (Icons.timeline_rounded, '回看一段变化', '对照不同日子的记录', '我想回看自己在这件事上的变化：'),
+      (Icons.chat_bubble_outline, '说说今天', '', '我今天最想说的是：'),
+      (Icons.timeline_rounded, '回看一段变化', '对比不同日期', '我想回看自己在这件事上的变化：'),
       (
         Icons.bookmark_border_rounded,
         '找回一篇日记',
-        '按人名、日期或原话找',
+        '按人名、日期或原话',
         '帮我找找以前写过的一件事：'
       ),
     ];
@@ -1454,8 +1454,6 @@ class _ConversationStarters extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text('从哪里聊起？', style: theme.textTheme.headlineSmall),
-              const SizedBox(height: 16),
               for (final (icon, title, detail, draft) in starters)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 8),
@@ -1466,7 +1464,7 @@ class _ConversationStarters extends StatelessWidget {
                     child: ListTile(
                       leading: Icon(icon, color: colors.primary),
                       title: Text(title),
-                      subtitle: Text(detail),
+                      subtitle: detail.isEmpty ? null : Text(detail),
                       trailing: const Icon(Icons.chevron_right, size: 20),
                       onTap: () => onChoose(draft),
                     ),

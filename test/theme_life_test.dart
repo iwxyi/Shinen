@@ -31,7 +31,7 @@ void main() {
     expect(LifeHistory(Map.fromEntries(samples.entries.toList().reversed)).seed,
         history.seed);
     expect(LifeHistory({}).days, 0);
-    expect(TodayLayout.values.map((v) => v.identity).toSet(), hasLength(25));
+    expect(TodayLayout.values.map((v) => v.sceneIcon).toSet(), hasLength(25));
   });
   test('life preferences persist independently of palettes and respect opt out',
       () async {
@@ -147,7 +147,7 @@ void main() {
     await press(find.text('树洞'));
     expect(find.byType(ConversationCover), findsOneWidget);
     await press(find.text('我'));
-    expect(find.byType(LifeProfileHeading), findsOneWidget);
+    expect(find.text('示例用户'), findsOneWidget);
     await t.pageBack();
     await t.pumpAndSettle();
     expect(t.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '蓝墨')).selected,
@@ -206,11 +206,11 @@ void main() {
       await t.tapAt(const Offset(400, 38));
       await t.pump();
       await t.pump(const Duration(milliseconds: 220));
-      expect(find.byIcon(TodayLayout.feed.identity.$3), findsOneWidget);
+      expect(find.byIcon(TodayLayout.feed.sceneIcon), findsOneWidget);
     }
     expect(taps, 2);
     await t.pumpAndSettle();
-    expect(find.byIcon(TodayLayout.feed.identity.$3), findsNothing);
+    expect(find.byIcon(TodayLayout.feed.sceneIcon), findsNothing);
     await t.pumpWidget(MaterialApp(
         home: MediaQuery(
             data: const MediaQueryData(disableAnimations: true),
@@ -220,7 +220,7 @@ void main() {
                     child: const Text('保存'))))));
     await t.tap(find.text('保存'));
     await t.pump();
-    expect(find.byIcon(TodayLayout.feed.identity.$3), findsNothing);
+    expect(find.byIcon(TodayLayout.feed.sceneIcon), findsNothing);
   });
   test('a decade of records stays bounded by month and year', () {
     final dates = {

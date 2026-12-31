@@ -1423,7 +1423,7 @@ class _AiQueueCard extends StatefulWidget {
 }
 
 class _AiQueueCardState extends State<_AiQueueCard> {
-  bool _showCounts = false;
+  bool _showDetails = false;
   AiAnalysisQueueSnapshot get snapshot => widget.snapshot;
   bool get isContinuing => widget.isContinuing;
   bool get developerMode => widget.developerMode;
@@ -1484,11 +1484,12 @@ class _AiQueueCardState extends State<_AiQueueCard> {
         : snapshot.dependencyReasons.values.firstOrNull;
     final completion = Semantics(
       button: true,
-      expanded: _showCounts,
+      label: _showDetails ? '收起整理明细' : '展开整理明细',
+      expanded: _showDetails,
       child: InkWell(
         key: const ValueKey('home-queue-counts-toggle'),
         borderRadius: BorderRadius.circular(6),
-        onTap: () => setState(() => _showCounts = !_showCounts),
+        onTap: () => setState(() => _showDetails = !_showDetails),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -1496,7 +1497,7 @@ class _AiQueueCardState extends State<_AiQueueCard> {
                 style: theme.textTheme.bodySmall
                     ?.copyWith(color: theme.colorScheme.onSurface)),
             const SizedBox(width: 2),
-            Icon(_showCounts ? Icons.expand_less : Icons.expand_more, size: 16),
+            Icon(_showDetails ? Icons.expand_less : Icons.expand_more, size: 16),
           ]),
         ),
       ),
@@ -1529,16 +1530,6 @@ class _AiQueueCardState extends State<_AiQueueCard> {
                     ? '继续'
                     : '暂停')),
       ]),
-      const SizedBox(height: 8),
-      if (runningJobs.isNotEmpty)
-        for (final active in runningJobs)
-          _QueueTaskDescription(key: ValueKey(active.id), job: active)
-      else if (snapshot.isPaused && job != null) ...[
-        if (job.type == AiAnalysisJobType.diary) const Text('待继续日记：'),
-        _QueueTaskDescription(key: ValueKey(job.id), job: job),
-      ] else
-        Text(snapshot.isPaused ? '继续后将从已完成的位置恢复' : '等待可执行的任务',
-            style: theme.textTheme.bodySmall),
       Align(alignment: Alignment.centerRight, child: completion),
       if (retryJob != null)
         Padding(
@@ -1554,12 +1545,22 @@ class _AiQueueCardState extends State<_AiQueueCard> {
           semanticsValue: '${total == 0 ? 0 : (done * 100 / total).round()}%',
         ),
       ),
-      if (_showCounts) ...[
+      if (_showDetails) ...[
         const SizedBox(height: 8),
         Text(counts.join(' · '),
             key: const ValueKey('home-queue-counts'),
             style: theme.textTheme.bodySmall
                 ?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+        const SizedBox(height: 8),
+        if (runningJobs.isNotEmpty)
+          for (final active in runningJobs)
+            _QueueTaskDescription(key: ValueKey(active.id), job: active)
+        else if (snapshot.isPaused && job != null) ...[
+          if (job.type == AiAnalysisJobType.diary) const Text('待继续日记：'),
+          _QueueTaskDescription(key: ValueKey(job.id), job: job),
+        ] else
+          Text(snapshot.isPaused ? '继续后将从已完成的位置恢复' : '等待可执行的任务',
+              style: theme.textTheme.bodySmall),
       ],
       if (snapshot.failedCount > 0 || snapshot.nextScheduledRetry != null) ...[
         const SizedBox(height: 8),
@@ -1582,13 +1583,12 @@ class _AiQueueCardState extends State<_AiQueueCard> {
             overflow: TextOverflow.ellipsis,
             style: theme.textTheme.bodySmall),
       ],
-      const SizedBox(height: 12),
-      Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-              onPressed: () =>
-                  Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
-              child: const Text('查看整理详情 →'))),
+      if (_showDetails || snapshot.failedCount > 0 || dependency != null ||
+          snapshot.nextScheduledRetry != null)
+        TextButton(
+            onPressed: () =>
+                Navigator.of(context).pushNamed(AppRoutes.aiTaskQueue),
+            child: const Text('查看整理详情 →')),
       if (developerMode)
         ExpansionTile(
             key: const PageStorageKey('today-queue-diagnostics'),

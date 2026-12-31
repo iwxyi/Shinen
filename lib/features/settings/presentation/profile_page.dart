@@ -391,7 +391,6 @@ class _ProfileContent extends StatelessWidget {
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
           children: [
-            const LifeProfileHeading(),
             if (wide)
               Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Expanded(child: controls),
@@ -474,16 +473,13 @@ class _ProfileHeader extends StatelessWidget {
                   const SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      loggedIn ? (name.isEmpty ? '账号' : name) : '未登录用户',
+                      loggedIn ? (name.isEmpty ? '账号' : name) : '点击登录',
                       style: theme.textTheme.titleMedium,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                  if (loggedIn)
-                    Icon(Icons.chevron_right, color: colors.onSurfaceVariant)
-                  else
-                    TextButton(onPressed: onLogin, child: const Text('登录')),
+                  Icon(Icons.chevron_right, color: colors.onSurfaceVariant),
                 ],
               ),
             ),
