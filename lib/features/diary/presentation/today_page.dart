@@ -531,19 +531,28 @@ class _TodayPageState extends State<TodayPage> {
     final dates = await _allDatesFuture;
     final monthEntries = <DateTime>[];
     final yearEntries = <DateTime>[];
-    String? newestId;
     var newestDay = '';
-    for (final item in dates.entries) {
-      if (item.value.compareTo(newestDay) > 0) {
-        newestDay = item.value;
-        newestId = item.key;
-      }
-      if (!item.value.startsWith('${now.year}-')) continue;
-      final date = DateTime.parse(item.value);
+    for (final day in dates.values) {
+      if (day.compareTo(newestDay) > 0) newestDay = day;
+      if (!day.startsWith('${now.year}-')) continue;
+      final date = DateTime.parse(day);
       yearEntries.add(date);
       if (date.month == now.month) monthEntries.add(date);
     }
-    final latestEntry = newestId == null ? null : await repository.getEntryById(newestId);
+    DiaryEntry? latestEntry;
+    if (newestDay.isNotEmpty) {
+      final entries = newestDay == DiaryEntry.dateKey(now)
+          ? await _entriesFuture
+          : await repository.getEntriesForDate(DateTime.parse(newestDay));
+      for (final entry in entries) {
+        if (latestEntry == null ||
+            DiaryRepository.compareWithinDay(entry.createdAt, entry.id,
+                    latestEntry.createdAt, latestEntry.id) >
+                0) {
+          latestEntry = entry;
+        }
+      }
+    }
     final monthStart = DateTime(now.year, now.month);
     final yearStart = DateTime(now.year);
     return _TodayProgressData(

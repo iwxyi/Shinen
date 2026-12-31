@@ -225,7 +225,7 @@ class _DiaryEditPageState extends State<DiaryEditPage>
       _lastPersistedSignature = '';
       _isBootstrapping = false;
     });
-    _restoreFocus();
+    _restoreFocus(widget.focusTitle ? _titleFocusNode : _focusNode);
     await _loadCurrentLocationWeather();
   }
 

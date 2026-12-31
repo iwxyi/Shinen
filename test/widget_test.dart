@@ -2452,6 +2452,41 @@ void main() {
     expect(title.hitTestable(), findsOneWidget);
   });
 
+  for (final titled in [true, false]) {
+    testWidgets('today composer focuses the latest saved field (title: $titled)',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      const repository = DiaryRepository();
+      final day = DateTime.now().subtract(Duration(days: titled ? 0 : 1));
+      for (final latest in [false, true]) {
+        final created = day.add(Duration(minutes: latest ? 1 : 0));
+        await repository.saveEntry(DiaryEntry(
+          id: latest ? 'a-newer' : 'z-older',
+          date: day,
+          createdAt: created,
+          updatedAt: created,
+          title: latest == titled ? '单独的标题' : null,
+          content: '# 正文里的标题\n今天的记录',
+          location: '',
+          weather: '',
+          temperature: null,
+        ));
+      }
+      await tester.pumpWidget(const MaterialApp(
+        home: TodayPage(),
+        onGenerateRoute: AppRoutes.onGenerateRoute,
+      ));
+      await _settle(tester);
+      await tester.tap(find.byType(FloatingActionButton));
+      await _settle(tester);
+      final fields = tester.widgetList<TextField>(find.descendant(
+          of: find.byType(DiaryEditPage), matching: find.byType(TextField)));
+      expect(fields.singleWhere((f) => f.decoration?.hintText == '写日记')
+          .focusNode!.hasFocus, titled);
+      expect(fields.singleWhere((f) => f.expands).focusNode!.hasFocus, !titled);
+    });
+  }
+
   testWidgets('diary composer honors reduced motion', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(MaterialApp(
