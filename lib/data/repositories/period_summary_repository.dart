@@ -132,6 +132,23 @@ class PeriodSummaryRepository {
     return _getSummary(prefs, '$_prefix$id');
   }
 
+  /// Only readable, current material can serve as context for another answer.
+  /// Older installations may have saved a summary without a status.
+  Future<PeriodSummary?> getReferenceSummary(String id) async {
+    final summary = await getSummary(id);
+    if (summary == null ||
+        summary.archiveOnly ||
+        summary.generator.startsWith('local-')) {
+      return null;
+    }
+    final status = await getStatus(id);
+    if (status != null &&
+        (status.needsUpdate || status.state != PeriodSummaryState.completed)) {
+      return null;
+    }
+    return summary;
+  }
+
   Future<bool> hasReusableSummary(String id,
       {bool allowQuickReview = false}) async {
     final summary = await getSummary(id);

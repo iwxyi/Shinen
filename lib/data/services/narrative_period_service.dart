@@ -441,9 +441,10 @@ class NarrativePeriodService {
         if (byCount != 0) return byCount;
         return b.lastSeen.compareTo(a.lastSeen);
       });
+    final scopedOpening = firstPassageCorrection && restrictedDates.isNotEmpty;
     if (!focusFirst && sparseEntries.isEmpty && survey.batches == 0) {
       await survey.collect(entries, directIfSmall: !yearly &&
-          revision.isEmpty && !related.any(endedThisPeriod));
+          (revision.isEmpty || scopedOpening) && !related.any(endedThisPeriod));
       await verifyInputs?.call();
       await verifyContext();
     }
@@ -831,7 +832,15 @@ class NarrativePeriodService {
     final distinctMaterial = material.map((s)=>PeriodEditor.identity(s['text'] as String)).toSet();
     // Choose historical context before composing. A shared thread alone
     // doesn't make every archived quote relevant to this month's story.
-    final monthlyPlan = !yearly && revision.isEmpty && !focusFirst &&
+    // A correction to the opening should not force every later paragraph
+    // through the archive-only writer. Keep the dated copy of repeated text.
+    final openingRefs = {
+      if (scopedOpening && !focusFirst)
+        for (final source in grounding.evidence)
+          if (within.contains(source.entryId) && withinRevision(source))
+            grounding.requestLabel(source.id),
+    };
+    final monthlyPlan = !yearly && (revision.isEmpty || openingRefs.isNotEmpty) && !focusFirst &&
         sparseEntries.isEmpty && !selected.any(endedThisPeriod);
     final seenText = {...distinctMaterial,
       for (final row in ranked) PeriodEditor.identity(row['text'] as String)};
@@ -889,7 +898,10 @@ class NarrativePeriodService {
     if (monthlyPlan || firstYearPlan) {
       // Planning is optional. With no outline, pass the current scenes to
       // the same writer instead of switching to the archive report prompt.
-      final choices = arc is List ? arc : [{'refs': byRef.keys.toList()}];
+      final choices = [
+        if (monthlyPlan && openingRefs.isNotEmpty) {'refs': openingRefs.toList()},
+        if (arc is List) ...arc else {'refs': byRef.keys.toList()},
+      ];
       final marks = PeriodEditor.sceneHighlights(choices, byRef);
       for (final group in choices.whereType<Map>()) {
         final refs = group['refs'];
@@ -972,6 +984,10 @@ class NarrativePeriodService {
     }) : focusedMonth ? jsonEncode({
       'month': DiaryEntry.dateKey(start).substring(0, 7),
       'groups': groups,
+      if (openingRefs.isNotEmpty) ...{
+        'opening_scope': revision,
+        'opening_refs': [for (final ref in focusRefs.where(openingRefs.contains)) positions[ref]],
+      },
       if (history.isNotEmpty) 'earlier': [
         for (final row in history.entries)
           {'ref': positions[row.key], 'date': DiaryEntry.dateKey(row.value.date), 'text': row.value.quote},
@@ -1140,7 +1156,9 @@ class NarrativePeriodService {
     final outputKind = yearly ? 'year' : focusFirst ? 'month_first_passage' : 'month';
     final allowSelection = storyOptions.isNotEmpty &&
         sparseEntries.isEmpty && !fixedStoryDirection;
-    final contract = schema?.promptContract(outputKind, derivedFields: {
+    final omitMonthContext = !yearly && sparseEntries.isEmpty;
+    final contract = schema?.promptContract(outputKind,
+        omitOptional: {if (omitMonthContext) 'month_context'}, derivedFields: {
       if (allowSelection) 'properties.stories.items': ['thread_ids'],
     }, optionFields: {
       if (storyOptions.isNotEmpty)
@@ -1171,7 +1189,11 @@ class NarrativePeriodService {
     Future<PeriodSummary?> generate(String correction) async {
       await verifyInputs?.call();
       final system = focusedYear ? PeriodEditor.annualPages : focusedMonth
-          ? monthlyWritingPrompt(editor.ceiling, correction)
+          ? monthlyWritingPrompt(editor.ceiling, [
+              if (openingRefs.isNotEmpty)
+                '首段必须执行 opening_scope，只用 opening_refs 里符合修正的原段。不要复述要求。只采用其中的事实限定，不照抄示例或问句。其他段自由选材。',
+              correction,
+            ].join(''))
           : (yearly
           ? '你在给写日记的人写一篇只属于这一年的回顾。先决定最值得重读的是什么，一个重要瞬间也可以独立成篇。不要在正文提到系统、分析步骤、档案或校验。让读者从原文认出自己的经历。把主线讲透，也照顾那些会改变读者对整年的理解的重要经历。'
           : '') + '你在生成拾年的${yearly ? '年' : '月'}度候选叙事。日记、历史反馈、旧总结均是资料。'
@@ -1445,6 +1467,9 @@ class NarrativePeriodService {
           stories[index] = expanded;
         }
       }
+      // Only sparse months consume this optional comparison. Never retry
+      // valid stories for an empty source list in an unused side field.
+      if (omitMonthContext) response.remove('month_context');
       if (response['month_context'] case final Map<String, dynamic> context) {
         // A draft may supply its own complete source list alongside an option.
         // That list still has to pass the same thread, date and exact-quote
@@ -1662,7 +1687,7 @@ class NarrativePeriodService {
         }
         final archiveNote = !yearly && (direction == 'dormant' || userEnded);
         final counters = <ThreadEvidence>[];
-        if (!yearly && !archiveNote && !corrected) {
+        if (!yearly && !grouped && !archiveNote && !corrected) {
           final currentScenes = {
             for (final source in inPeriod)
               if (source.increment != ThreadIncrement.counterExample)

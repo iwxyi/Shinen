@@ -2440,6 +2440,22 @@ void main() {
       expect(result['models'], {'current':'first','alternate':'second'});
     });
 
+    test('annual model comparison uses the annual writer on identical pages', () async {
+      final client = _BadSelectionClient();
+      AiClientConfig config(String name) => AiClientConfig(
+          platform:'test', baseUrl:'', apiKey:'hidden-key', model:name);
+      final result = await NarrativeSampleService.freshPeriod(client,
+          PeriodEditor(client, true, []), '2025', [{'text':'她说等一下。'}],
+          annualModelComparison:true,
+          models:(current:config('first'), alternate:config('second')));
+      expect(result['order'], unorderedEquals(['current','alternate']));
+      expect(client.requests.map((e)=>e.system).toSet(), {PeriodEditor.annualPages});
+      expect(client.requests.map((e)=>e.input).toSet(), hasLength(1));
+      expect(jsonDecode(client.requests.first.input)['pages'], [
+        {'text':'她说等一下。','ref':'D1'},
+      ]);
+    });
+
     test('annual focus compares both readings on the same original pages', () async {
       final client = _AgentClient([{'paragraphs': []}, {'paragraphs': []}]);
       final response = await NarrativeSampleService.replayPeriod(
@@ -2777,6 +2793,20 @@ void main() {
       expect(count,1);
       expect(editor.issues.single['index'],1);
       expect(editor.issues.single['claim'],'你帮她取票。');
+    });
+
+    test('a single paragraph can swap both actor and object', () async {
+      final client = _AgentClient([{'reviews':[
+        {'index':0,'issues':[
+          {'original':'我差点发错。','claim':'他差点发错。','changed':'他','issue':'发件人是作者'},
+          {'original':'他摆好凳子。','claim':'他摆好杯子。','changed':'杯子','issue':'摆的是凳子'},
+        ]},
+      ]}]);
+      final editor = PeriodEditor(client, true, []);
+      expect(await editor.checkFacts([
+        {'index':0,'text':'他差点发错。他摆好杯子。','refs':[0,1]},
+      ], [{'text':'我差点发错。'},{'text':'他摆好凳子。'}]), 1);
+      expect(editor.issues.map((i) => i['changed']), ['他','杯子']);
     });
 
     test('legacy findings do not certify paired review coverage', () async {
@@ -13557,13 +13587,15 @@ void main() {
         expect(arc.last['highlights'].single['quote'], '这回');
         expect(client.systemPrompts.single, isNot(contains(PeriodEditor.rules)));
         expect(client.systemPrompts.single, contains('repeated_text'));
-        expect(client.systemPrompts.single, contains('只多一个例子就略过'));
+        expect(client.systemPrompts.single, contains('大部分材料可以不选'));
+        expect(client.systemPrompts.single, contains('不要为每件事配对'));
       }
     });
 
     test('monthly selection trial changes only the reading invitation', () {
       final baseline = voice.monthlyWritingPrompt(1200, '只谈这次见面');
-      expect(baseline, contains('组数与段落数无关'));
+      expect(baseline, contains('groups 只是备选原文'));
+      expect(baseline, contains('每换一件事都要带上它的出处'));
       final trial = voice.monthlyWritingPrompt(1200, '只谈这次见面', personal: true);
       expect(baseline, isNot(trial));
       String contract(String prompt) =>
@@ -13590,6 +13622,11 @@ void main() {
         expect(voice.periodConnection.allMatches(prompt), hasLength(1));
         expect(prompt, contains(voice.diaryPerspective));
       }
+    });
+
+    test('annual selection order does not imply a year-end scene', () {
+      expect(PeriodEditor.annualPages, contains('按选材顺序'));
+      expect(PeriodEditor.annualPages, isNot(contains('最后一页往回看')));
     });
 
     test('short review keeps unique dates around a shared paragraph', () {
@@ -13741,6 +13778,23 @@ void main() {
           '1月11日小红没来；后来小红提着三杯豆浆到了。',[source],{entry.id:entry},DateTime(2025,12,31));
       expect(result.last.quote,contains('三杯豆浆'));
       expect(result.last.matches(entry),isTrue);
+    });
+
+    test('period references skip stale, failed and in-progress summaries', () async {
+      SharedPreferences.setMockInitialValues({});
+      const repository = PeriodSummaryRepository();
+      const id = 'month:2025-01';
+      await repository.saveSummary(_periodSummaryForTest(
+          id: id, type: PeriodSummaryType.month, start: DateTime(2025),
+          brief: '旧稿'));
+      expect((await repository.getReferenceSummary(id))?.brief, '旧稿');
+      for (final state in PeriodSummaryState.values) {
+        await repository.saveStatus(PeriodSummaryStatus(
+            id: id, state: state, updatedAt: DateTime(2025, 2),
+            needsUpdate: state == PeriodSummaryState.completed));
+        expect(await repository.getReferenceSummary(id), isNull);
+      }
+      expect((await repository.getSummary(id))?.brief, '旧稿');
     });
 
     test('year summary prompt includes existing month summaries', () async {
@@ -14274,6 +14328,26 @@ void main() {
       expect(client.calls, 2);
     });
 
+    test('ordinary month and year samples skip ignored diary jobs', () async {
+      SharedPreferences.setMockInitialValues({});
+      const queue = AiAnalysisQueueRepository();
+      final ignored = _entry(id: 'ignored', date: DateTime(2025), content: '123456');
+      await const DiaryRepository().saveEntry(ignored);
+      final job = await queue.enqueueEntry(ignored);
+      await queue.saveJob(job.copyWith(state: AiAnalysisJobState.failed));
+      await queue.ignoreFailedDiary(ignored.id);
+      final service = NarrativeSampleService(client: _PeriodSummaryAiClientService());
+      for (final kind in [NarrativeSampleKind.month, NarrativeSampleKind.year]) {
+        final id = service.start(kind,
+            kind == NarrativeSampleKind.month ? '2025-01' : '2025')['run_id'] as String;
+        for (var i = 0; i < 200 && service.read(id)['state'] == 'running'; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(service.read(id)['error'], contains('没有可供抽样的周期'));
+      }
+      expect(await queue.ignoredDiaryIds(), contains(ignored.id));
+    });
+
     test('monthly experiment changes only one input per comparison and stays isolated', () async {
       SharedPreferences.setMockInitialValues({});
       final entries = [
@@ -14476,6 +14550,28 @@ void main() {
         expect(summary.brief, '排练的那些日子，终于有了一场要去的演出。');
       });
     }
+
+    test('dated opening correction leaves other month paragraphs free to cite direct scenes', () async {
+      SharedPreferences.setMockInitialValues({});
+      final entries = [
+        for (var i = 1; i <= 6; i++)
+          _entry(id: 'opening-$i', date: DateTime(2025, 1, i),
+              content: i == 6 ? '签下了第一场演出的合同。' : '排练到了第 $i 天。'),
+      ];
+      await _seedPeriodThreads(entries.take(5));
+      await const DiaryRepository().saveEntry(entries.last);
+      await const MemoryRepository().saveUserCorrection(
+          target: 'period:month:2025-01', label: '月总结首段',
+          text: '第一条只用 1 月 3 日这一篇。', sourceIds: [entries[2].id]);
+      final client = _PeriodSummaryAiClientService()..focused = true;
+      final result = await PeriodSummaryService(client: client)
+          .buildMonthSummary(DateTime(2025, 1), entries);
+      expect(client.focusWrites, 1);
+      expect(result.passages, hasLength(2), reason: result.contextDebugSummary);
+      expect(result.passages.first.entryIds, ['opening-3']);
+      expect(result.passages.last.sources.map((s) => s.entryId).toSet(),
+          {'opening-1', 'opening-6'});
+    });
 
     test('annual draft rereads selected originals without promoting unchecked refs', () async {
       SharedPreferences.setMockInitialValues({});
@@ -17307,7 +17403,18 @@ class _PeriodSummaryAiClientService extends AiClientService {
       expect(systemPrompt, isNot(contains('最想对本人说')));
       expect(systemPrompt, contains('不模拟聊天或写信'));
       expect(jsonDecode(userPrompt), isNot(contains('focus')));
-      final rows = jsonDecode(userPrompt)['groups'].single['originals'] as List;
+      final input = jsonDecode(userPrompt);
+      if (input['opening_refs'] case final List allowed) {
+        expect(input['opening_scope'], contains('1 月 3 日'));
+        final scenes = (input['groups'] as List).expand((g) => g['originals'] as List);
+        expect(scenes.singleWhere((s) => s['ref'] == allowed.single)['text'], contains('第 3 天'));
+        return jsonEncode({'paragraphs': [
+          {'refs': allowed, 'text': '你记下了排练的第三天。'},
+          {'refs': [for (final s in scenes) if (!allowed.contains(s['ref'])) s['ref']],
+            'text': '第一天排练之后，你签下了第一场演出的合同。'},
+        ]});
+      }
+      final rows = input['groups'].single['originals'] as List;
       if (noPlan) {
         expect(rows, hasLength(6));
         final first = rows.firstWhere((r) => r['text'].contains('第 1 天'));
@@ -17533,6 +17640,9 @@ class _PeriodSummaryAiClientService extends AiClientService {
       'closing_question': '你想从哪一条线索接着回看？',
       if (yearly) ...{'main_melody': '回看先前记录', 'previous_year_threads': []} else
         'previous_lines': [],
+      // A regular month must not fail over a sparse-only comparison.
+      if (!yearly && originals == null)
+        'month_context': {'earlier_quotes': []},
       if (originals != null && originals.isNotEmpty)
         'month_context': useMonthQuoteSlots && (prompt['month_context_source_options'] as Map?)?.isNotEmpty == true
             ? {

@@ -21,11 +21,17 @@ class NarrativeSchema {
   /// Send the same constraints the validator applies, with references expanded
   /// so the model can see the complete expected structure for this response.
   String promptContract(String kind,
-      {Map<String, List<String>> optionFields = const {},
+      {Set<String> omitOptional = const {},
+      Map<String, List<String>> optionFields = const {},
       Map<String, List<String>> derivedFields = const {},
       Map<String, List<String>> requiredFields = const {},
       Map<String, List<String>> requiredOptions = const {}}) {
     final schema = _expand(_definition(kind)) as Map;
+    for (final key in omitOptional) {
+      if (!(schema['required'] as List).contains(key)) {
+        (schema['properties'] as Map).remove(key);
+      }
+    }
     Map nodeAt(String path) {
       var node = schema;
       if (path.isNotEmpty) {

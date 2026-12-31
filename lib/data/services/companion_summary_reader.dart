@@ -133,13 +133,8 @@ class CompanionSummaryReader {
       final id = yearly
           ? PeriodSummaryRepository.yearId(date.year)
           : PeriodSummaryRepository.monthId(date);
-      final s = await periods.getSummary(id);
-      final status = await periods.getStatus(id);
-      if (s == null ||
-          s.archiveOnly ||
-          s.generator.startsWith('local-') ||
-          status?.needsUpdate == true ||
-          (status != null && status.state != PeriodSummaryState.completed)) {
+      final s = await periods.getReferenceSummary(id);
+      if (s == null) {
         return (label: label, text: '', version: '');
       }
       final versions = s.passageSourceVersions;

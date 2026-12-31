@@ -254,10 +254,7 @@ class PeriodSummaryService {
         ? PeriodSummaryRepository.yearId(start.year - 1)
         : PeriodSummaryRepository.monthId(
             DateTime(start.year, start.month - 1));
-    final priorStatus = await _periodSummaryRepository.getStatus(priorId);
-    final previous = priorStatus?.needsUpdate == true
-        ? null
-        : await _periodSummaryRepository.getSummary(priorId);
+    final previous = await _periodSummaryRepository.getReferenceSummary(priorId);
     final correction =
         await const MemoryRepository().getUserCorrection('period:$id');
     final existing = type == PeriodSummaryType.month &&
@@ -397,11 +394,8 @@ class PeriodSummaryService {
       ..sort();
     final summaries = <PeriodSummary>[];
     for (final id in monthIds) {
-      final summary = await _periodSummaryRepository.getSummary(id);
-      final status = await _periodSummaryRepository.getStatus(id);
-      if (summary != null && status?.needsUpdate != true) {
-        summaries.add(summary);
-      }
+      final summary = await _periodSummaryRepository.getReferenceSummary(id);
+      if (summary != null) summaries.add(summary);
     }
     return summaries;
   }

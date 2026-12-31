@@ -247,10 +247,12 @@ class NarrativeSampleService {
   static Future<Map<String, Object>> freshPeriod(AiClientService client,
       PeriodEditor editor, String target, List<Map<String, Object>> originals,
       {bool pages = false, bool focus = false, bool provenance = false,
+      bool annualModelComparison = false,
       List<DiaryEntry> entries = const [],
       ({AiClientConfig current, AiClientConfig alternate})? models}) async {
     final yearly = editor.yearly;
-    final fixedYear = yearly && (pages || focus);
+    final fixedYear = yearly && (pages || focus ||
+        (models != null && annualModelComparison));
     final system = fixedYear ? PeriodEditor.annualPages : yearly ? editor.shortPrompt() : monthlyWritingPrompt(editor.ceiling, '');
     final closePrompt = rereadPrompt(yearly, editor.ceiling);
     final labeled = [if (fixedYear) for (final (i, row) in originals.indexed)
@@ -460,6 +462,7 @@ class NarrativeSampleService {
       final current = await client.loadConfig();
       final alternate = await _alternateModel(current.officialModel, parts.last);
       return {'experiment': await freshPeriod(client, editor, target, originals,
+          annualModelComparison: input['comparison'] == 'annual',
           models: (current: current, alternate: alternate))};
     }
     final draft = <String,Object>{'index': 0, 'text': text,
@@ -993,10 +996,9 @@ class NarrativeSampleService {
       List<NarrativeSampleReference> references,
       String? verdictNote, Map<String, dynamic>? dayDraft) async {
     try {
-      final trialMonth = kind == NarrativeSampleKind.month &&
-          _monthTrials.contains(target.split(':').first);
       run['stage'] = 'scope';
-      final ignored = trialMonth || kind == NarrativeSampleKind.hollow
+      final ignored = const {NarrativeSampleKind.month, NarrativeSampleKind.year,
+              NarrativeSampleKind.hollow}.contains(kind)
           ? await const AiAnalysisQueueRepository().ignoredDiaryIds()
           : const <String>{};
       run['stage'] = 'snapshot';
@@ -1665,7 +1667,8 @@ ${DiaryAnalysisService.dayVoice}
         final prefixLength = yearly ? 4 : 7;
         if (date == null ||
             DiaryEntry.dateKey(date).substring(0, prefixLength) != target ||
-            !entries.any((entry) => entry.dayKey.startsWith(target))) {
+            !entries.any((entry) => entry.dayKey.startsWith(target) &&
+                !excluded.contains(entry.id))) {
           throw FormatException('没有可供抽样的周期：$target');
         }
         final probe = trial || revisionTrial || yearTrial ? _SampleResponseCapture(client,
@@ -1683,7 +1686,7 @@ ${DiaryAnalysisService.dayVoice}
         }
         final service = PeriodSummaryService(client: probe ?? client);
         final summary = yearly
-            ? await service.buildYearSummary(date.year, entries)
+            ? await service.buildYearSummary(date.year, entries, excludedEntryIds: excluded)
             : await service.buildMonthSummary(date, entries, excludedEntryIds: excluded);
         final status =
             await const PeriodSummaryRepository().getStatus(summary.id);

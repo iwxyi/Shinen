@@ -672,7 +672,7 @@ ${jsonEncode({
           )
         : '''
 
-先读到目录末尾，再选最能改变你对作者理解的细节。一条说透就可以，最多 $_portraitLimit 条。单篇只写当时的处境。只返回 JSON 对象，主字段 observations 为数组。
+先读到目录末尾，再选最能改变你对作者理解的细节。写别人的经历时，落在作者自己在意的地方。只能复述经过的例子可以不写。一条说透就可以，最多 $_portraitLimit 条。单篇只写当时的处境。只返回 JSON 对象，主字段 observations 为数组。
 所有写法的 text 都是本人直接读到的话。编号只填在出处字段，text 里用具体场景或原话指代，读者看不见目录。分清本人明确说在意的是谁、喜欢的是哪一点。把两个场景连起来之前，想想后一个细节让你重新听懂了前面哪句话。若只是题材相近，别替它们归一个原因。别把身份未明的人写成同一个人。
 通常用连贯肖像。每项用 {"form":"narrative","evidence_ids":["E编号"],"kind":"contextChoice","hypothesis_key":"英文短键","text":"写给本人的完整短文"}，不填 portrait。kind 可选 contextChoice、recentNeed、hypothesis。evidence_ids 列全这段使用的原文，别把另一段里的事借来说明。保留不确定性，不从孤例断言稳定人格。
 ${allowContrast ? '若确有相反选择能改变读法的适用条件，可用对照写法。对照项含 text、kind（stablePreference、recentNeed、contextChoice 或 hypothesis）、possible_cost 和完整 portrait。分别把场景和反例的 E 编号填在 portrait.quoteSourceId 和 portrait.counterSourceId，日期和阶段都要不同。不要填写 source_option、thread_ids、evidence_ids、sourceIds、quote 或 counterQuote。counterpoint 和 counterCondition 说清情境与做法的差别。只在有依据时自然地写出得失。没有真实例外就用 narrative。' : ''}
@@ -681,7 +681,7 @@ ${allowContrast ? '若确有相反选择能改变读法的适用条件，可用�
 线索索引只帮助定位，不给正文提供事实：${jsonEncode(threadIndex)}
 $reviewContext${replayPairHints ? '\n候选原文组合：${jsonEncode(sourceOptions.values.map((v) => v['evidence_ids']).toList())}' : ''}
 先列出处，最后写 text。same_scene_refs 是完全相同原段的其他出处，只算一次，不能用各份的记录日期推断持续时间或变化。通常引用主编号。编号只指向这一段，同一篇里用到另一段也要另列出处。分清当初怎么想、后来发现什么，已推翻的猜测别当作事实。打算做的事别写成已经做了。一次选择不能推出长期习惯。
-读完整个 scene，分清作者亲历、听来的事和他自己对这件事的反应。各次经历保留各自的前因后果。
+读完整个 scene，分清作者亲历、听来的事和他自己对这件事的反应。同一件事被提到几次也只算一件。原话没写先后的事可以对照，不补先后或因果。
 原文证据：${jsonEncode(originals)}
 ''';
     final schema =
